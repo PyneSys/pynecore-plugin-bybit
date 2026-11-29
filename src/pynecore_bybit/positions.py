@@ -58,7 +58,6 @@ from pynecore.core.broker.models import (
     PositionLeg,
 )
 from pynecore.core.broker.one_way_emulator import close_leg_row_client_order_id
-from pynecore.core.broker.protection_guard import ProtectionLevels
 from pynecore.core.broker.store_helpers import (
     ENTRY_KIND_POSITION,
     ENTRY_KIND_WORKING,
@@ -1673,51 +1672,54 @@ class _PositionsMixin(_BybitBase, ABC):
         the emulator then writes the leg nothing else until
         :meth:`bracket_matches` tells it what the leg holds, and repeats the
         write when the leg does not show it.
+
+        The leg's trading stop also carries the native fail-safe stop of a
+        parent whose partial bracket protects the same leg: the write sends
+        the merge of these levels with it
+        (:meth:`~_FailsafeMixin._owner_trading_stop`), so neither writer
+        removes the other's levels. A fail-safe write of the leg in progress
+        finishes first (:meth:`~_FailsafeMixin._await_failsafe_writes`).
         """
         del side, qty  # Bybit derives the protective side from the leg itself.
         market = await asyncio.to_thread(self._broker_market)
         idx = int(leg_id)
-        tp = (round_price(tp_price, market.tick_size_str)
-              if tp_price is not None else None)
-        sl = (round_price(sl_price, market.tick_size_str)
-              if sl_price is not None else None)
-        trail = (round_price(trail_offset, market.tick_size_str)
-                 if trail_offset is not None else None)
-        body: dict = {
-            'category': market.category,
-            'symbol': market.symbol,
-            'positionIdx': idx,
-            'tpslMode': 'Full',
-            'takeProfit': format_decimal(tp) if tp is not None else '0',
-            'stopLoss': format_decimal(sl) if sl is not None else '0',
-            'trailingStop': format_decimal(trail) if trail is not None else '0',
-        }
+        tp, sl, trail = (round_price(level, market.tick_size_str) if level is not None else None
+                         for level in (tp_price, sl_price, trail_offset))
+        owner = (float(tp) if tp is not None else None,
+                 float(sl) if sl is not None else None,
+                 float(trail) if trail is not None else None)
+        owner_wire = (format_decimal(tp) if tp is not None else None,
+                      format_decimal(sl) if sl is not None else None,
+                      format_decimal(trail) if trail is not None else None)
+        protects = ('buy' if idx == HEDGE_IDX_BUY
+                    else 'sell' if idx == HEDGE_IDX_SELL else None)
         key = trading_stop_key(idx)
-        levels = trading_stop_levels(
-            float(tp) if tp is not None else None,
-            float(sl) if sl is not None else None,
-            float(trail) if trail is not None else None,
-        )
-        cleared = levels == ProtectionLevels()
+        await self._await_failsafe_writes(idx)
         row_coid, _retiring = self._trading_stop_write_owner(leg_id, coid)
-        write = self._expect_protection(key, levels, row_coid=row_coid)
+        update = self._owner_trading_stop(idx, market, owner, protects=protects,
+                                          row_coid=row_coid)
+        merged = update.merged
+        levels = trading_stop_levels(*merged)
+        write = self._expect_protection(key, levels, row_coid=update.row_coid)
+        body = self._trading_stop_body(market, idx, merged, owner=owner, owner_wire=owner_wire)
         try:
-            await self._call('/v5/position/trading-stop', method='post',
-                             body=body, auth=True)
+            await self._call('/v5/position/trading-stop', method='post', body=body, auth=True)
         except BybitAPIError as e:
             if e.ret_code == 34040:
                 # "Not modified": the leg already carries these levels.
                 self._settle_protection(key, levels, write=write)
             elif e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 self._settle_protection(key, None, write=write)
+                self._trading_stop_outcome_unknown(idx)
             else:
                 self._settle_protection(key, None, rejected=levels, write=write)
+                self._owner_trading_stop_refused(idx, update)
             if is_benign_trading_stop_reject(e):
                 if e.ret_code != 34040:
                     # The leg is flat: nothing left to guard.
                     self._forget_protection(key)
-                elif cleared:
-                    self._guard_cleared_trading_stop(key, idx)
+                else:
+                    self._trading_stop_landed(idx, merged, key)
                 return
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 raise OrderDispositionUnknownError(
@@ -1731,6 +1733,7 @@ class _PositionsMixin(_BybitBase, ABC):
             raise reject_error(e) from e
         except BaseException as e:
             self._settle_protection(key, None, write=write)
+            self._trading_stop_outcome_unknown(idx)
             if isinstance(e, BybitError):
                 raise OrderDispositionUnknownError(
                     f"Bybit trading-stop write on leg {leg_id}: transport "
@@ -1739,8 +1742,7 @@ class _PositionsMixin(_BybitBase, ABC):
                 ) from e
             raise
         self._settle_protection(key, levels, write=write)
-        if cleared:
-            self._guard_cleared_trading_stop(key, idx)
+        self._trading_stop_landed(idx, merged, key)
 
     async def bracket_matches(
             self, symbol: str, leg_id: str, *,
@@ -1753,8 +1755,9 @@ class _PositionsMixin(_BybitBase, ABC):
         """Whether hedge leg ``leg_id`` holds exactly the trading stop this amend writes.
 
         Reads the position row from the venue and compares its ``takeProfit``,
-        ``stopLoss`` and ``trailingStop`` with the amend's levels after the
-        same tick rounding :meth:`amend_bracket` applies. A trailing amend
+        ``stopLoss`` and ``trailingStop`` with the levels the amend sends after
+        the same tick rounding and merge :meth:`amend_bracket` applies (a
+        native fail-safe stop on the leg included). A trailing amend
         whose take-profit and distance the row holds, but whose ``stopLoss``
         differs, cannot be told apart: Bybit may have trailed the stop since
         the write, or the write may never have landed over an earlier stop
@@ -1792,9 +1795,9 @@ class _PositionsMixin(_BybitBase, ABC):
             return (float(round_price(level, market.tick_size_str))
                     if level is not None else None)
 
-        wanted = trading_stop_levels(
-            rounded(tp_price), rounded(sl_price), rounded(trail_offset),
-        )
+        wanted = trading_stop_levels(*self._trading_stop_merged_with(
+            idx, market, (rounded(tp_price), rounded(sl_price), rounded(trail_offset)),
+        ))
         tolerance = float(market.tick_size_str) / 2.0
         if wanted.trailing:
             if not (held.trailing

@@ -1719,39 +1719,61 @@ class _ExecutionMixin(_BybitBase, ABC):
         (:meth:`_settle_trading_stop_write`), so its own echo is never judged
         as an external edit.
 
+        The position's trading stop also carries the native fail-safe stop of
+        a parent whose partial bracket protects the same position: the write
+        sends the merge of these levels with it
+        (:meth:`~_FailsafeMixin._owner_trading_stop`), so neither writer
+        removes the other's levels, and a clear leaves the fail-safe stop,
+        whose guarded levels then persist on the run's entry row instead of
+        the ownership row the clear releases. A fail-safe write of the
+        position in progress finishes first
+        (:meth:`~_FailsafeMixin._await_failsafe_writes`).
+
         :param row_coid: The ownership row the levels persist on.
         :param protects: The position side the stop protects (``None`` on
             a clear).
         """
-        key = trading_stop_key(int(_NETTING_LEG_ID))
-        levels = trading_stop_levels(
+        idx = int(_NETTING_LEG_ID)
+        key = trading_stop_key(idx)
+        owner = (
             float(tp_price) if tp_price is not None else None,
             float(sl_price) if sl_price is not None else None,
             float(trail_distance) if trail_distance is not None else None,
         )
-        write = self._expect_protection(key, levels, row_coid=row_coid, protects=protects)
-        body: dict[str, _JsonScalar] = {
-            'category': market.category,
-            'symbol': market.symbol,
-            'positionIdx': int(_NETTING_LEG_ID),
-            'tpslMode': 'Full',
-            'takeProfit': (format_decimal(tp_price)
-                           if tp_price is not None else '0'),
-            'stopLoss': (format_decimal(sl_price)
-                         if sl_price is not None else '0'),
-            'trailingStop': (format_decimal(trail_distance)
-                             if trail_distance is not None else '0'),
-        }
+        def wire(level: Decimal | None) -> str | None:
+            return format_decimal(level) if level is not None else None
+
+        await self._await_failsafe_writes(idx)
+        update = self._owner_trading_stop(idx, market, owner, protects=protects,
+                                          row_coid=row_coid)
+        merged = update.merged
+        levels = trading_stop_levels(*merged)
+        write = self._expect_protection(key, levels, row_coid=update.row_coid,
+                                        protects=protects)
+        body = self._trading_stop_body(
+            market, idx, merged, owner=owner,
+            owner_wire=(wire(tp_price), wire(sl_price), wire(trail_distance)))
         try:
-            await self._call('/v5/position/trading-stop', method='post',
-                             body=body, auth=True)
+            await self._call('/v5/position/trading-stop', method='post', body=body, auth=True)
         except BybitAPIError as e:
             self._settle_trading_stop_write(key, levels, e, write=write)
+            if e.ret_code == 34040:
+                self._trading_stop_landed(idx, merged, key)
+            elif e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
+                self._trading_stop_outcome_unknown(idx)
+            elif not is_trading_stop_zero_position_reject(e):
+                self._owner_trading_stop_refused(idx, update)
+            raise
+        except VenueWritesQuarantinedError:
+            self._settle_protection(key, None, write=write)
+            self._owner_trading_stop_refused(idx, update)
             raise
         except BaseException:
             self._settle_protection(key, None, write=write)
+            self._trading_stop_outcome_unknown(idx)
             raise
         self._settle_trading_stop_write(key, levels, None, write=write)
+        self._trading_stop_landed(idx, merged, key)
 
     def _settle_trading_stop_write(
             self, key: str, levels: ProtectionLevels,
@@ -1760,19 +1782,16 @@ class _ExecutionMixin(_BybitBase, ABC):
         """Settle one trading-stop write with the protection guard.
 
         A success or a "not modified" reject means the venue carries
-        ``levels``; a cleared stop leaves the run's position bare, still
-        guarded while the run holds it (:meth:`_guard_cleared_trading_stop`),
-        and a vanished position is no longer guarded. Any other answered
-        reject refused ``levels``; a server-side failure leaves the outcome
-        unknown and keeps every level recorded so far acceptable.
+        ``levels``; a vanished position is no longer guarded. Any other
+        answered reject refused ``levels``; a server-side failure leaves the
+        outcome unknown and keeps every level recorded so far acceptable. A
+        landed clear leaves the run's position bare, still guarded while the
+        run holds it (:meth:`~_FailsafeMixin._trading_stop_landed`).
 
         :param write: The id :meth:`_expect_protection` returned for the write.
         """
-        cleared = levels == ProtectionLevels()
         if error is None or error.ret_code == 34040:
             self._settle_protection(key, levels, write=write)
-            if cleared:
-                self._guard_cleared_trading_stop(key, int(_NETTING_LEG_ID))
             return
         if error.ret_code in AMBIGUOUS_DISPOSITION_CODES:
             self._settle_protection(key, None, write=write)
@@ -1821,21 +1840,34 @@ class _ExecutionMixin(_BybitBase, ABC):
             tp_price: Decimal | None, sl_price: Decimal | None,
             trail_distance: Decimal | None,
     ) -> bool:
-        """Whether the one-way position row shows exactly these attributes."""
+        """Whether the one-way position row shows exactly what this write sends.
+
+        The levels compared are the write's merge with a native fail-safe stop
+        on the position (:meth:`~_FailsafeMixin._trading_stop_merged_with`).
+        """
+        idx = int(_NETTING_LEG_ID)
+        merged = self._trading_stop_merged_with(idx, market, (
+            float(tp_price) if tp_price is not None else None,
+            float(sl_price) if sl_price is not None else None,
+            float(trail_distance) if trail_distance is not None else None,
+        ))
+        tp_want, sl_want, trail_want = (
+            round_price(level, market.tick_size_str) if level is not None else None
+            for level in merged
+        )
         try:
             rows = await self._fetch_position_rows(market)
         except BybitError:
             return False
         for row in rows:
             try:
-                if int(row.get('positionIdx') or 0) != int(_NETTING_LEG_ID):
+                if int(row.get('positionIdx') or 0) != idx:
                     continue
             except (TypeError, ValueError):
                 continue
-            return (self._bracket_field_matches(row, 'takeProfit', tp_price)
-                    and self._bracket_field_matches(row, 'stopLoss', sl_price)
-                    and self._bracket_field_matches(
-                        row, 'trailingStop', trail_distance))
+            return (self._bracket_field_matches(row, 'takeProfit', tp_want)
+                    and self._bracket_field_matches(row, 'stopLoss', sl_want)
+                    and self._bracket_field_matches(row, 'trailingStop', trail_want))
         return False
 
     @staticmethod

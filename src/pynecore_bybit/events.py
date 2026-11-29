@@ -861,8 +861,17 @@ class _EventStreamMixin(_BybitBase, ABC):
         reduce execution (``closedSize > 0``) with a known
         ``stopOrderType``, on this symbol, matching ownership rows of the
         execution's side that were live when it executed
-        (:meth:`_bracket_ownerships_live_at`), is claimed; a manual venue-UI close
-        carries no ``stopOrderType`` and stays external.
+        (:meth:`_bracket_ownerships_live_at`) and put the fired field on the
+        venue (:meth:`~_FailsafeMixin._row_owns_fired_field`), is claimed; a
+        manual venue-UI close carries no ``stopOrderType`` and stays external. A fired stop or
+        trailing stop whose field no live ownership row of the position puts
+        on the venue (none at all, or only rows of other fields, such as a
+        take-profit-only exit) is the native fail-safe stop of a parent when
+        one stood on the position as it executed
+        (:meth:`~_FailsafeMixin._failsafe_stop_label_at`): it is claimed
+        like a single row, under the parent's entry and the exit of its stop
+        leg. One that only some venue clock offsets within the clock bound
+        put inside such a stand claims nothing and is ambiguous.
 
         Returns ``(claims, ambiguous)``, the claims as ``(exit_id,
         from_entry, leg, claim_qty)``. One matching row claims the whole
@@ -920,12 +929,30 @@ class _EventStreamMixin(_BybitBase, ABC):
         # +0.01 on the next folded reversal). The store iteration is
         # run-scoped and a run trades exactly one symbol, so the unfiltered
         # walk is exact.
+        # Only a row that puts the fired field on the venue can own the fire:
+        # a take-profit-only exit never fired a stop.
         candidates = [
             row for row in self._bracket_ownerships_live_at(entry)
             if (row.side or '').lower() == exec_side
             and row.pine_entry_id is not None
+            and self._row_owns_fired_field(row, leg)
         ]
-        if not candidates:
+        # A native fail-safe stop has no ownership row: the journalled time it
+        # stood on the position names the parent it protected. An exit's stop
+        # field wins the merged trading stop, so the fire is the fail-safe's
+        # only when no row of the position puts the fired field there.
+        failsafe, failsafe_ambiguous = (self._failsafe_stop_label_at(entry, exec_side)
+                                        if not candidates else (None, False))
+        if not candidates and failsafe_ambiguous:
+            logger.warning(
+                "Bybit venue trading-stop execution %s on %s executed within the "
+                "venue clock bound of a native fail-safe stop's stand boundary "
+                "— it may be the fail-safe's or another stop's, leaving it to "
+                "the disappearance reconcile",
+                entry.get('execId'), market.symbol,
+            )
+            return [], True
+        if not candidates and failsafe is None:
             logger.warning(
                 "Bybit venue trading-stop execution %s (%s %s closed=%s) on "
                 "%s matches no live bracket-ownership row — treating as "
@@ -953,15 +980,19 @@ class _EventStreamMixin(_BybitBase, ABC):
         proven = self._leg_share_proven(exec_side, market)
         if share <= tolerance and claimed <= tolerance and proven:
             return [], False
-        if len(candidates) == 1:
-            only = candidates[0]
-            assert only.pine_entry_id is not None
+        if failsafe is not None or len(candidates) == 1:
+            if failsafe is not None:
+                exit_id, owner_entry = failsafe
+            else:
+                only = candidates[0]
+                assert only.pine_entry_id is not None
+                exit_id, owner_entry = only.pine_entry_id, only.from_entry
             claim_qty = exec_qty
             if share > tolerance:
                 claim_qty = min(exec_qty, share)
             elif claimed > tolerance:
                 claim_qty = 0.0
-            claims = [(only.pine_entry_id, only.from_entry, leg, claim_qty)]
+            claims = [(exit_id, owner_entry, leg, claim_qty)]
         else:
             leg_ids = {
                 (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_LEG_ID)
@@ -1022,6 +1053,18 @@ class _EventStreamMixin(_BybitBase, ABC):
                 payload={'exec_id': str(entry.get('execId') or ''),
                          'exec_qty': exec_qty, 'excess': excess,
                          'stop_order_type': str(entry.get('stopOrderType') or '')},
+            )
+        if failsafe is not None:
+            self.store_ctx.log_event(
+                'native_failsafe_fill_attributed',
+                exchange_order_id=str(entry.get('orderId') or '') or None,
+                payload={
+                    'exec_id': str(entry.get('execId') or ''),
+                    'stop_order_type': str(entry.get('stopOrderType') or ''),
+                    'exit_id': failsafe[0],
+                    'from_entry': failsafe[1],
+                    'claim_qty': claims[0][3],
+                },
             )
         for row, claim in zip(candidates, claims):
             self.store_ctx.log_event(
@@ -2200,7 +2243,14 @@ class _EventStreamMixin(_BybitBase, ABC):
         The position REST read is the gap-fill backstop of the ``position``
         push (a reconnect can drop pushes); transient failures are logged
         and swallowed — the stream must survive them, the next pass
-        retries. The disappearance pass then stamps / retires the resting
+        retries. The same snapshot feeds the native fail-safe observations
+        (:meth:`~_FailsafeMixin._feed_native_failsafe_observations`), and a
+        fail-safe component whose parent has no live stop leg left is removed
+        (:meth:`~_FailsafeMixin._retire_orphan_failsafe_components`), and one a
+        position holding foreign exposure kept off is written again once the
+        position is the run's alone
+        (:meth:`~_FailsafeMixin._rearm_suspended_failsafe_components`). The
+        disappearance pass then stamps / retires the resting
         orders + settled positions that vanished behind the engine's back
         (see :meth:`_reconcile_disappearance`), emitting the synthetic
         cancelled events and re-raising the tracker's intervention signal
@@ -2247,6 +2297,10 @@ class _EventStreamMixin(_BybitBase, ABC):
             self._close_entry_rows_when_flat(market)
             self._observe_position_rows(rows, market,
                                         read_started_at=read_started_at)
+            self._feed_native_failsafe_observations(rows, market,
+                                                    read_started_at=read_started_at)
+            await self._retire_orphan_failsafe_components(market, rows)
+            await self._rearm_suspended_failsafe_components(market, rows)
         events.extend(await self._reconcile_disappearance(market, rows))
         await self._note_unbooked_market_entries(market)
         events.extend(await self._run_deriv_fill_backfill(market))

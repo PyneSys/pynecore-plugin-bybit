@@ -26,6 +26,7 @@ from ._base import _BybitBase
 from .config import BybitConfig
 from .events import _EventStreamMixin
 from .execution import _ExecutionMixin
+from .failsafe import _FailsafeMixin
 from .history import _OrderHistoryMixin
 from .hosts import resolve_hosts
 from .live_provider import _LiveProviderMixin
@@ -52,6 +53,7 @@ class Bybit(
     _OrderHistoryMixin,
     _ExecutionMixin,
     _ReconcileMixin,
+    _FailsafeMixin,
     _ProtectionMixin,
     _RecoveryMixin,
     _PositionsMixin,

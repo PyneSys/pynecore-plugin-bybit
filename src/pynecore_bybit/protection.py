@@ -81,6 +81,7 @@ the interventions only the plugin can see:
   doubt, so a later close of it is logged as an error, never reported,
   until the late executions complete that interval.
 """
+import asyncio
 import copy
 import logging
 import math
@@ -388,17 +389,50 @@ class _ProtectionMixin(_BybitBase, ABC):
         in_flight = self._protection_writes.get(key)
         if in_flight is not None:
             self._protection_writes[key] = (max(0, in_flight[0] - 1), epoch_time())
+            if in_flight[0] <= 1:
+                self._wake_protection_idle(key)
         self._protection_guard().settle(key, confirmed, rejected=rejected, write=write)
 
+    async def _await_protection_idle(self, key: str) -> None:
+        """Wait until no own write of ``key`` is in flight.
+
+        Every :meth:`_expect_protection` is settled by its writer on every
+        path (:meth:`_settle_protection`, or :meth:`_forget_protection` when
+        the key's position is gone), so the wait ends with the last answer.
+        """
+        while self._protection_writes.get(key, (0, 0.0))[0] > 0:
+            idle = self._protection_idle_events_instance
+            if idle is None:
+                idle = {}
+                self._protection_idle_events_instance = idle
+            event = idle.get(key)
+            if event is None:
+                event = asyncio.Event()
+                idle[key] = event
+            await event.wait()
+
+    def _wake_protection_idle(self, key: str) -> None:
+        """Release the waiters of :meth:`_await_protection_idle` on ``key``."""
+        idle = self._protection_idle_events_instance
+        event = idle.pop(key, None) if idle is not None else None
+        if event is not None:
+            event.set()
+
     def _forget_protection(self, key: str) -> None:
-        """Stop guarding ``key``: its order, or its position, is gone."""
+        """Stop guarding ``key``: its order, or its position, is gone.
+
+        A trading-stop key's position takes the layers of its trading stop
+        with it (:meth:`~_FailsafeMixin._drop_trading_stop_layers_of_key`).
+        """
         self._protected_sides.pop(key, None)
         self._protection_writes.pop(key, None)
+        self._wake_protection_idle(key)
         self._own_order_qtys.pop(key, None)
         self._qty_mismatches.pop(key, None)
         self._qty_cut_logged.pop(key, None)
         self._qty_rebaseline_pending.discard(key)
         self._protection_guard().forget(key)
+        self._drop_trading_stop_layers_of_key(key)
 
     def _note_own_order_qty(self, coid: str, qty: float) -> None:
         """Remember a quantity the bot itself sent for order ``coid``.
@@ -1889,13 +1923,17 @@ class _ProtectionMixin(_BybitBase, ABC):
     def _run_ever_owned_trading_stop(self, leg_id: str) -> bool:
         """Whether any process instance of this run ever owned a trading stop on ``leg_id``.
 
-        Every own trading stop (the one-way trailing attach, the hedge
-        bracket replication) is journalled as a bracket-ownership row before
-        its write leaves, and a released row stays in the journal, closed,
-        until the retention purge. Without a journal nothing proves the run
-        never set one.
+        Every own trading stop of an exit (the one-way trailing attach, the
+        hedge bracket replication) is journalled as a bracket-ownership row
+        before its write leaves, and a released row stays in the journal,
+        closed, until the retention purge; a native fail-safe stop is
+        journalled with the time it stood
+        (:meth:`~_FailsafeMixin._failsafe_ever_on_leg`). Without a journal
+        nothing proves the run never set one.
         """
         if self.store_ctx is None:
+            return True
+        if self._failsafe_ever_on_leg(int(leg_id)):
             return True
         return any(
             str((row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_LEG_ID)) == leg_id

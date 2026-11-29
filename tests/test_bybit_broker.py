@@ -3191,7 +3191,8 @@ def _venue_stop_execution(**overrides) -> dict:
 
 def _seed_bracket_ownership(plugin, *, side: str = 'buy', exit_id: str = 'S-X',
                             from_entry: str = 'S', leg_id: str = '2',
-                            attach_coid: str = 'attach-s') -> None:
+                            attach_coid: str = 'attach-s',
+                            trail_offset: float | None = None) -> None:
     # Venue-true shape: the production writers journal ownership rows under
     # the ENGINE symbol (``intent.symbol``, the chart ticker with the '.P'
     # suffix), never under the wire ``market.symbol`` — attribution must not
@@ -3203,7 +3204,7 @@ def _seed_bracket_ownership(plugin, *, side: str = 'buy', exit_id: str = 'S-X',
         symbol=f"{plugin._market.symbol}.P", side=side, qty=0.02,
         intent_key=f"{exit_id}\x00{from_entry}", pine_entry_id=exit_id,
         from_entry=from_entry, leg_id=leg_id, attach_coid=attach_coid,
-        tp_price=1879.0, sl_price=1887.0, trail_price=None, trail_offset=None,
+        tp_price=1879.0, sl_price=1887.0, trail_price=None, trail_offset=trail_offset,
     )
 
 
@@ -3780,8 +3781,10 @@ def __test_bybit_netting_venue_trailing_fill_attributes__(tmp_path):
     """
     plugin = _linear_plugin()
     _attach_store(plugin, tmp_path, "net-attr")
+    # The trailing exit's row carries the trailing distance the fire comes
+    # from: the venue fires it under its own ``stopOrderType``.
     _seed_bracket_ownership(plugin, exit_id='Trail-X', from_entry='Long',
-                            leg_id='0', attach_coid='attach-n')
+                            leg_id='0', attach_coid='attach-n', trail_offset=50.0)
 
     events = plugin._translate_executions({
         'topic': 'execution',

@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
     from .hosts import BybitHosts
     from .inventory import _BybitSpotPort
+    from .failsafe import OwnerWrite, TradingStopLayers, Triple
     from .ledger import LedgerSnapshot, LegLedger
     from .models import InstrumentInfo
     from .ws import BybitWebSocket
@@ -451,6 +452,26 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # (``_ledger_reduce_credit`` / ``_ledger_entry_credit``), summed over its
     # fill slices for its ledger entry.
     _ledger_credit_taken: float = 0.0
+    # Native fail-safe (failsafe.py): the layers of every position's trading
+    # stop (the exits' levels and the fail-safe components merged into it),
+    # restored from the journal on first use and rebuilt if ``store_ctx`` is
+    # replaced. Class defaults because the runtime ``__init__`` does not
+    # assign them.
+    _trading_stop_layers_instance: 'dict[int, TradingStopLayers] | None' = None
+    _trading_stop_layers_store: 'RunContext | None' = None
+    # Whether the run's trading stops predate the layers (an earlier plugin
+    # version wrote them): a position without layers then takes its owner
+    # levels from the live bracket-ownership rows.
+    _trading_stop_layers_legacy: bool = False
+    # Parent ref -> (its own stop and trailing, the ones the venue carries)
+    # last logged as differing; created on first use.
+    _failsafe_cover_noted_instance: 'dict[str, tuple] | None' = None
+    # positionIdx -> the lock a fail-safe write of the position's trading
+    # stop holds from its merge to its settlement; created on first use.
+    _trading_stop_locks_instance: 'dict[int, asyncio.Lock] | None' = None
+    # Protection key -> the event its waiters for no own write in flight
+    # await (protection.py); created on first use.
+    _protection_idle_events_instance: 'dict[str, asyncio.Event] | None' = None
 
     # ------------------------------------------------------------------
     # Bybit-private cross-mix-in method surface.
@@ -904,6 +925,75 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
 
     @abstractmethod
     def _trading_stop_write_owner(self, leg_id: str, coid: str) -> tuple[str | None, bool]: ...
+
+    # --- Native fail-safe stop (failsafe.py) ---
+    @abstractmethod
+    async def _await_failsafe_writes(self, idx: int) -> None: ...
+
+    @abstractmethod
+    def _owner_trading_stop(
+            self, idx: int, market: 'InstrumentInfo', owner: 'Triple', *,
+            protects: str | None, row_coid: str | None,
+    ) -> 'OwnerWrite': ...
+
+    @abstractmethod
+    def _owner_trading_stop_refused(self, idx: int, write: 'OwnerWrite') -> None: ...
+
+    @abstractmethod
+    def _trading_stop_merged_with(
+            self, idx: int, market: 'InstrumentInfo', owner: 'Triple',
+    ) -> 'Triple': ...
+
+    @abstractmethod
+    def _trading_stop_landed(self, idx: int, merged: 'Triple', key: str) -> None: ...
+
+    @abstractmethod
+    def _trading_stop_outcome_unknown(self, idx: int) -> None: ...
+
+    @staticmethod
+    @abstractmethod
+    def _trading_stop_body(
+            market: 'InstrumentInfo', idx: int, merged: 'Triple', *,
+            owner: 'Triple' = (None, None, None),
+            owner_wire: tuple[str | None, str | None, str | None] = (None, None, None),
+    ) -> dict: ...
+
+    @abstractmethod
+    def _drop_trading_stop_layers_of_key(self, key: str) -> None: ...
+
+    @abstractmethod
+    def _failsafe_stop_label_at(
+            self, entry: dict, exec_side: str,
+    ) -> tuple[tuple[str, str | None] | None, bool]: ...
+
+    @abstractmethod
+    def _held_entry_exposure(self) -> dict[str, float]: ...
+
+    @abstractmethod
+    def _scope_hedge_rows_to_run(self, rows: list[dict]) -> list[dict]: ...
+
+    @staticmethod
+    @abstractmethod
+    def _row_owns_fired_field(row: 'OrderRow', leg: LegType) -> bool: ...
+
+    @abstractmethod
+    def _failsafe_ever_on_leg(self, idx: int) -> bool: ...
+
+    @abstractmethod
+    async def _retire_orphan_failsafe_components(
+            self, market: 'InstrumentInfo', rows: list[dict],
+    ) -> None: ...
+
+    @abstractmethod
+    async def _rearm_suspended_failsafe_components(
+            self, market: 'InstrumentInfo', rows: list[dict],
+    ) -> None: ...
+
+    @abstractmethod
+    def _feed_native_failsafe_observations(
+            self, rows: list[dict], market: 'InstrumentInfo', *,
+            read_started_at: float | None,
+    ) -> None: ...
 
     @abstractmethod
     def _observe_exit_leg_push(

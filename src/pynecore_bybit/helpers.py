@@ -79,6 +79,23 @@ REST_TIMEOUT_S: float = 30.0
 # ``X-BAPI-RECV-WINDOW`` for signed requests, in milliseconds.
 RECV_WINDOW_MS: int = 5000
 
+# Retries of a signed request the venue answered ``10002`` (the timestamp is
+# outside the receive window), each with a fresh signature and the receive
+# window widened by the step (milliseconds).
+TIMESTAMP_RETRY_COUNT: int = 2
+TIMESTAMP_RECV_WINDOW_STEP_MS: int = 2_500
+
+# How far the venue clock can trail and lead the local clock (milliseconds).
+# Bybit processes a signed request only while ``server_time - recv_window <=
+# X-BAPI-TIMESTAMP < server_time + 1000``: a write the venue took was
+# processed at a venue time after its local send time minus the first bound
+# and before its local send time plus the widest receive window a retry
+# sends, and a venue-clocked time seen in an answer or a push received at a
+# local time lies before that local time plus the lead bound.
+VENUE_CLOCK_TRAIL_MAX_MS: int = 1_000
+VENUE_CLOCK_LEAD_MAX_MS: int = (RECV_WINDOW_MS
+                                + TIMESTAMP_RETRY_COUNT * TIMESTAMP_RECV_WINDOW_STEP_MS)
+
 # Outbound ``{"op": "ping"}`` cadence on WS connections. Bybit documents a
 # 20-second ping recommendation; the server drops silent connections.
 WS_PING_INTERVAL_S: float = 20.0

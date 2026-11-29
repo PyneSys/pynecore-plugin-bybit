@@ -30,12 +30,15 @@ import httpx
 
 from ._base import _BybitBase, _JsonScalar
 from .exceptions import BybitAPIError, BybitConnectionError
-from .helpers import RECV_WINDOW_MS, REST_TIMEOUT_S
+from .helpers import (
+    RECV_WINDOW_MS,
+    REST_TIMEOUT_S,
+    TIMESTAMP_RECV_WINDOW_STEP_MS,
+    TIMESTAMP_RETRY_COUNT,
+)
 
 logger = logging.getLogger(__name__)
 
-_TIMESTAMP_RETRY_COUNT = 2
-_TIMESTAMP_RECV_WINDOW_STEP_MS = 2_500
 # Bound for one async READ (GET) round trip. ``REST_TIMEOUT_S`` is a per-phase
 # httpx timeout, so connect + read can stack past the sync engine's 30 s
 # execute timeout; a read that outruns it is retained by the engine and parks
@@ -122,7 +125,7 @@ class _RestMixin(_BybitBase, ABC):
         payload = content if method_lc == "post" else urlencode(query)
         recv_window_ms = RECV_WINDOW_MS
 
-        for attempt in range(_TIMESTAMP_RETRY_COUNT + 1):
+        for attempt in range(TIMESTAMP_RETRY_COUNT + 1):
             if method_lc == "post":
                 # Every Bybit v5 POST mutates the account (create, amend,
                 # cancel, cancel-all, trading-stop), so this is the single
@@ -157,8 +160,8 @@ class _RestMixin(_BybitBase, ABC):
             ret_code = int(envelope.get("retCode", -1))
             if ret_code == 0:
                 return envelope.get("result") or {}
-            if auth and ret_code == 10002 and attempt < _TIMESTAMP_RETRY_COUNT:
-                recv_window_ms += _TIMESTAMP_RECV_WINDOW_STEP_MS
+            if auth and ret_code == 10002 and attempt < TIMESTAMP_RETRY_COUNT:
+                recv_window_ms += TIMESTAMP_RECV_WINDOW_STEP_MS
                 logger.warning(
                     "Bybit authenticated request timestamp expired on %s; "
                     "retrying with a fresh signature and recv_window=%d ms",
