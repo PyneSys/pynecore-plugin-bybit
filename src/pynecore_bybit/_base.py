@@ -301,7 +301,8 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     _wire_anchor: 'dict[str, Decimal]'
     # Signed net-position mirror of the inverse one-way path:
     # venue contracts and the base quantity reported to the core, folded
-    # from this strategy's own fills (seeded from the venue at startup) and
+    # from this strategy's own fills (stored on every change and resumed at
+    # startup while the venue still holds them, else seeded from the venue) and
     # netted with the journal when the position ledger books a close of the
     # run's share that no own fill made (``_net_inverse_mirror``).
     # Their ratio is the position's effective conversion anchor — reduce

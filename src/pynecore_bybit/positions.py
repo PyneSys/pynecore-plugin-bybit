@@ -126,6 +126,13 @@ _ADOPTION_STABLE_ATTEMPTS = 3
 #: strings through float; the slack only absorbs that round-trip).
 _FILL_EPS = 1e-9
 
+#: Keyed store event of the inverse net-position mirror: the run's own signed
+#: contracts and the signed base the core booked for them, rewritten on every
+#: change (:meth:`_PositionsMixin._persist_inverse_mirror`) and read back
+#: by the startup seed (:meth:`_PositionsMixin._inverse_seed_net`).
+_INVERSE_MIRROR_EVENT = 'inverse_net_mirror'
+_INVERSE_MIRROR_KEY = 'net'
+
 
 def _wire_float(value: object, *, field: str) -> float:
     """Parse a finite JSON scalar as ``float``; empty values map to zero."""
@@ -1297,10 +1304,23 @@ class _PositionsMixin(_BybitBase, ABC):
     def _inverse_seed_net(self, rows: list[dict]) -> None:
         """Seed the inverse mirror from the venue's position rows.
 
-        An adopted position anchors at its average entry price — the same
-        conversion :meth:`_fetch_deriv_position` reports to the core, so
-        a core full-close of the adopted base lands exactly back on the
-        venue's contract count.
+        The run's own mirror as the previous process left it
+        (:meth:`_stored_inverse_mirror`) is resumed when the venue still
+        holds those contracts on the same side, alone or with more beside
+        them (someone else added to the shared position, which
+        :meth:`_inverse_core_size` reports at the average price on top). The
+        core then adopts exactly the base its fills booked, which the venue's
+        average price misses by a fraction of a contract (measured live:
+        bybit-inverse c432, c433 and c436, a 354-contract short adopted as
+        0.00597402 against a book of 0.0059740319: the restart rejected the
+        stored binding book and called the restored trades gone).
+
+        Any other venue position (no mirror stored, the run flat, fewer
+        contracts or the other side: a change made while no process ran)
+        anchors at its average entry price, the conversion
+        :meth:`_fetch_deriv_position` reports to the core, so a core
+        full-close of the adopted base lands exactly back on the venue's
+        contract count.
         """
         contracts = 0.0
         base = 0.0
@@ -1315,8 +1335,47 @@ class _PositionsMixin(_BybitBase, ABC):
             sign = 1.0 if side == 'buy' else -1.0
             contracts += sign * size
             base += sign * contracts_to_base(size, avg)
+        stored = self._stored_inverse_mirror()
+        if stored is not None:
+            own_contracts, own_base = stored
+            if own_contracts * contracts > 0.0 and abs(contracts) >= abs(own_contracts):
+                contracts, base = own_contracts, own_base
         self._inverse_net_contracts = contracts
         self._inverse_net_base = base
+        self._persist_inverse_mirror()
+
+    def _stored_inverse_mirror(self) -> tuple[float, float] | None:
+        """The inverse mirror the run last stored: signed contracts and base.
+
+        :return: ``None`` without a store, when the run never stored one, or
+            when the stored payload does not hold two numbers.
+        """
+        if self.store_ctx is None:
+            return None
+        payload = self.store_ctx.keyed_events_for_run_id(
+            _INVERSE_MIRROR_EVENT).get(_INVERSE_MIRROR_KEY)
+        if not payload:
+            return None
+        try:
+            return float(payload['contracts']), float(payload['base'])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _persist_inverse_mirror(self) -> None:
+        """Store the inverse mirror, so the next process resumes it (:meth:`_inverse_seed_net`).
+
+        Called after every change of the mirror. A fill's change is written
+        inside the booking's journal transaction, so the stored mirror holds
+        exactly the fills the journal holds; a failed write fails the
+        booking, which the stream, the backfill or the per-order recovery
+        then retries.
+        """
+        if self.store_ctx is None:
+            return
+        self.store_ctx.replace_keyed_events(_INVERSE_MIRROR_EVENT, {
+            _INVERSE_MIRROR_KEY: {'contracts': self._inverse_net_contracts,
+                                  'base': self._inverse_net_base},
+        })
 
     def _inverse_core_size(self, side: str, contracts: float, avg_price: float) -> float:
         """Report an inverse position in the base the core was told it holds.
@@ -1355,6 +1414,7 @@ class _PositionsMixin(_BybitBase, ABC):
         self._inverse_net_base += sign * base
         if self._inverse_net_contracts == 0.0:
             self._inverse_net_base = 0.0
+        self._persist_inverse_mirror()
 
     def _net_inverse_mirror(self, side: str, contracts: float) -> None:
         """Take ``contracts`` of the ``side`` exposure off the inverse mirror.
@@ -1387,6 +1447,7 @@ class _PositionsMixin(_BybitBase, ABC):
         self._inverse_net_contracts = shifted
         if shifted == 0.0:
             self._inverse_net_base = 0.0
+        self._persist_inverse_mirror()
 
     # --- PositionPort transport surface (core one-way emulation) ---------------
     #

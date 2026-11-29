@@ -4141,6 +4141,61 @@ def __test_bybit_spot_port_transient_execution_read_is_one_warning_line__(caplog
     assert not records[0].exc_info
 
 
+def __test_bybit_inverse_restart_resumes_the_mirrored_base_of_the_run__(tmp_path):
+    """A restart reports the base the run's fills booked, not the venue average.
+
+    Replays bybit-inverse c432 / c433 / c436: a short of entries anchored at
+    different prices survived the cycle rotation, and the next process seeded
+    its mirror at the venue's average entry price. The core adopted a base a
+    fraction of a contract off the binding book and rejected the stored book.
+    The mirror the run stores with every change is resumed while the venue
+    still holds its contracts; a venue that holds fewer of them, or none on
+    that side, changed while no process ran and converts at its average.
+    """
+    plugin = _inverse_plugin(responses=[{'orderId': '1'}, {'orderId': '2'}])
+    store = BrokerStore(tmp_path / "inverse-mirror.sqlite", plugin_name=plugin.plugin_name)
+    identity = RunIdentity(strategy_id="mirror", symbol="BTCUSD", timeframe="1",
+                           account_id="inverse-mirror")
+    ctx = store.open_run(identity, script_source="// dup")
+    plugin.store_ctx = ctx
+    _inverse_entry_and_fill(plugin, pine_id='L1', price=76713.2, exec_id='x1')
+    _inverse_entry_and_fill(plugin, pine_id='L2', price=77010.9, exec_id='x2')
+    contracts = plugin._inverse_net_contracts
+    booked = plugin._inverse_net_base
+    assert contracts > 0.0 and booked > 0.0
+    average = contracts / booked
+    venue_average = round(average, 2)
+    assert contracts / venue_average != pytest.approx(booked, rel=1e-9, abs=0.0)
+    ctx.close()
+
+    for venue_size, side, expected in (
+            (contracts, 'Buy', booked),
+            (contracts + 10, 'Buy', booked + 10 / venue_average),
+            (contracts - 10, 'Buy', (contracts - 10) / venue_average),
+            (contracts, 'Sell', -contracts / venue_average),
+    ):
+        restarted = _inverse_plugin()
+        ctx = store.open_run(identity, script_source="// dup")
+        restarted.store_ctx = ctx
+        restarted._inverse_seed_net([_position_row(
+            symbol='BTCUSD', size=str(int(venue_size)), side=side,
+            avgPrice=str(venue_average),
+        )])
+        # What ``get_position`` reports to the core for that venue row.
+        reported = restarted._inverse_core_size(side.lower(), venue_size, venue_average)
+        signed = reported if side == 'Buy' else -reported
+        assert signed == pytest.approx(expected, rel=1e-12, abs=0.0)
+        ctx.close()
+        # Every case starts from the run's own stored mirror again.
+        restarted = _inverse_plugin()
+        ctx = store.open_run(identity, script_source="// dup")
+        restarted.store_ctx = ctx
+        restarted._inverse_net_contracts = contracts
+        restarted._inverse_net_base = booked
+        restarted._persist_inverse_mirror()
+        ctx.close()
+
+
 def __test_bybit_inverse_coidless_full_close_snaps_to_the_mirrored_base__():
     """A venue trading-stop closing the whole position lands the book on exactly flat.
 
