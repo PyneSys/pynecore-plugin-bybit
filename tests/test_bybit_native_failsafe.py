@@ -18,7 +18,9 @@ from types import SimpleNamespace
 import pytest
 
 from pynecore import lib
+from pynecore.core.broker import storage as storage_module
 from pynecore.core.broker.exceptions import (
+    BracketAttachAfterFillRejectedError,
     ExchangeOrderRejectedError,
     OrderDispositionUnknownError,
     OrderSkippedByPlugin,
@@ -54,11 +56,18 @@ from pynecore.core.broker.store_helpers import (
     LEG_KIND_SL_PARTIAL,
     LEG_STATE_ARMED,
     LEG_STATE_CASCADED_CANCEL,
+    create_bracket_ownership_row,
     create_engine_trigger_partial_leg_row,
+    iter_active_bracket_ownerships,
     update_engine_trigger_partial_leg_state,
 )
 from pynecore.core.broker.sync_engine import OrderSyncEngine
 
+import pynecore_bybit.events as events_module
+import pynecore_bybit.execution as execution_module
+import pynecore_bybit.failsafe as failsafe_module
+import pynecore_bybit.positions as positions_module
+import pynecore_bybit.protection as protection_module
 from pynecore_bybit import Bybit, BybitConfig
 from pynecore_bybit.exceptions import BybitAPIError, BybitConnectionError, BybitError
 from pynecore_bybit.failsafe import (
@@ -66,7 +75,16 @@ from pynecore_bybit.failsafe import (
     NATIVE_FAILSAFE_PUT_EVENT,
     TRADING_STOP_LAYERS_EVENT,
 )
-from pynecore_bybit.helpers import VENUE_CLOCK_LEAD_MAX_MS, VENUE_CLOCK_TRAIL_MAX_MS
+from pynecore_bybit.helpers import (
+    BRACKET_ATTACH_ANSWER_MAX_MS,
+    TRADING_STOP_WRITES_EVENT,
+    BRACKET_HANDOVERS_EVENT,
+    VENUE_CLOCK_LEAD_MAX_MS,
+    VENUE_CLOCK_TRAIL_MAX_MS,
+    trading_stop_writes,
+    bracket_lifetime_key,
+    bracket_stood_since_ms,
+)
 from pynecore_bybit.models import InstrumentInfo
 from pynecore_bybit.positions import POSITION_MODE_HEDGE, POSITION_MODE_ONE_WAY
 
@@ -2540,3 +2558,584 @@ def __test_teardown_retires_the_journalled_layers_a_failed_replacement_left__(
     assert __test_helper_levels(plugin)[-1] == ('0', '91000', '0')
     assert __test_helper_restarted(plugin)._trading_stop_layers_map()[0].owner == (
         None, None, None)
+
+
+# === Trading-stop handovers beside the fail-safe stop ======================
+
+def __test_helper_pin_clocks(monkeypatch, start_ms: int = 1_752_600_000_000) -> list[int]:
+    """Date the journal rows and the plugin's own wall-clock reads from one fixture clock.
+
+    Every store write takes the next millisecond; the plugin's wall clock
+    reads the same instant without advancing it.
+    """
+    now = [start_ms]
+
+    def store_clock() -> int:
+        now[0] += 1
+        return now[0]
+
+    def wall_clock() -> float:
+        return (now[0] + 0.5) / 1000
+
+    monkeypatch.setattr(storage_module, '_now_ms', store_clock)
+    for module in (events_module, execution_module, failsafe_module, protection_module,
+                   positions_module):
+        monkeypatch.setattr(module, 'epoch_time', wall_clock)
+    return now
+
+
+def __test_helper_stop_trail_envelope(*, bar_ts_ms: int = 1_752_600_000_000,
+                                      sl_price: float | None = 88000.0) -> DispatchEnvelope:
+    """The trailing exit ``Trail-X`` of entry ``Long``, with a stop-loss by default."""
+    return DispatchEnvelope(
+        intent=ExitIntent(
+            pine_id='Trail-X', from_entry='Long', symbol='BTCUSDT.P', side='sell',
+            qty=0.02, tp_price=None, sl_price=sl_price,
+            trail_price=105000.0, trail_offset=50.0,
+        ),
+        run_tag='t3st', bar_ts_ms=bar_ts_ms, coid_max_len=36,
+    )
+
+
+def __test_helper_stop_fire(exec_id: str, exec_ms: int, *, price: str = '88000') -> dict:
+    """A fired position stop-loss of the long one-way position at ``exec_ms``."""
+    return {
+        'symbol': 'BTCUSDT', 'category': 'linear', 'execType': 'Trade',
+        'execId': exec_id, 'orderId': f'venue-{exec_id}', 'orderLinkId': '',
+        'side': 'Sell', 'execQty': '0.02', 'execPrice': price, 'execFee': '0',
+        'execTime': str(exec_ms), 'closedSize': '0.02',
+        'stopOrderType': 'StopLoss', 'createType': 'CreateByStopLoss', 'seq': '100',
+    }
+
+
+def __test_helper_verdicts(plugin, monkeypatch) -> list[bool]:
+    """Collect the ``ambiguous`` flag of every execution judged as no own order's."""
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+    return entered
+
+
+def __test_helper_handover(plugin, coid: str) -> dict:
+    """The journalled handover of the ownership row ``coid`` (its newest lifetime in the run)."""
+    row = plugin.store_ctx.get_order_for_run_id(coid)
+    assert row is not None
+    return plugin.store_ctx.keyed_events_for_run_id(
+        BRACKET_HANDOVERS_EVENT)[bracket_lifetime_key(row)]
+
+
+def __test_helper_attach_answered(plugin, row) -> int:
+    """When the venue answered the newest journalled write of ownership ``row``'s bracket."""
+    key = bracket_lifetime_key(row)
+    leg = str((row.extras or {}).get('bracket_own_leg_id'))
+    writes = [write for write in trading_stop_writes(plugin.store_ctx.keyed_events_for_run_id(
+        TRADING_STOP_WRITES_EVENT).get(leg)) if key in write.owners]
+    assert writes and writes[-1].answered_ms is not None
+    return writes[-1].answered_ms
+
+
+def __test_helper_modify_behind_a_failsafe_write(plugin, monkeypatch, *, cancel: bool) -> str:
+    """Run a modify dropping ``Trail-X``'s stop-loss behind a fail-safe write in flight.
+
+    The fail-safe write holds the position's lock with its request in flight,
+    merged while the owner layer still held the old stop; the modify releases
+    the old row, journals its handover and waits for the lock. ``cancel``
+    ends the modify there, as a crash would; otherwise its replacement write
+    stays of unknown outcome. Returns the old row's client order id.
+    """
+    old = __test_helper_stop_trail_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    old_coid = next(row.client_order_id for row in iter_active_bracket_ownerships(
+        plugin.store_ctx))
+    actuator = plugin.publish_native_failsafe_sl
+    assert actuator is not None
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold(_body) -> None:
+        del plugin.during['/v5/position/trading-stop']
+        held.set()
+        release.wait()
+
+    plugin.during['/v5/position/trading-stop'] = hold
+    open_handovers = plugin._open_bracket_handovers
+
+    async def scenario() -> None:
+        opened = asyncio.Event()
+
+        def opening(*args, **kwargs):
+            saved = open_handovers(*args, **kwargs)
+            opened.set()
+            return saved
+
+        monkeypatch.setattr(plugin, '_open_bracket_handovers', opening)
+        write = asyncio.create_task(actuator(__test_helper_snapshot(85000.0, profit=120000.0)))
+        await asyncio.to_thread(held.wait)
+        modify = asyncio.create_task(plugin.modify_exit(old, __test_helper_stop_trail_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=None)))
+        await opened.wait()
+        if cancel:
+            modify.cancel()
+        release.set()
+        await write
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await modify
+        else:
+            with pytest.raises(BracketAttachAfterFillRejectedError):
+                await modify
+
+    asyncio.run(scenario())
+    return old_coid
+
+
+def __test_failsafe_write_merged_before_a_modify_does_not_settle_its_handover__(
+        tmp_path, monkeypatch):
+    """A fail-safe write carrying the old exit's levels leaves the old stop's handover pending.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The write was merged while the owner layer still held the old stop and
+    lands after the modify released the old row: the venue then carries the
+    old stop-loss again. With the replacement of unknown outcome, a later
+    stop-loss fire may be the old stop's: ambiguous, neither external nor the
+    fail-safe stop's.
+    """
+    plugin = __test_helper_plugin(tmp_path, "handover-failsafe-in-flight", [
+        {},                                             # the exit's attach
+        __test_helper_position(sl='88000', trail='5'),  # the fail-safe write's read
+        {},                                             # the fail-safe write
+        BybitAPIError("Server Timeout", ret_code=10000),  # the replacement
+        BybitConnectionError("network down"),           # its readback
+        BybitConnectionError("network down"),           # its bounded retry
+    ])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+
+    old_coid = __test_helper_modify_behind_a_failsafe_write(plugin, monkeypatch, cancel=False)
+
+    assert __test_helper_levels(plugin)[1] == ('120000', '88000', '5')
+    assert __test_helper_handover(plugin, old_coid)['until_ms'] is None
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+    fire = __test_helper_stop_fire(
+        'old-sl', int(time.time() * 1000) + VENUE_CLOCK_LEAD_MAX_MS + 1_000)
+    assert __test_helper_executions(plugin, fire) == []
+    assert entered == [True]
+
+
+def __test_restarted_failsafe_write_of_the_old_owner_levels_does_not_settle_the_handover__(
+        tmp_path, monkeypatch):
+    """A fail-safe write after a crash, merged with the old exit's journalled levels, settles nothing.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The process ended while the modify waited for the fail-safe write: the
+    journalled owner layer still holds the old stop. The restarted process's
+    next fail-safe write sends that stop again, so the old stop's handover
+    stays pending.
+    """
+    plugin = __test_helper_plugin(tmp_path, "handover-crash-in-await", [
+        {},
+        __test_helper_position(sl='88000', trail='5'),
+        {},
+    ])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    old_coid = __test_helper_modify_behind_a_failsafe_write(plugin, monkeypatch, cancel=True)
+    assert __test_helper_handover(plugin, old_coid)['until_ms'] is None
+
+    fresh = __test_helper_restarted(plugin, [
+        __test_helper_position(tp='120000', sl='88000', trail='5', seq=11), {}])
+    __test_helper_publish(fresh, __test_helper_snapshot(85000.0, profit=121000.0,
+                                                        generation=2))
+
+    assert __test_helper_levels(fresh) == [('121000', '88000', '5')]
+    assert __test_helper_handover(fresh, old_coid)['until_ms'] is None
+
+
+def __test_older_write_of_the_old_stop_landing_after_a_modify_does_not_settle_its_handover__(
+        tmp_path):
+    """A re-driven attach of the old stop landing after the modify leaves its handover pending.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The old exit's attach was re-driven (a dispatch bridge timeout) and its
+    write is still in flight when the modify releases the old row; the
+    replacement's write stays of unknown outcome. The re-driven write lands
+    last: the venue carries the old stop, whose handover must not end.
+    """
+    plugin = __test_helper_plugin(tmp_path, "handover-redrive", [
+        {},                                             # the exit's attach
+        BybitAPIError("Server Timeout", ret_code=10000),  # the replacement
+        BybitConnectionError("network down"),           # its readback
+        BybitConnectionError("network down"),           # its bounded retry
+        {},                                             # the re-driven attach
+    ])
+    __test_helper_entry(plugin)
+    old = __test_helper_stop_trail_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    old_coid = next(row.client_order_id for row in iter_active_bracket_ownerships(
+        plugin.store_ctx))
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold(_body) -> None:
+        del plugin.during['/v5/position/trading-stop']
+        held.set()
+        release.wait()
+
+    plugin.during['/v5/position/trading-stop'] = hold
+
+    async def scenario() -> None:
+        redrive = asyncio.create_task(plugin.execute_exit(old))
+        await asyncio.to_thread(held.wait)
+        with pytest.raises(BracketAttachAfterFillRejectedError):
+            await plugin.modify_exit(old, __test_helper_stop_trail_envelope(
+                bar_ts_ms=1_752_600_060_000, sl_price=None))
+        release.set()
+        await redrive
+
+    asyncio.run(scenario())
+
+    # The attach, its re-drive (answered last), the replacement and its retry.
+    assert __test_helper_levels(plugin) == [('0', '88000', '5'), ('0', '88000', '5'),
+                                            ('0', '0', '5'), ('0', '0', '5')]
+    assert __test_helper_handover(plugin, old_coid)['until_ms'] is None
+
+
+def __test_failsafe_fire_after_a_clear_left_it_on_the_position_is_not_the_cancelled_exits__(
+        tmp_path, monkeypatch):
+    """A stop-loss fire once the venue may have taken an exit's clear is not booked to that exit.
+
+    The exit's stop-loss won the stop field over a parent's fail-safe stop;
+    its cancel clears it, leaving the fail-safe stop on the position. The
+    venue may take the clear any time from its send on, so a stop-loss fire
+    from then until the release may be the fail-safe stop's: ambiguous, not
+    the cancelled exit's.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = __test_helper_plugin(tmp_path, "clear-leaves-failsafe", [
+        __test_helper_position(), {},   # the fail-safe write
+        {},                             # the exit's attach
+        {},                             # the cancel's clear
+    ])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(85000.0))
+    asyncio.run(plugin.execute_exit(__test_helper_stop_trail_envelope()))
+    coid = next(row.client_order_id for row in iter_active_bracket_ownerships(
+        plugin.store_ctx))
+    now[0] += 60_000
+    asyncio.run(plugin.execute_cancel(__test_helper_trail_cancel()))
+    assert __test_helper_levels(plugin)[-1] == ('0', '85000', '0')
+    released = plugin.store_ctx.get_order(coid)
+    assert released is not None and released.closed_ts_ms is not None
+    now[0] += 600_000
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+
+    events = __test_helper_executions(
+        plugin, __test_helper_stop_fire('fs-after-clear', released.closed_ts_ms, price='85000'))
+
+    assert [event.pine_id for event in events] == []
+    assert entered == [True]
+
+
+def __test_helper_attached_beside_a_failsafe(tmp_path, monkeypatch, name: str, *,
+                                             failsafe_gone: bool = False):
+    """The exit ``Trail-X`` attached its stop-loss on a position carrying a fail-safe stop.
+
+    The parent's fail-safe stop (85000) stood on the one-way position first;
+    with ``failsafe_gone`` it was taken off long before the attach. Returns
+    ``(plugin, row, clock)``.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    responses = [__test_helper_position(), {}]
+    if failsafe_gone:
+        responses += [__test_helper_position(sl='85000', seq=11), {}]
+    plugin = __test_helper_plugin(tmp_path, name, [*responses, {}])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(85000.0))
+    if failsafe_gone:
+        __test_helper_publish(plugin, __test_helper_snapshot(None, generation=2))
+    now[0] += 600_000
+    asyncio.run(plugin.execute_exit(__test_helper_stop_trail_envelope()))
+    row = next(iter(iter_active_bracket_ownerships(plugin.store_ctx)))
+    return plugin, row, now
+
+
+@pytest.mark.parametrize(('case', 'verdict'), [
+    ('in_band', 'ambiguous'),
+    ('after_band', 'owned'),
+    ('failsafe_gone', 'owned'),
+])
+def __test_stop_fire_in_the_attach_band_beside_a_failsafe_stop__(
+        tmp_path, monkeypatch, case, verdict):
+    """A stop-loss fire before the venue surely took an exit's attach may be the fail-safe stop's.
+
+    Until the venue takes the attach (at the latest its answer plus the venue
+    clock bound) the position carries the fail-safe stop it carried before:
+    a stop-loss fire then is the fail-safe's or the exit's, ambiguous. After
+    that it is the exit's, whose stop-loss wins the field. A fail-safe stop
+    the journal shows taken off long before the attach cannot have fired: the
+    fire is the exit's own.
+    """
+    plugin, row, now = __test_helper_attached_beside_a_failsafe(
+        tmp_path, monkeypatch, f"attach-band-failsafe-{case}",
+        failsafe_gone=case == 'failsafe_gone')
+    answered = __test_helper_attach_answered(plugin, row)
+    exec_ms = (answered + VENUE_CLOCK_LEAD_MAX_MS + 1 if case == 'after_band'
+               else bracket_stood_since_ms(row) + 1)
+    now[0] += 600_000
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+
+    events = __test_helper_executions(plugin, __test_helper_stop_fire('fire', exec_ms))
+
+    owned = verdict == 'owned'
+    assert [event.pine_id for event in events] == (['Trail-X'] if owned else [])
+    assert entered == ([] if owned else [True])
+
+
+@pytest.mark.parametrize(('case', 'verdict'), [
+    ('in_band', 'ambiguous'),
+    ('after_band', 'owned'),
+])
+def __test_hedge_stop_fire_in_the_amend_band_beside_a_failsafe_stop__(
+        tmp_path, monkeypatch, case, verdict):
+    """A hedge leg's bracket amend records its answer and holds the same band as the netting attach."""
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = __test_helper_plugin(tmp_path, f"hedge-band-{case}", [
+        __test_helper_position(idx=1), {}, {}], mode=POSITION_MODE_HEDGE)
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(85000.0))
+    now[0] += 600_000
+    create_bracket_ownership_row(
+        plugin.store_ctx, coid='attach-h:1', symbol='BTCUSDT.P', side='sell', qty=0.02,
+        intent_key=f'H-X{INTENT_KEY_SEP}Long', pine_entry_id='H-X', from_entry='Long',
+        leg_id='1', attach_coid='attach-h', tp_price=None, sl_price=88000.0,
+        trail_price=None, trail_offset=None)
+    asyncio.run(plugin.amend_bracket('BTCUSDT', '1', side='sell', tp_price=None,
+                                     sl_price=88000.0, trail_offset=None, qty=0.02,
+                                     coid='attach-h'))
+    row = plugin.store_ctx.get_order('attach-h:1')
+    assert row is not None
+    answered = __test_helper_attach_answered(plugin, row)
+    exec_ms = (answered + VENUE_CLOCK_LEAD_MAX_MS + 1 if case == 'after_band'
+               else bracket_stood_since_ms(row) + 1)
+    now[0] += 600_000
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+
+    events = __test_helper_executions(plugin, __test_helper_stop_fire('fire', exec_ms))
+
+    owned = verdict == 'owned'
+    assert [event.pine_id for event in events] == (['H-X'] if owned else [])
+    assert entered == ([] if owned else [True])
+
+
+def __test_restart_adoption_keeps_no_fire_from_the_attach_band_beside_a_failsafe_stop__(
+        tmp_path, monkeypatch):
+    """The restart adoption judges the attach band as the live attribution does.
+
+    Of two stop-loss fires while the bot was down, the one before the venue
+    surely took the exit's attach may be the fail-safe stop's and is left to
+    the venue snapshot clamp; the later one is the exit's own.
+    """
+    plugin, row, now = __test_helper_attached_beside_a_failsafe(
+        tmp_path, monkeypatch, "attach-band-adoption")
+    answered = __test_helper_attach_answered(plugin, row)
+    in_band = __test_helper_stop_fire('in-band', bracket_stood_since_ms(row) + 1)
+    after_band = __test_helper_stop_fire('after-band', answered + VENUE_CLOCK_LEAD_MAX_MS + 1)
+    now[0] += 600_000
+    fresh = __test_helper_restarted(plugin)
+
+    served: list[dict] = []
+
+    async def drain(_market, start_ms: int, end_ms: int) -> tuple[list[dict], bool]:
+        window = [fire for fire in (in_band, after_band)
+                  if start_ms <= int(fire['execTime']) <= end_ms]
+        served.extend(window)
+        return window, True
+
+    monkeypatch.setattr(fresh, '_drain_deriv_exec_window', drain)
+
+    assert asyncio.run(fresh._unbooked_venue_stop_executions(
+        fresh._market, now[0])) == [after_band]
+    assert in_band in served
+
+
+def __test_hedge_in_place_bracket_modify_keeps_the_band_of_the_first_amend__(
+        tmp_path, monkeypatch):
+    """A hedge leg's in-place modify does not reopen the band its first amend closed.
+
+    The core re-persists the same ownership row on a modify, replacing its
+    extras. The first amend surely stood on the leg long before the modify,
+    so a stop-loss fire between the two, processed after the modify, is the
+    exit's own whatever fail-safe stop stood on the leg before the first
+    amend.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = __test_helper_plugin(tmp_path, "hedge-modify-band", [
+        __test_helper_position(idx=1), {}, {}, {}], mode=POSITION_MODE_HEDGE)
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(85000.0))
+    now[0] += 600_000
+
+    def amend(sl_price: float) -> None:
+        create_bracket_ownership_row(
+            plugin.store_ctx, coid='attach-h:1', symbol='BTCUSDT.P', side='sell', qty=0.02,
+            intent_key=f'H-X{INTENT_KEY_SEP}Long', pine_entry_id='H-X', from_entry='Long',
+            leg_id='1', attach_coid='attach-h', tp_price=None, sl_price=sl_price,
+            trail_price=None, trail_offset=None)
+        asyncio.run(plugin.amend_bracket('BTCUSDT', '1', side='sell', tp_price=None,
+                                         sl_price=sl_price, trail_offset=None, qty=0.02,
+                                         coid='attach-h'))
+
+    amend(88000.0)
+    now[0] += 600_000
+    between_ms = now[0]
+    now[0] += 600_000
+    amend(88500.0)
+    now[0] += 600_000
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+
+    events = __test_helper_executions(plugin, __test_helper_stop_fire('between', between_ms))
+
+    assert [event.pine_id for event in events] == ['H-X']
+    assert entered == []
+
+
+@pytest.mark.parametrize(('case', 'verdict'), [
+    ('in_band', 'ambiguous'),
+    ('after_band', 'owned'),
+])
+def __test_netting_reattach_adding_a_stop_loss_opens_its_own_band__(
+        tmp_path, monkeypatch, case, verdict):
+    """A re-attach of the same netting row that adds the stop-loss has a band of its own.
+
+    The exit first trailed without a stop-loss, so the position's stop field
+    carried the parent's fail-safe stop. Its re-attach adds a stop-loss: a
+    stop-loss fire before the venue surely took that re-attach may be the
+    fail-safe stop's, ambiguous, though the row's first attach was answered
+    long before; once the venue surely took it, the fire is the exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = __test_helper_plugin(tmp_path, f"netting-reattach-adds-sl-{case}", [
+        __test_helper_position(), {}, {}, {}])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(85000.0))
+    now[0] += 600_000
+    asyncio.run(plugin.execute_exit(__test_helper_stop_trail_envelope(sl_price=None)))
+    now[0] += 600_000
+    reattach_ms = now[0]
+    asyncio.run(plugin.execute_exit(__test_helper_stop_trail_envelope()))
+    rows = list(iter_active_bracket_ownerships(plugin.store_ctx))
+    assert len(rows) == 1 and bracket_stood_since_ms(rows[0]) < reattach_ms - 600_000
+    exec_ms = (now[0] + VENUE_CLOCK_LEAD_MAX_MS + 1 if case == 'after_band'
+               else reattach_ms + 2)
+    now[0] += 600_000
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+
+    events = __test_helper_executions(
+        plugin, __test_helper_stop_fire('re-attach', exec_ms, price='85000'))
+
+    owned = verdict == 'owned'
+    assert [event.pine_id for event in events] == (['Trail-X'] if owned else [])
+    assert entered == ([] if owned else [True])
+
+
+@pytest.mark.parametrize(('case', 'verdict'), [
+    ('in_band', 'ambiguous'),
+    ('after_band', 'owned'),
+])
+def __test_take_profit_fire_in_the_attach_band_after_a_failsafe_profit_was_taken_off__(
+        tmp_path, monkeypatch, case, verdict):
+    """A take-profit fire in an attach's band may be a fail-safe's whose profit is gone since.
+
+    A parent's fail-safe component carried a profit level on the position,
+    taken off before the exit's attach. The layers show what the position is
+    made of now, not what it carried when a fire delivered late executed:
+    a take-profit fire before the venue surely took the attach is ambiguous;
+    one after that is the exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = __test_helper_plugin(tmp_path, f"tp-band-{case}", [
+        __test_helper_position(), {},
+        __test_helper_position(sl='85000', tp='120000', seq=11), {}, {}])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(85000.0, profit=120000.0))
+    __test_helper_publish(plugin, __test_helper_snapshot(None, generation=2))
+    now[0] += 600_000
+    asyncio.run(plugin.execute_exit(DispatchEnvelope(
+        intent=ExitIntent(
+            pine_id='Trail-X', from_entry='Long', symbol='BTCUSDT.P', side='sell',
+            qty=0.02, tp_price=110000.0, sl_price=None,
+            trail_price=105000.0, trail_offset=50.0,
+        ),
+        run_tag='t3st', bar_ts_ms=1_752_600_000_000, coid_max_len=36,
+    )))
+    row = next(iter(iter_active_bracket_ownerships(plugin.store_ctx)))
+    exec_ms = (__test_helper_attach_answered(plugin, row) + VENUE_CLOCK_LEAD_MAX_MS + 1
+               if case == 'after_band' else bracket_stood_since_ms(row) + 1)
+    now[0] += 600_000
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+
+    events = __test_helper_executions(plugin, {
+        **__test_helper_stop_fire('tp', exec_ms, price='110000'),
+        'stopOrderType': 'TakeProfit', 'createType': 'CreateByTakeProfit'})
+
+    owned = verdict == 'owned'
+    assert [event.pine_id for event in events] == (['Trail-X'] if owned else [])
+    assert entered == ([] if owned else [True])
+
+
+@pytest.mark.parametrize(('case', 'verdict'), [
+    ('just_written', 'ambiguous'),
+    ('long_after', 'owned'),
+])
+def __test_stop_fire_of_a_row_without_journalled_writes_beside_a_failsafe_stop__(
+        tmp_path, monkeypatch, case, verdict):
+    """A row with no journalled write is in its attach band only as long as any write can take.
+
+    A row written before the journal held its writes says nothing of when
+    its attach was answered: right after its writing a stop-loss fire may be
+    the fail-safe stop's, ambiguous; once the longest any attach can take to
+    be answered (plus the venue clock bound) has passed, the fire is the
+    exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = __test_helper_plugin(tmp_path, f"no-writes-{case}", [__test_helper_position(), {}])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, level=85000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(85000.0))
+    now[0] += 600_000
+    create_bracket_ownership_row(
+        plugin.store_ctx, coid='attach-n:0', symbol='BTCUSDT.P', side='sell', qty=0.02,
+        intent_key=f'N-X{INTENT_KEY_SEP}Long', pine_entry_id='N-X', from_entry='Long',
+        leg_id='0', attach_coid='attach-n', tp_price=None, sl_price=88000.0,
+        trail_price=None, trail_offset=None)
+    row = plugin.store_ctx.get_order('attach-n:0')
+    assert row is not None
+    since = bracket_stood_since_ms(row)
+    exec_ms = (since + BRACKET_ATTACH_ANSWER_MAX_MS + VENUE_CLOCK_LEAD_MAX_MS + 1
+               if case == 'long_after' else since + 1)
+    now[0] = exec_ms + 600_000
+    entered = __test_helper_verdicts(plugin, monkeypatch)
+
+    events = __test_helper_executions(plugin, __test_helper_stop_fire('no-writes', exec_ms))
+
+    owned = verdict == 'owned'
+    assert [event.pine_id for event in events] == (['N-X'] if owned else [])
+    assert entered == ([] if owned else [True])

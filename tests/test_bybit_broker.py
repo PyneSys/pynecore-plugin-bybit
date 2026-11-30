@@ -2,6 +2,8 @@
 @pyne
 """
 import asyncio
+import contextlib
+import functools
 import logging
 import sqlite3
 import time
@@ -36,7 +38,7 @@ from pynecore.core.broker.models import (
     OrderType,
     QuarantineKind,
 )
-from pynecore.core.broker.idempotency import KIND_ENTRY
+from pynecore.core.broker.idempotency import KIND_ENTRY, KIND_EXIT_SL
 from pynecore.core.broker.run_identity import RunIdentity
 from pynecore.core.broker.spot_inventory import SpotInventoryManager
 from pynecore.core.broker.storage import (
@@ -49,34 +51,52 @@ from pynecore.core.broker.parked_dispatch import (
     ParkedDispatchResolver, ParkedOutcome, ParkedVerdict,
 )
 from pynecore.core.broker.store_helpers import (
+    BRACKET_OWN_STATE_CLEARING,
+    BRACKET_OWN_STATE_RELEASED,
     CLOSE_ENDED_PARTIALLY_EVENT,
     CLOSE_ENDED_UNFILLED_EVENT,
     CLOSE_EXECUTED_QTY_KEY,
     ENTRY_KIND_POSITION,
     ENTRY_KIND_WORKING,
+    EXTRAS_KEY_BRACKET_OWN_CLEAR_COID,
+    EXTRAS_KEY_BRACKET_OWN_LEG_ID,
+    EXTRAS_KEY_BRACKET_OWN_SL,
+    create_bracket_ownership_row,
     create_close_leg_row,
     mark_rejected,
+    update_bracket_ownership_state,
 )
 from pynecore.core.broker.sync_engine import OrderSyncEngine
 
 import pynecore_bybit.events as events_module
 import pynecore_bybit.execution as execution_module
+import pynecore_bybit.failsafe as failsafe_module
+import pynecore_bybit.positions as positions_module
+import pynecore_bybit.protection as protection_module
 from pynecore_bybit import Bybit, BybitConfig
 from pynecore_bybit.exceptions import (
     BybitAPIError, BybitConnectionError, BybitError, traceback_wanted,
 )
 from pynecore_bybit.helpers import (
+    TRADING_STOP_WRITES_EVENT,
+    BRACKET_HANDOVERS_EVENT,
     ENTRY_CANCEL_CUM_EXEC_EXTRA,
     ENTRY_REMAINDER_CANCELLED_EXTRA,
     ENTRY_TERMINAL_EVENT_OWED_EXTRA,
+    EXECUTION_SINCE_SKEW_MS,
+    VENUE_CLOCK_LEAD_MAX_MS,
     VENUE_CLOCK_TRAIL_MAX_MS,
     base_to_contracts,
+    bracket_lifetime_key,
     bracket_stood_since_ms,
     bracket_stood_until_ms,
     contracts_to_base,
     format_decimal,
     quantize_qty,
     round_price,
+    trading_stop_key,
+    trading_stop_levels,
+    trading_stop_writes,
     wire_link_id,
 )
 from pynecore_bybit.inventory import spot_port_for
@@ -3597,6 +3617,53 @@ def __test_bybit_stop_fill_at_the_venue_clock_bound_of_the_bracket_writing__(
     assert entered == {'owned': [], 'ambiguous': [True], 'external': [False]}[verdict]
 
 
+@pytest.mark.parametrize(('lag_ms', 'verdict'), [
+    (0, 'owned'),
+    (1, 'ambiguous'),
+    (VENUE_CLOCK_LEAD_MAX_MS, 'ambiguous'),
+    (VENUE_CLOCK_LEAD_MAX_MS + 1, 'external'),
+])
+def __test_bybit_stop_fill_at_the_venue_clock_bound_of_the_bracket_release__(
+        tmp_path, monkeypatch, lag_ms, verdict):
+    """The venue clock leads the local one by a bounded time, and no more.
+
+    A row is released once the write that took its bracket off the venue was
+    answered, and the venue took that write at a venue time no more than
+    ``VENUE_CLOCK_LEAD_MAX_MS`` after the local answer. So the bracket's own
+    fire carries an ``execTime`` no later than the release plus that bound:
+    up to the release it is the run's, a millisecond past the bound it is
+    not. Inside the bound but after the release it is the bracket's only
+    when the venue clock led, and may be a stop set since: ambiguous, left to
+    the disappearance reconcile, never external.
+    """
+    from pynecore.core.broker.store_helpers import (
+        BRACKET_OWN_STATE_RELEASED, update_bracket_ownership_state,
+    )
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "release-clock-bound")
+    _seed_bracket_ownership(plugin)
+    now[0] += 60_000
+    update_bracket_ownership_state(
+        plugin.store_ctx, coid="attach-s:2",
+        new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+    row = plugin.store_ctx.get_order("attach-s:2")
+    assert row is not None and row.closed_ts_ms is not None
+    now[0] += 600_000
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+
+    events = plugin._backfill_one_execution(
+        _venue_stop_execution(execTime=str(row.closed_ts_ms + lag_ms)), plugin._market)
+
+    owned = verdict == 'owned'
+    assert [(event.pine_id, event.from_entry) for event in events] == (
+        [('S-X', 'S')] if owned else [])
+    assert entered == {'owned': [], 'ambiguous': [True], 'external': [False]}[verdict]
+
+
 @pytest.mark.parametrize(('exec_side', 'bracket_side', 'leg_id'), [
     ('Sell', 'sell', '1'),
     ('Buy', 'buy', '2'),
@@ -4343,6 +4410,84 @@ def __test_bybit_modify_persist_failure_keeps_the_old_owner__(tmp_path, monkeypa
     assert [row.client_order_id for row in rows] == [first_coid]
 
 
+@pytest.mark.parametrize('outcome', ['refused', 'quarantined', 'crossed', 'flat', 'persist_failure'])
+def __test_bybit_same_anchor_modify_that_never_took_effect_keeps_the_old_stop__(
+        tmp_path, monkeypatch, outcome):
+    """A modify the core sends (the exit's pinned dispatch anchor) whose write never took effect.
+
+    The re-attach rewrites the exit's own row in place before the write
+    leaves. Refused, kept back by the quarantine, refused for a crossed
+    level, refused on a flat position, or never sent because the row's
+    rewrite failed: the venue still carries the old stop, so the row keeps
+    the old levels and lifetime and its record of writes holds the old
+    write only. The old stop-loss's fire afterwards is the exit's own; on
+    the flat position the row is released, the record gains an answered
+    entry putting no field on the position (the flat position carries no
+    trading stop), and the fire that flattened it is the exit's too.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, f"same-anchor-modify-{outcome}")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    before = _active_netting_ownership_rows(plugin)[0]
+    record = plugin.store_ctx.keyed_events_for_run_id(TRADING_STOP_WRITES_EVENT)
+    now[0] += 600_000
+    new = _trail_exit_envelope(sl_price=95000.0)
+    assert new.client_order_id(KIND_EXIT_SL) == old.client_order_id(KIND_EXIT_SL)
+    if outcome == 'persist_failure':
+        def failing_persist(*_args, **_kwargs):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(execution_module, 'create_bracket_ownership_row', failing_persist)
+        with pytest.raises(sqlite3.OperationalError):
+            asyncio.run(plugin.modify_exit(old, new))
+        assert len(plugin.calls) == 1
+    else:
+        plugin._responses.append({
+            'refused': BybitAPIError("tp price invalid", ret_code=110092),
+            'quarantined': VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
+            'crossed': BybitAPIError(
+                "StopLoss:950000000 set for Buy position should lower than "
+                "base_price:940000000??LastPrice", ret_code=10001),
+            'flat': BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001),
+        }[outcome])
+        with pytest.raises((BracketAttachAfterFillRejectedError,
+                            VenueWritesQuarantinedError)) as raised:
+            asyncio.run(plugin.modify_exit(old, new))
+        if outcome == 'crossed':
+            assert raised.value.level_crossed is True
+        if outcome == 'flat':
+            assert raised.value.qty == 0.0
+    after = plugin.store_ctx.get_order(before.client_order_id)
+    assert after is not None
+    assert (after.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_SL) == 90000.0
+    assert bracket_lifetime_key(after) == bracket_lifetime_key(before)
+    journal = plugin.store_ctx.keyed_events_for_run_id(TRADING_STOP_WRITES_EVENT)
+    if outcome == 'flat':
+        assert journal['0']['writes'][:-1] == record['0']['writes']
+        bare = trading_stop_writes(journal['0'])[-1]
+        assert (bare.fields, bare.owners) == ((False, False, False), ())
+        assert bare.answered_ms is not None
+    else:
+        assert journal == record
+    if outcome == 'flat':
+        assert after.closed_ts_ms is not None
+        exec_ms = after.closed_ts_ms
+    else:
+        assert after.closed_ts_ms is None
+        exec_ms = now[0] + 60_000
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('fire', exec_ms), plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in events] == [
+        ('Trail-X', LegType.STOP_LOSS)]
+    assert entered == []
+
+
 def __test_bybit_modify_dropping_the_trail_clears_then_places_legs__(tmp_path):
     """Trail->no-trail modify: explicit clear, then the order-leg bracket."""
     plugin = _linear_plugin(responses=[
@@ -4365,6 +4510,10835 @@ def __test_bybit_modify_dropping_the_trail_clears_then_places_legs__(tmp_path):
     assert clear_body['takeProfit'] == clear_body['stopLoss'] \
            == clear_body['trailingStop'] == '0'
     assert _active_netting_ownership_rows(plugin) == []
+
+
+def __test_helper_pin_clocks(monkeypatch, start_ms: int = _VENUE_STOP_EPOCH_MS) -> list[int]:
+    """Date the journal rows and the plugin's own wall-clock reads from one fixture clock.
+
+    The store stamps rows (:func:`_pin_store_clock`) and the plugin reads
+    the wall clock for the times it journals itself (a handover's end, a
+    removal's send): both follow the returned one-item list, so the bounds
+    the attribution derives from them compare as they do live.
+    """
+    now = _pin_store_clock(monkeypatch, start_ms)
+
+    def wall_clock() -> float:
+        return (now[0] + 0.5) / 1000
+
+    for module in (events_module, execution_module, failsafe_module, protection_module,
+                   positions_module):
+        monkeypatch.setattr(module, 'epoch_time', wall_clock)
+    return now
+
+
+def __test_helper_handover_record(plugin, coid: str) -> dict:
+    """The journalled handover of the ownership row ``coid`` (its newest lifetime in the run)."""
+    row = plugin.store_ctx.get_order_for_run_id(coid)
+    assert row is not None
+    return plugin.store_ctx.keyed_events_for_run_id(
+        BRACKET_HANDOVERS_EVENT)[bracket_lifetime_key(row)]
+
+
+def __test_helper_netting_stop_fire(exec_id: str, exec_ms: int, *,
+                                    stop_type: str = 'StopLoss') -> dict:
+    """A fired trading stop of the long netting position the trail exits protect.
+
+    Each fire is its own venue order: a later execution of the same order
+    would claim only what the earlier ones left.
+    """
+    return _venue_stop_execution(
+        execId=exec_id, orderId=f"venue-{exec_id}", stopOrderType=stop_type, side='Sell',
+        execQty='0.002', closedSize='0.002', execTime=str(exec_ms))
+
+
+def __test_helper_window_drain(fires: list[dict]):
+    """A stand-in for the execution-history read returning the ``fires`` inside the window it is asked for."""
+
+    async def drain(_market, start_ms: int, end_ms: int) -> tuple[list[dict], bool]:
+        return [fire for fire in fires if start_ms <= int(fire['execTime']) <= end_ms], True
+
+    return drain
+
+
+def __test_helper_record_verdicts(plugin, monkeypatch) -> list[bool]:
+    """Collect the ``ambiguous`` flag of every execution judged as no own order's."""
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+    return entered
+
+
+def __test_helper_crashed_superseding_dispatch(tmp_path, monkeypatch, name: str):
+    """A run whose process ended with a superseding dispatch's write in flight.
+
+    The exit ``Trail-X`` stood as take-profit, stop-loss and trailing stop
+    under one dispatch id; a write under another id superseded its row (the
+    hand-over of :data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`) and
+    dropped the stop-loss. The core's own modify keeps the exit's pinned
+    dispatch anchor and re-attaches the same row instead; this models only
+    the plugin's ``supersedes`` hand-over. Returns ``(fresh plugin, old
+    row)``, the fresh plugin a restarted process on the same run.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, name)
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    first_coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    now[0] += 600_000
+
+    class ProcessDied(BaseException):
+        """The process ended with a request in flight."""
+
+    async def died(*_args, **_kwargs):
+        raise ProcessDied()
+
+    monkeypatch.setattr(plugin, '_call', died)
+    with pytest.raises(ProcessDied):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=None)))
+    released = plugin.store_ctx.get_order(first_coid)
+    assert released is not None and released.closed_ts_ms is not None
+    return __test_helper_restart(plugin, store, identity), released
+
+
+def __test_bybit_restart_adoption_reads_the_old_stop_fire_of_a_modify_in_flight_at_a_crash__(
+        tmp_path, monkeypatch):
+    """A fire of the stop a modify was replacing when the process died is the run's own.
+
+    The core's modify re-attaches the exit's own row; the process died with
+    that write in flight, so the row declares the new levels (no stop-loss)
+    while the venue may still carry the old ones. A stop-loss fire stamped
+    before the write left, never booked before the crash, is read by the
+    restart adoption as the run's own; one stamped after it left may be the
+    old stop's or none, and is left to the venue snapshot clamp.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, "same-anchor-crash")
+    plugin.store_ctx.upsert_order(
+        'entry-1', symbol='BTCUSDT', side='buy', qty=0.002, filled_qty=0.002,
+        state='confirmed', intent_key='entry-1', pine_entry_id='Long',
+        extras={'kind': ENTRY_KIND_POSITION})
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+
+    class ProcessDied(BaseException):
+        """The process ended with a request in flight."""
+
+    async def died(*_args, **_kwargs):
+        raise ProcessDied()
+
+    monkeypatch.setattr(plugin, '_call', died)
+    with pytest.raises(ProcessDied):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(sl_price=None)))
+    sent_ms = __test_helper_attach_writes(
+        plugin, _active_netting_ownership_rows(plugin)[0])[-1].sent_ms
+    fresh = __test_helper_restart(plugin, store, identity)
+    before = __test_helper_netting_stop_fire('before', sent_ms - VENUE_CLOCK_TRAIL_MAX_MS - 1)
+    after = __test_helper_netting_stop_fire('after', sent_ms + 30_000)
+    now[0] += 600_000
+
+    monkeypatch.setattr(fresh, '_drain_deriv_exec_window',
+                        __test_helper_window_drain([before, after]))
+
+    assert asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0])) == [before]
+
+
+@pytest.mark.parametrize(('stamped', 'verdict'), [
+    ('before_send', 'owned'),
+    ('after_send', 'ambiguous'),
+])
+def __test_bybit_modify_old_stop_fire_while_the_replacement_is_in_flight_is_never_external__(
+        tmp_path, monkeypatch, stamped, verdict):
+    """The stop a modify replaces is never external while the venue may still carry it.
+
+    The core's modify re-attaches the exit's own row (same dispatch anchor):
+    the row declares the new levels before the write leaves, and the venue
+    carries the old stop until it takes that write. A fire of the stop-loss
+    field the re-attach drops, delivered while the write is in flight:
+    stamped before the write left (beyond the venue clock bound) it is the
+    exit's own; stamped after, it may be the old stop's or one set since the
+    venue took the write, so it is ambiguous, never external.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, f"net-modify-in-flight-{stamped}")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    original_call = plugin._call
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+    fired: list[list] = []
+
+    async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+        if endpoint == '/v5/position/trading-stop' and not fired:
+            row = _active_netting_ownership_rows(plugin)[0]
+            sent_ms = __test_helper_attach_writes(plugin, row)[-1].sent_ms
+            exec_ms = (sent_ms - VENUE_CLOCK_TRAIL_MAX_MS - 1
+                       if stamped == 'before_send' else sent_ms + 1_000)
+            fired.append(plugin._translate_executions({
+                'topic': 'execution', 'data': [__test_helper_netting_stop_fire('fire', exec_ms)],
+            }, plugin._market))
+        return await original_call(endpoint, params, method=method, body=body, auth=auth)
+
+    monkeypatch.setattr(plugin, '_call', call)
+    asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(sl_price=None)))
+
+    owned = verdict == 'owned'
+    assert [[(event.pine_id, event.from_entry, event.leg_type) for event in events]
+            for events in fired] == (
+        [[('Trail-X', 'Long', LegType.STOP_LOSS)]] if owned else [[]])
+    assert entered == ([] if owned else [True])
+
+
+def __test_bybit_modify_of_unknown_outcome_keeps_the_old_stop_until_released__(
+        tmp_path, monkeypatch):
+    """A re-attach of unknown outcome keeps the old stop's fires from external until its row ends.
+
+    The core's modify re-attaches the exit's own row; its write may or may
+    not have reached the venue, so the venue may still carry the old stop:
+    its fire, delivered after the escalation, is ambiguous, not external.
+    The cancel's clear the venue confirms releases the row: a fire within
+    the venue clock bound after the clear's answer is still ambiguous, one
+    past the bound is not the exit's.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        BybitAPIError("Server Timeout", ret_code=10000),
+        BybitConnectionError("network down"),   # readback
+        BybitConnectionError("network down"),   # bounded retry
+        {},                                     # the cancel's clear
+    ])
+    _attach_store(plugin, tmp_path, "net-modify-unknown")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    now[0] += 600_000
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(sl_price=None)))
+    row = _active_netting_ownership_rows(plugin)[0]
+    writes = __test_helper_attach_writes(plugin, row)
+    assert row.client_order_id == coid and writes[-1].answered_ms is None
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+    now[0] += 60_000
+
+    pending = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('pending', writes[-1].sent_ms + 5_000), plugin._market)
+    assert pending == [] and entered == [True]
+
+    assert __test_helper_cancel_trail_exit(plugin) is True
+    released = plugin.store_ctx.get_order(coid)
+    assert released is not None and released.closed_ts_ms is not None
+    clear = __test_helper_position_writes(plugin)[-1]
+    assert clear.owners == () and clear.answered_ms is not None
+    now[0] += 600_000
+
+    inside = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('inside', clear.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1),
+        plugin._market)
+    past = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('past', clear.answered_ms + VENUE_CLOCK_LEAD_MAX_MS),
+        plugin._market)
+    assert inside == [] and past == []
+    assert entered == [True, True, False]
+
+
+def __test_bybit_not_modified_clear_settles_an_earlier_clear_of_unknown_outcome__(
+        tmp_path, monkeypatch):
+    """A clear answered "not modified" proves the position bare, settling an earlier clear of unknown outcome.
+
+    ``Trail-X``'s cancel sent a clear whose outcome is unknown (a server
+    timeout); the retried cancel's clear is answered "not modified": by
+    then the venue carried no trading stop. That clear stays in the
+    position's history, answered, so the earlier clear no longer keeps
+    every later fire open: a stop-loss fire within the venue clock bound
+    of the answer may have executed before the venue took either clear and
+    is ``Trail-X``'s, one past it is no exit's.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "not-modified-settles")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    plugin._responses.append(BybitAPIError("Server Timeout", ret_code=10000))
+    with pytest.raises(OrderDispositionUnknownError):
+        __test_helper_cancel_trail_exit(plugin)
+    unknown = __test_helper_position_writes(plugin)[-1]
+    assert unknown.fields == (False, False, False) and unknown.answered_ms is None
+    now[0] += 600_000
+    plugin._responses.append(BybitAPIError("not modified", ret_code=34040))
+    assert __test_helper_cancel_trail_exit(plugin, bar_ts_ms=1_752_600_180_000) is True
+    settling = __test_helper_position_writes(plugin)[-1]
+    assert settling.write_id != unknown.write_id
+    assert (settling.fields, settling.owners) == ((False, False, False), ())
+    assert settling.answered_ms is not None
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    inside = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'inside', settling.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1), plugin._market)
+    past = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'past', settling.answered_ms + VENUE_CLOCK_LEAD_MAX_MS), plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in inside] == [
+        ('Trail-X', LegType.STOP_LOSS)]
+    assert past == []
+    assert entered == [False]
+
+
+@pytest.mark.parametrize('proof', ['zero_position_modify', 'flat_view', 'flipped_view',
+                                   'flat_sweep'])
+def __test_bybit_every_proof_of_a_bare_position_ends_the_runs_stop__(
+        tmp_path, monkeypatch, proof):
+    """A position the venue proved bare carries none of the run's stops, its exit's row live or not.
+
+    A modify refused on a zero position, a view of the position flat or on
+    the other side, and the flat sweep each prove the venue took the
+    position's trading stop off. The position's history records it as an
+    answered entry putting no field on it: a stop-loss fire within the
+    venue clock bound of the proof may have executed before and is
+    ``Trail-X``'s, one past it is no exit's, never ambiguous.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, f"bare-proof-{proof}")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    if proof == 'zero_position_modify':
+        plugin._responses.append(BybitAPIError("can not set tp/sl/ts for zero position",
+                                               ret_code=10001))
+        with pytest.raises(BracketAttachAfterFillRejectedError):
+            asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(tp_price=111000.0)))
+    elif proof == 'flat_sweep':
+        plugin._ingest_position_sizes([_position_row()])
+        plugin._close_entry_rows_when_flat(plugin._market)
+    else:
+        plugin._observe_position_rows(
+            [_position_row() if proof == 'flat_view'
+             else _position_row(size='0.002', side='Sell')],
+            plugin._market, read_started_at=None)
+    bare = __test_helper_position_writes(plugin)[-1]
+    assert (bare.fields, bare.owners) == ((False, False, False), ())
+    assert bare.answered_ms is not None
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    inside = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'inside', bare.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1), plugin._market)
+    past = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'past', bare.answered_ms + VENUE_CLOCK_LEAD_MAX_MS), plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in inside] == [
+        ('Trail-X', LegType.STOP_LOSS)]
+    assert past == []
+    assert entered == [False]
+
+
+def __test_bybit_superseding_dispatch_restart_adoption_reads_a_fire_of_a_pending_handover__(
+        tmp_path, monkeypatch):
+    """A handover a crash left pending keeps the old stop the run's own after the restart.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The process ended with the replacement's write in flight. A fire of the
+    old stop stamped before that write left, never booked before the crash,
+    is the run's own: the restart adoption reads it, on the stop-loss field
+    only the old stop carried. One stamped after the write left may be
+    another stop's, and is left to the venue snapshot clamp.
+    """
+    fresh, released = __test_helper_crashed_superseding_dispatch(
+        tmp_path, monkeypatch, "handover-crash")
+    assert released.closed_ts_ms is not None
+    before = __test_helper_netting_stop_fire(
+        'before', released.closed_ts_ms - VENUE_CLOCK_TRAIL_MAX_MS - 30_000)
+    after = __test_helper_netting_stop_fire('after', released.closed_ts_ms + 30_000)
+
+    monkeypatch.setattr(fresh, '_drain_deriv_exec_window',
+                        __test_helper_window_drain([before, after]))
+
+    assert asyncio.run(fresh._unbooked_venue_stop_executions(
+        fresh._market, released.closed_ts_ms + 60_000)) == [before]
+
+
+@pytest.mark.parametrize(('view', 'settled'), [
+    ('replacement', True),
+    ('flat', True),
+    ('old', False),
+])
+def __test_bybit_superseding_dispatch_venue_view_settles_a_pending_stop_handover__(
+        tmp_path, monkeypatch, view, settled):
+    """A position view settles a handover a crash left pending, unless it shows the old stop.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The view shows what the venue carries: the replacement's levels prove its
+    write landed, and a flat position carries no stop at all. A view still
+    showing the old levels proves nothing ended, and the handover stays
+    pending.
+    """
+    fresh, released = __test_helper_crashed_superseding_dispatch(
+        tmp_path, monkeypatch, f"handover-view-{view}")
+    rows = {
+        'replacement': [_position_row(size='0.002', side='Buy', takeProfit='110000',
+                                      stopLoss='0', trailingStop='5')],
+        'flat': [_position_row()],
+        'old': [_position_row(size='0.002', side='Buy', takeProfit='110000',
+                              stopLoss='90000', trailingStop='5')],
+    }[view]
+
+    fresh._observe_position_rows(rows, fresh._market, read_started_at=None)
+
+    record = __test_helper_handover_record(fresh, released.client_order_id)
+    assert (record['until_ms'] is not None) is settled
+
+
+@pytest.mark.parametrize(('exec_offset_ms', 'verdict'), [
+    (-VENUE_CLOCK_TRAIL_MAX_MS - 1, 'owned'),
+    (-VENUE_CLOCK_TRAIL_MAX_MS, 'owned'),
+    (None, 'ambiguous'),
+    (VENUE_CLOCK_LEAD_MAX_MS * 100, 'ambiguous'),
+])
+def __test_bybit_superseding_dispatch_fire_of_a_stop_with_a_pending_handover_by_the_clock_bound__(
+        tmp_path, monkeypatch, exec_offset_ms, verdict):
+    """A pending handover owns a fire surely only before its replacement's write may have landed.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The superseded row was released right before the replacement's write
+    left, and the venue may take that write at any venue time from its
+    journalled send minus ``VENUE_CLOCK_TRAIL_MAX_MS`` on, for as long as the
+    handover is pending. A fire before the release is the exit's own, as it
+    was when judged the moment it executed: the superseded row stood then,
+    and the venue carried its stop-loss or, having taken the replacement's
+    write early, none. One after the release (the present included, and one
+    stamped after the present by a leading venue clock) is ambiguous, never
+    external.
+
+    :param exec_offset_ms: The fire's ``execTime`` relative to the
+        replacement's journalled send; ``None`` for the present.
+    """
+    fresh, released = __test_helper_crashed_superseding_dispatch(
+        tmp_path, monkeypatch, "handover-pending-bound")
+    assert released.closed_ts_ms is not None
+    replacement = __test_helper_position_writes(fresh)[-1]
+    assert replacement.answered_ms is None and replacement.sent_ms >= released.closed_ts_ms
+    entered = __test_helper_record_verdicts(fresh, monkeypatch)
+    now_ms = int(execution_module.epoch_time() * 1000)
+    exec_ms = now_ms if exec_offset_ms is None else replacement.sent_ms + exec_offset_ms
+
+    events = fresh._backfill_one_execution(
+        __test_helper_netting_stop_fire('fire', exec_ms), fresh._market)
+
+    owned = verdict == 'owned'
+    assert [event.pine_id for event in events] == (['Trail-X'] if owned else [])
+    assert entered == ([] if owned else [True])
+
+
+@pytest.mark.parametrize('proof', ['clear_on_flat', 'flipped_view', 'flat_sweep'])
+def __test_bybit_superseding_dispatch_every_proof_of_a_flat_position_settles_a_pending_handover__(
+        tmp_path, monkeypatch, proof):
+    """The venue takes a position's trading stop off when the position closes or flips.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    A clear the venue refuses on a zero position, a view of the one-way
+    position on the other side, and the flat sweep's venue view each prove
+    the old stop gone, whether or not a view of the flat leg was ever seen.
+    """
+    fresh, released = __test_helper_crashed_superseding_dispatch(
+        tmp_path, monkeypatch, f"handover-flat-{proof}")
+    market = fresh._market
+    started_ms = int(execution_module.epoch_time() * 1000)
+    if proof == 'clear_on_flat':
+        fresh._responses.append(BybitAPIError(
+            "can not set tp/sl/ts for zero position", ret_code=10001))
+        assert asyncio.run(fresh.execute_cancel(DispatchEnvelope(
+            intent=CancelIntent(pine_id='Trail-X', symbol='BTCUSDT', from_entry='Long'),
+            run_tag='t3st', bar_ts_ms=1_752_600_120_000, coid_max_len=36,
+        ))) is True
+    elif proof == 'flipped_view':
+        fresh._observe_position_rows([_position_row(size='0.002', side='Sell')], market,
+                                     read_started_at=None)
+    else:
+        fresh._ingest_position_sizes([_position_row()])
+        fresh._close_entry_rows_when_flat(market)
+    ended_ms = int(execution_module.epoch_time() * 1000)
+
+    record = __test_helper_handover_record(fresh, released.client_order_id)
+    assert record['until_ms'] is not None
+    assert started_ms <= record['until_ms'] <= ended_ms
+
+
+def __test_bybit_superseding_dispatch_run_leaving_a_shared_position_settles_no_handover__(
+        tmp_path, monkeypatch):
+    """The run's own share ending, or a new one starting, proves nothing of the venue's stop.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The venue takes a trading stop off only when the position closes or
+    flips. When exposure the run does not own keeps the position open, the
+    run forgetting the stop it guarded (its share is gone) writes nothing to
+    the venue, and the old stop stands on: its handover stays pending. So
+    does it when the run opens a new share on the same, still open, position.
+    """
+    fresh, released = __test_helper_crashed_superseding_dispatch(
+        tmp_path, monkeypatch, "handover-foreign-kept")
+    market = fresh._market
+
+    fresh._forget_protection('trading-stop:0')
+    fresh._note_share_start({'seq': '7', 'execTime': str(int(
+        execution_module.epoch_time() * 1000))}, {0: 0.0}, {0: 0.002}, market)
+
+    record = __test_helper_handover_record(fresh, released.client_order_id)
+    assert record['until_ms'] is None
+
+
+def __test_helper_attached_netting_stop(tmp_path, monkeypatch, name: str):
+    """A run whose exit ``Trail-X`` attached take-profit, stop-loss and trailing stop.
+
+    Returns ``(plugin, row, clock)``: the row is the exit's ownership row as
+    the landed attach left it.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, name)
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    row = _active_netting_ownership_rows(plugin)[0]
+    return plugin, row, now
+
+
+@pytest.mark.parametrize(('origin', 'verdict'), [
+    ('none', 'owned'),
+    ('unproven', 'ambiguous'),
+    ('unproven_replaced', 'owned'),
+    ('unproven_replaced_at_share_start', 'ambiguous'),
+])
+def __test_bybit_stop_fire_in_the_band_of_its_attach_by_the_stop_it_may_have_replaced__(
+        tmp_path, monkeypatch, origin, verdict):
+    """A fire between an attach's writing and its answer is the exit's unless another stop may have stood.
+
+    The venue may take the attach any time up to its answer (plus the venue
+    clock bound), and until then it carries the position's stop before the
+    attach. With nothing else on the position that is the exit's own fast
+    fire. A stop of unproven origin the position carried when the run's
+    share joined it may still have stood: ambiguous. Once an own write the
+    venue took after the share started replaced it before this attach, it
+    cannot have; a write sent within the venue clock bound of the share's
+    start (a venue time) may have been taken before it, and proves nothing.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}, {}])
+    _attach_store(plugin, tmp_path, f"attach-band-{origin}")
+    if origin != 'none':
+        plugin._share_start[0] = (1, now[0])
+        plugin.store_ctx.log_event('trading_stop_origin_unproven', payload={
+            'position_idx': 0, 'seq': 1, 'side': 'buy', 'levels': [None, 89000.0, None]})
+    if origin.startswith('unproven_replaced'):
+        # An earlier exit's attach the venue took, cancelled since.
+        if origin == 'unproven_replaced':
+            now[0] += 60_000
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope(pine_id='Trail-Y')))
+        asyncio.run(plugin.execute_cancel(DispatchEnvelope(
+            intent=CancelIntent(pine_id='Trail-Y', symbol='BTCUSDT', from_entry='Long'),
+            run_tag='t3st', bar_ts_ms=1_752_600_060_000, coid_max_len=36,
+        )))
+        now[0] += 60_000
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope(
+        pine_id='Trail-X', sl_price=None, bar_ts_ms=1_752_600_120_000)))
+    row = next(row for row in _active_netting_ownership_rows(plugin)
+               if row.pine_entry_id == 'Trail-X')
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fast', bracket_stood_since_ms(row) + 1, stop_type='TrailingStop'), plugin._market)
+
+    owned = verdict == 'owned'
+    assert [event.pine_id for event in events] == (['Trail-X'] if owned else [])
+    assert entered == ([] if owned else [True])
+
+
+def __test_helper_position_writes(plugin, idx: int = 0) -> list:
+    """The journalled trading-stop writes of position ``idx``, oldest first."""
+    return trading_stop_writes(plugin.store_ctx.keyed_events_for_run_id(
+        TRADING_STOP_WRITES_EVENT).get(str(idx)))
+
+
+def __test_helper_attach_writes(plugin, row) -> list:
+    """The journalled writes putting the bracket of ownership ``row``'s lifetime on the venue."""
+    key = bracket_lifetime_key(row)
+    return [write for write in __test_helper_position_writes(
+        plugin, int((row.extras or {})[EXTRAS_KEY_BRACKET_OWN_LEG_ID])) if key in write.owners]
+
+
+def __test_bybit_landed_attach_records_when_it_was_answered__(tmp_path, monkeypatch):
+    """A landed attach records its answer; an answered re-attach of the same fields joins it.
+
+    The answer bounds the time the venue may still have carried the stop the
+    attach replaced. A re-attach of the live row (the core's modify) putting
+    the same fields on changes no field the venue carried: once answered it
+    joins the first write's entry, which keeps the first send and answer and
+    takes the later send as its last.
+    """
+    plugin, row, now = __test_helper_attached_netting_stop(
+        tmp_path, monkeypatch, "attach-answered")
+    writes = __test_helper_attach_writes(plugin, row)
+    assert len(writes) == 1 and writes[0].fields == (True, True, True)
+    answered = writes[0].answered_ms
+    assert answered is not None
+    assert bracket_stood_since_ms(row) <= writes[0].sent_ms <= answered <= now[0]
+    now[0] += 60_000
+    plugin._responses.append({})
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope(sl_price=89000.0)))
+
+    again = _active_netting_ownership_rows(plugin)[0]
+    assert again.client_order_id == row.client_order_id
+    joined = __test_helper_attach_writes(plugin, again)
+    assert [(write.write_id, write.sent_ms, write.answered_ms, write.fields)
+            for write in joined] == [(writes[0].write_id, writes[0].sent_ms, answered,
+                                      (True, True, True))]
+    assert joined[0].last_sent_ms > writes[0].last_sent_ms
+
+
+@pytest.mark.parametrize('stop_type', ['TrailingStop', 'StopLoss'])
+def __test_bybit_stop_fill_just_after_a_modify_landed__(tmp_path, monkeypatch, stop_type):
+    """A fire within the venue clock bound after a modify landed is the old or the new stop's.
+
+    The core's modify re-attaches the exit's own row. On a field both writes
+    carry the fire is the exit's either way, and booked as its own. On the
+    stop-loss field only the old write carried, it is the old stop's or no
+    stop of the exit's: with nothing else on the position that may carry a
+    stop-loss, it is the exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, f"net-modify-landed-{stop_type}")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(sl_price=None)))
+    answered_ms = __test_helper_attach_writes(
+        plugin, _active_netting_ownership_rows(plugin)[0])[-1].answered_ms
+    assert isinstance(answered_ms, int)
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+    now[0] += 600_000
+
+    events = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('after', answered_ms + 1, stop_type=stop_type),
+        plugin._market)
+
+    assert [event.pine_id for event in events] == ['Trail-X']
+    assert entered == []
+
+
+def __test_bybit_stop_fill_just_before_a_modify_left_is_the_old_stops__(tmp_path, monkeypatch):
+    """A fire just before a modify's write left, within the clock bound, is the exit's on a field both carry.
+
+    The old stop stood when it executed, or the re-attach of the same exit
+    already did: on the trailing stop both carry, the fire is booked as the
+    exit's own, not ambiguous.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, "net-modify-before-write")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(sl_price=None)))
+    sent_ms = __test_helper_attach_writes(
+        plugin, _active_netting_ownership_rows(plugin)[0])[-1].sent_ms
+    now[0] += 600_000
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'before', sent_ms - 1, stop_type='TrailingStop'), plugin._market)
+
+    assert [(event.pine_id, event.fill_qty) for event in events] == [
+        ('Trail-X', pytest.approx(0.002))]
+
+
+def __test_bybit_stop_fill_after_a_modify_put_the_dropped_stop_loss_back_is_the_exits__(
+        tmp_path, monkeypatch):
+    """A stop-loss a modify dropped and the next one put back is the exit's again once that landed.
+
+    Two modifies the core sends re-attach the exit's own row: the first drops
+    the stop-loss, the second puts it back. A stop-loss fire once the venue
+    surely took the second one is the exit's own, booked once.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}, {}])
+    _attach_store(plugin, tmp_path, "net-modify-sl-back")
+    first = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(first))
+    now[0] += 600_000
+    second = _trail_exit_envelope(sl_price=None)
+    asyncio.run(plugin.modify_exit(first, second))
+    now[0] += 1_000
+    asyncio.run(plugin.modify_exit(second, _trail_exit_envelope(sl_price=91000.0)))
+    answered_ms = __test_helper_attach_writes(
+        plugin, _active_netting_ownership_rows(plugin)[0])[-1].answered_ms
+    assert isinstance(answered_ms, int)
+    now[0] += 600_000
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'back', answered_ms + VENUE_CLOCK_LEAD_MAX_MS + 1), plugin._market)
+
+    assert [(event.pine_id, event.fill_qty) for event in events] == [
+        ('Trail-X', pytest.approx(0.002))]
+
+
+def __test_bybit_superseding_dispatch_landed_stands_when_its_handover_cannot_be_settled__(
+        tmp_path, monkeypatch, caplog):
+    """A replacement the venue took is the exit's attach whatever the handover's journal write does.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The handover's settlement fails to journal after the venue took the
+    replacement: the attach still returns its legs, the failure is logged,
+    and the handover, still pending, is settled by a later proof (here a
+    flat view).
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, "net-modify-settle-fails")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    first_coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    settle = plugin._settle_bracket_handovers
+
+    def failing_settle(idx, carried, **kwargs):
+        if carried is not None:
+            raise sqlite3.OperationalError("disk I/O error")
+        settle(idx, carried, **kwargs)
+
+    monkeypatch.setattr(plugin, '_settle_bracket_handovers', failing_settle)
+    with caplog.at_level(logging.ERROR, logger='pynecore_bybit.execution'):
+        legs = asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=None)))
+
+    assert len(legs) == 2
+    assert 'could not be settled' in caplog.text
+    assert __test_helper_handover_record(plugin, first_coid)['until_ms'] is None
+
+    plugin._observe_position_rows([_position_row()], plugin._market, read_started_at=None)
+
+    assert __test_helper_handover_record(plugin, first_coid)['until_ms'] is not None
+
+
+def __test_helper_cancel_trail_exit(plugin, pine_id: str = 'Trail-X',
+                                    bar_ts_ms: int = 1_752_600_120_000, from_entry: str = 'Long'):
+    """Cancel the netting trail exit ``pine_id`` of the ``from_entry`` entry."""
+    return asyncio.run(plugin.execute_cancel(DispatchEnvelope(
+        intent=CancelIntent(pine_id=pine_id, symbol='BTCUSDT', from_entry=from_entry),
+        run_tag='t3st', bar_ts_ms=bar_ts_ms, coid_max_len=36,
+    )))
+
+
+@pytest.mark.parametrize('mode', ['hedge', 'netting'])
+def __test_bybit_stop_fire_of_an_exit_id_reused_after_a_restart_is_the_exits__(
+        tmp_path, monkeypatch, mode):
+    """A row of an earlier process with the same id never hides the live row's bracket.
+
+    The ownership id of an exit is stable (per exit and leg on hedge, per
+    dispatch on netting, which a restart re-dispatches): the exit's row of
+    an earlier process, released long ago, and the live row the restarted
+    process wrote under the same id are two brackets. The live one's fire,
+    long after its attach, is the exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, f"reused-id-{mode}")
+    if mode == 'hedge':
+        plugin._position_mode = POSITION_MODE_HEDGE
+        _seed_bracket_ownership(plugin)
+        update_bracket_ownership_state(
+            plugin.store_ctx, coid='attach-s:2',
+            new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+    else:
+        plugin._responses.extend([{}, {}])
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+        assert __test_helper_cancel_trail_exit(plugin) is True
+    now[0] += 3_600_000
+    fresh = __test_helper_restart(plugin, store, identity)
+    if mode == 'hedge':
+        fresh._position_mode = POSITION_MODE_HEDGE
+        _seed_bracket_ownership(fresh)
+        fire = _venue_stop_execution(execTime=str(now[0] + 3_600_000))
+        expected = [('S-X', 'S')]
+    else:
+        fresh._responses.append({})
+        asyncio.run(fresh.execute_exit(_trail_exit_envelope()))
+        fire = __test_helper_netting_stop_fire('fire', now[0] + 3_600_000)
+        expected = [('Trail-X', 'Long')]
+    now[0] += 7_200_000
+    entered = __test_helper_record_verdicts(fresh, monkeypatch)
+
+    events = fresh._backfill_one_execution(fire, fresh._market)
+
+    assert [(event.pine_id, event.from_entry) for event in events] == expected
+    assert entered == []
+
+
+@pytest.mark.parametrize('outcome', ['zero_position', 'refused', 'quarantined'])
+def __test_bybit_stop_fire_before_a_clear_that_removed_nothing_is_the_exits__(
+        tmp_path, monkeypatch, outcome):
+    """A clear that cannot have taken the bracket off leaves no write of it in the position's history.
+
+    The exit's stop fired just before its cancel's clear left. A clear the
+    venue answers with a zero position (the stop already closed it), refuses,
+    or the quarantine keeps from leaving, removed nothing: the bracket stood
+    until the stop fired, so the fire, processed late, is the exit's own
+    stop-loss, never ambiguous. After a refused or kept-back clear the row
+    stays live, and a later clear that lands ends the bracket.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, f"clear-removed-nothing-{outcome}")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    now[0] += 600_000
+    fired_ms = now[0]
+    now[0] += 300
+    plugin._responses.append({
+        'zero_position': BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001),
+        'refused': BybitAPIError("params error: tp/sl/ts invalid", ret_code=10001),
+        'quarantined': VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
+    }[outcome])
+    if outcome == 'zero_position':
+        assert __test_helper_cancel_trail_exit(plugin) is True
+    else:
+        with pytest.raises((ExchangeOrderRejectedError, VenueWritesQuarantinedError)):
+            __test_helper_cancel_trail_exit(plugin)
+        now[0] += 60_000
+        plugin._responses.append({})
+        assert __test_helper_cancel_trail_exit(plugin, bar_ts_ms=1_752_600_180_000) is True
+    released = plugin.store_ctx.get_order(coid)
+    assert released is not None and released.closed_ts_ms is not None
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('fired', fired_ms), plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in events] == [
+        ('Trail-X', LegType.STOP_LOSS)]
+    assert entered == []
+
+
+def __test_helper_trading_stop_writes(plugin) -> list[tuple[str, str, str]]:
+    """The ``(takeProfit, stopLoss, trailingStop)`` of every trading-stop write, in order.
+
+    The last one is what the venue carries once it took them all.
+    """
+    return [(body['takeProfit'], body['stopLoss'], body['trailingStop'])
+            for endpoint, _params, body in plugin.calls
+            if endpoint == '/v5/position/trading-stop']
+
+
+def __test_helper_trail_y(**overrides) -> DispatchEnvelope:
+    """A second netting trail exit ``Trail-Y`` of the ``Long`` entry."""
+    values = dict(pine_id='Trail-Y', tp_price=120000.0, sl_price=95000.0, trail_offset=80.0,
+                  bar_ts_ms=1_752_600_060_000)
+    values.update(overrides)
+    return _trail_exit_envelope(**values)
+
+
+class _StatefulTradingStopVenue:
+    """The venue of one one-way position, answering the plugin's REST calls from its state.
+
+    Stands in for the fake's canned ``responses`` (it serves their ``pop``):
+    a trading-stop write replaces the position's whole trading stop; it is
+    refused when the position is flat, when a take-profit or stop-loss is on
+    the wrong side of the last price for the side held, and as "not modified"
+    when it changes nothing. An order create is accepted. A flip of the
+    position drops its trading stop.
+    """
+
+    def __init__(self, plugin, *, side: str = 'Buy', price: float = 100000.0):
+        self.plugin = plugin
+        self.side = side
+        self.price = price
+        self.carried = ('0', '0', '0')
+        self.orders = 0
+
+    def __len__(self) -> int:
+        return 1
+
+    def flip(self) -> None:
+        """The position flipped to the other side, its trading stop gone with the old side."""
+        self.side = 'Sell' if self.side == 'Buy' else 'Buy'
+        self.carried = ('0', '0', '0')
+
+    def pop(self, _index: int = 0) -> dict:
+        endpoint, _params, body = self.plugin.calls[-1]
+        if endpoint == '/v5/order/create':
+            self.orders += 1
+            return {'orderId': f"venue-order-{self.orders}"}
+        assert endpoint == '/v5/position/trading-stop', f"Unexpected REST call: {endpoint}"
+        levels = (body['takeProfit'], body['stopLoss'], body['trailingStop'])
+        held_long = self.side == 'Buy'
+        for name, level, crossed in (
+                ('TakeProfit', float(levels[0]), lambda price: price <= self.price),
+                ('StopLoss', float(levels[1]), lambda price: price >= self.price)):
+            if level and (crossed(level) if held_long else not crossed(level)):
+                raise BybitAPIError(
+                    f"{name}:{int(level * 10000)} set for {self.side} position should "
+                    f"{'higher' if (name == 'TakeProfit') == held_long else 'lower'} than "
+                    f"base_price:{int(self.price * 10000)}??LastPrice", ret_code=10001)
+        if levels == self.carried:
+            raise BybitAPIError("not modified", ret_code=34040)
+        self.carried = levels
+        return {}
+
+
+#: The trading-stop writes the plugin sent for each sequence of
+#: :func:`__test_bybit_netting_exit_removals_write_what_they_always_wrote__`
+#: before the attribution journalled them (taken from a run of the committed
+#: plugin against the same stateful venue).
+__test_helper_HEAD_REMOVAL_WRITES = {
+    'two_cancel_last_writer': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                               ('0', '0', '0')],
+    'two_cancel_other': [('110000', '90000', '5'), ('120000', '95000', '8'), ('0', '0', '0')],
+    'two_cancel_all': [('110000', '90000', '5'), ('120000', '95000', '8'), ('0', '0', '0'),
+                       ('0', '0', '0')],
+    'three_cancel_last_writer': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                                 ('130000', '85000', '7'), ('0', '0', '0')],
+    'three_cancel_other': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                           ('130000', '85000', '7'), ('0', '0', '0')],
+    'three_cancel_all': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                         ('130000', '85000', '7'), ('0', '0', '0'), ('0', '0', '0'),
+                         ('0', '0', '0')],
+    'two_drop_trail_last_writer': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                                   ('0', '0', '0')],
+    'two_drop_trail_other': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                             ('0', '0', '0')],
+    'modified_last_cancel': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                             ('110000', '93000', '5'), ('0', '0', '0')],
+    'flip_cancel_last_writer': [('120000', '95000', '8'), ('110000', '90000', '5'),
+                                ('0', '0', '0')],
+    'flip_cancel_all': [('120000', '95000', '8'), ('110000', '90000', '5'), ('0', '0', '0'),
+                        ('0', '0', '0')],
+    'restart_cancel_other': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                             ('0', '0', '0')],
+    'restart_drop_trail_other': [('110000', '90000', '5'), ('120000', '95000', '8'),
+                                 ('0', '0', '0')],
+    'restart_cancel_all': [('110000', '90000', '5'), ('120000', '95000', '8'), ('0', '0', '0'),
+                           ('0', '0', '0')],
+}
+
+
+@pytest.mark.parametrize('sequence', [
+    'two_cancel_last_writer', 'two_cancel_other', 'two_cancel_all',
+    'three_cancel_last_writer', 'three_cancel_other', 'three_cancel_all',
+    'two_drop_trail_last_writer', 'two_drop_trail_other', 'modified_last_cancel',
+    'flip_cancel_last_writer', 'flip_cancel_all',
+    'restart_cancel_other', 'restart_drop_trail_other', 'restart_cancel_all',
+])
+def __test_bybit_netting_exit_removals_write_what_they_always_wrote__(tmp_path, sequence):
+    """The trading-stop writes of several netting trail exits' attaches, modifies and removals.
+
+    Pinned to the writes the plugin sent before the bracket-ownership
+    attribution journalled them: the attribution reads the writes and never
+    changes them. A cancel or a trail-dropping modify clears the position's
+    trading stop whatever other exit stays live, after a flip and after a
+    restart included.
+    """
+    shapes = {
+        'X': {},
+        'Y': dict(pine_id='Trail-Y', tp_price=120000.0, sl_price=95000.0, trail_offset=80.0,
+                  bar_ts_ms=1_752_600_060_000),
+        'Z': dict(pine_id='Trail-Z', tp_price=130000.0, sl_price=85000.0, trail_offset=70.0,
+                  bar_ts_ms=1_752_600_240_000),
+    }
+    current = {exit_id: _trail_exit_envelope(**shape) for exit_id, shape in shapes.items()}
+    steps = {
+        'two_cancel_last_writer': 'X Y -Y',
+        'two_cancel_other': 'X Y -X',
+        'two_cancel_all': 'X Y -X -Y',
+        'three_cancel_last_writer': 'X Y Z -Z',
+        'three_cancel_other': 'X Y Z -Y',
+        'three_cancel_all': 'X Y Z -Y -Z -X',
+        'two_drop_trail_last_writer': 'X Y ~Y',
+        'two_drop_trail_other': 'X Y ~X',
+        'modified_last_cancel': 'X Y *X -X',
+        'flip_cancel_last_writer': 'Y X flip -X',
+        'flip_cancel_all': 'Y X flip -X -Y',
+        'restart_cancel_other': 'X Y restart -X',
+        'restart_drop_trail_other': 'X Y restart ~X',
+        'restart_cancel_all': 'X Y restart -Y -X',
+    }[sequence].split()
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, f"removal-writes-{sequence}")
+    venue = _StatefulTradingStopVenue(plugin)
+    plugin._responses = venue
+    writes: list[tuple[str, str, str]] = []
+    for step in steps:
+        exit_id = step[-1]
+        if step == 'flip':
+            venue.flip()
+        elif step == 'restart':
+            writes.extend(__test_helper_trading_stop_writes(plugin))
+            plugin = __test_helper_restart(plugin, store, identity)
+            venue.plugin = plugin
+            plugin._responses = venue
+        elif step.startswith('-'):
+            assert __test_helper_cancel_trail_exit(plugin, pine_id=f"Trail-{exit_id}") is True
+        elif step.startswith('~'):
+            dropped = _trail_exit_envelope(**{**shapes[exit_id], 'trail_price': None,
+                                              'trail_offset': None})
+            asyncio.run(plugin.modify_exit(current[exit_id], dropped))
+            current[exit_id] = dropped
+        elif step.startswith('*'):
+            tighter = _trail_exit_envelope(sl_price=93000.0)
+            asyncio.run(plugin.modify_exit(current[exit_id], tighter))
+            current[exit_id] = tighter
+        else:
+            asyncio.run(plugin.execute_exit(current[exit_id]))
+    writes.extend(__test_helper_trading_stop_writes(plugin))
+
+    assert writes == __test_helper_HEAD_REMOVAL_WRITES[sequence]
+
+
+def __test_helper_answer_trading_stop_after(plugin, monkeypatch, now: list[int],
+                                            ms: int = 300) -> None:
+    """Let the venue answer every trading-stop write ``ms`` after it left."""
+    original_call = plugin._call
+
+    async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+        result = await original_call(endpoint, params, method=method, body=body, auth=auth)
+        if endpoint == '/v5/position/trading-stop':
+            now[0] += ms
+        return result
+
+    monkeypatch.setattr(plugin, '_call', call)
+
+
+def __test_helper_stop_loss_modify(tmp_path, monkeypatch, name: str, *, mode: str, change: str,
+                                   beside_y: bool = False):
+    """An exit's stop-loss dropped or put back by a modify, the venue answering 300 ms later.
+
+    The netting exit ``Trail-X`` is modified the way the core sends it (its
+    pinned dispatch anchor: the same row re-attached in place); the hedge
+    exit ``S-X`` the way the one-way emulator amends its leg (the same row
+    written again, then the amend). ``'add'`` drops the stop-loss ten
+    minutes before. ``beside_y`` attaches the netting trail exit ``Trail-Y``
+    (with a stop-loss) right after the first write. Returns ``(plugin, fire,
+    sent_ms, last_ms)``: the journalled send of the modify's write and the
+    last venue time it may not have been taken by
+    (:func:`__test_helper_write_offset_ms`); ``fire(exec_ms)`` builds the
+    exit's stop-loss execution.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    if mode == 'hedge':
+        plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, name)
+
+    def write(sl: bool) -> None:
+        if mode == 'hedge':
+            __test_helper_hedge_attach(plugin, sl_price=1887.0 if sl else None)
+            return
+        plugin._responses.append({})
+        new = _trail_exit_envelope(**({} if sl else {'sl_price': None}))
+        if write.current is not None:
+            asyncio.run(plugin.modify_exit(write.current, new))
+        else:
+            asyncio.run(plugin.execute_exit(new))
+        write.current = new
+
+    write.current = None
+    write(True)
+    if beside_y:
+        plugin._responses.append({})
+        asyncio.run(plugin.execute_exit(__test_helper_trail_y()))
+    if change == 'add':
+        now[0] += 600_000
+        write(False)
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    write(change == 'add')
+    row = [row for row in _active_netting_ownership_rows(plugin)
+           if row.pine_entry_id != 'Trail-Y'][0]
+    last = __test_helper_attach_writes(plugin, row)[-1]
+    assert last.fields[1] is (change == 'add') and last.answered_ms is not None
+    assert last.answered_ms - last.sent_ms >= 300
+
+    def fire(exec_ms: int) -> dict:
+        if mode == 'hedge':
+            return _venue_stop_execution(
+                execId='fire', orderId='venue-fire', stopOrderType='StopLoss', side='Buy',
+                execQty='0.02', closedSize='0.02', execTime=str(exec_ms))
+        return __test_helper_netting_stop_fire('fire', exec_ms)
+
+    return plugin, fire, last.sent_ms, last.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1
+
+
+#: Where a fire around a write lands: before the venue can have taken it,
+#: at both ends of the band the venue may have taken it in, and once it
+#: surely took it.
+__test_helper_WRITE_OFFSETS = ('before', 'band_start', 'band_end', 'after')
+
+
+def __test_helper_write_offset_ms(at: str, sent_ms: int, last_ms: int) -> int:
+    """The ``execTime`` of a fire at ``at`` (:data:`__test_helper_WRITE_OFFSETS`) around a write.
+
+    :param sent_ms: The write's journalled send (local clock): the venue took
+        it no earlier than :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`
+        before.
+    :param last_ms: The last venue time it may not have been taken by.
+    """
+    return {'before': sent_ms - VENUE_CLOCK_TRAIL_MAX_MS - 1,
+            'band_start': sent_ms - VENUE_CLOCK_TRAIL_MAX_MS + 1,
+            'band_end': last_ms,
+            'after': last_ms + 1}[at]
+
+
+@pytest.mark.parametrize('at', __test_helper_WRITE_OFFSETS)
+@pytest.mark.parametrize('change', ['drop', 'add'])
+@pytest.mark.parametrize('mode', ['netting', 'hedge'])
+def __test_bybit_stop_loss_fire_around_a_modify_changing_it_is_the_exits_when_alone__(
+        tmp_path, monkeypatch, mode, change, at):
+    """A stop-loss fire around a modify that drops the stop-loss or puts it back.
+
+    Before the venue can have taken the write, the position carried what
+    the exit wrote before; once it surely took it, what the write put on.
+    In the band between, it carried the exit's stop-loss for some venue
+    clock offsets and none for the others: with no native fail-safe stop,
+    no stop of unproven origin and no other exit's bracket that may carry a
+    stop-loss there, the fire can only be the exit's own stop-loss. A drop
+    the venue surely took leaves the fire no stop of the exit's.
+    """
+    plugin, fire, sent_ms, last_ms = __test_helper_stop_loss_modify(
+        tmp_path, monkeypatch, f"sl-modify-{mode}-{change}-{at}", mode=mode, change=change)
+    owned = not (change == 'drop' and at == 'after' or change == 'add' and at == 'before')
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(
+        fire(__test_helper_write_offset_ms(at, sent_ms, last_ms)), plugin._market)
+
+    exit_id = 'S-X' if mode == 'hedge' else 'Trail-X'
+    assert [(event.pine_id, event.leg_type) for event in events] == (
+        [(exit_id, LegType.STOP_LOSS)] if owned else [])
+    assert entered == ([] if owned else [False])
+
+
+def __test_helper_other_stop(plugin, monkeypatch, carrier: str, since_ms: int) -> None:
+    """Put something beside the run's own stops on the netting position that may carry a stop-loss.
+
+    ``'failsafe'`` / ``'unproven'`` make the check say so;
+    ``'failsafe_journalled'`` journals a native fail-safe stop of the
+    ``Long`` entry standing since ``since_ms``, and ``'unproven_journalled'``
+    a stop of unproven origin the position carried when the run's share
+    joined it at ``since_ms``, both read by the real detection.
+    """
+    if carrier == 'failsafe':
+        monkeypatch.setattr(plugin, '_failsafe_stop_may_stand', lambda *_args: True)
+    elif carrier == 'unproven':
+        monkeypatch.setattr(plugin, '_unproven_stop_may_stand', lambda *_args: True)
+    elif carrier == 'failsafe_journalled':
+        plugin.store_ctx.replace_keyed_events(failsafe_module.NATIVE_FAILSAFE_STOPS_EVENT, {
+            '0:entry-1': {'idx': 0, 'ref': 'entry-1', 'side': 'buy', 'from_entry': 'Long',
+                          'intervals': [[since_ms, None, 85000.0, None, 'SL-part', True]]}})
+    elif carrier == 'unproven_journalled':
+        plugin._share_start[0] = (1, since_ms)
+        plugin.store_ctx.log_event('trading_stop_origin_unproven', payload={
+            'position_idx': 0, 'seq': 1, 'side': 'buy', 'levels': [None, 89000.0, None]})
+
+
+@pytest.mark.parametrize('carrier', ['other_exit', 'failsafe', 'unproven', 'failsafe_journalled',
+                                     'unproven_journalled'])
+@pytest.mark.parametrize('change', ['drop', 'add'])
+def __test_bybit_stop_loss_fire_around_a_modify_changing_it_is_ambiguous_beside_another_stop__(
+        tmp_path, monkeypatch, change, carrier):
+    """A stop-loss fire in the band of such a modify, with something else that may carry a stop-loss.
+
+    A native fail-safe stop or a stop of unproven origin may be what fired
+    where the exit's own was off the venue: the fire is ambiguous. With
+    another live exit standing, the fire before the write landed was the
+    shared stop of both exits, and a slice covering one of them is no split.
+    """
+    plugin, fire, sent_ms, _last_ms = __test_helper_stop_loss_modify(
+        tmp_path, monkeypatch, f"sl-modify-beside-{change}-{carrier}", mode='netting',
+        change=change, beside_y=carrier == 'other_exit')
+    __test_helper_other_stop(plugin, monkeypatch, carrier, sent_ms - 1)
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(fire(sent_ms + 1), plugin._market)
+
+    assert events == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize('at', __test_helper_WRITE_OFFSETS)
+def __test_bybit_stop_fire_around_an_exits_cancel_is_its_own_when_alone__(
+        tmp_path, monkeypatch, at):
+    """A stop-loss fire around the clear of a cancelled netting exit's trading stop.
+
+    Before the venue can have taken the clear the position carried the
+    exit's stop. From the clear's send to the venue clock bound after its
+    answer it carried it for some venue clock offsets and nothing for the
+    others: with no other stop that may carry a stop-loss there, the fire
+    is the exit's own. After that bound it is no stop of the exit's.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, f"cancel-band-{at}")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    assert __test_helper_cancel_trail_exit(plugin) is True
+    released = plugin.store_ctx.get_order(coid)
+    assert released is not None and released.closed_ts_ms is not None
+    clear = __test_helper_position_writes(plugin)[-1]
+    assert clear.fields == (False, False, False) and clear.owners == ()
+    assert clear.answered_ms is not None and clear.answered_ms - clear.sent_ms >= 300
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', __test_helper_write_offset_ms(
+            at, clear.sent_ms, clear.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1)),
+        plugin._market)
+
+    owned = at != 'after'
+    assert [(event.pine_id, event.leg_type) for event in events] == (
+        [('Trail-X', LegType.STOP_LOSS)] if owned else [])
+    assert entered == ([] if owned else [False])
+
+
+@pytest.mark.parametrize('carrier', ['failsafe', 'unproven', 'failsafe_journalled',
+                                     'unproven_journalled'])
+def __test_bybit_stop_fire_around_an_exits_cancel_is_ambiguous_beside_another_stop__(
+        tmp_path, monkeypatch, carrier):
+    """A fire inside the clear's band, with a fail-safe or unproven stop that may carry a stop-loss."""
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, f"cancel-band-beside-{carrier}")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 600_000
+    sent_ms = now[0]
+    assert __test_helper_cancel_trail_exit(plugin) is True
+    __test_helper_other_stop(plugin, monkeypatch, carrier, sent_ms - 1)
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('fire', sent_ms + 1), plugin._market)
+
+    assert events == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize(('at', 'verdict'), [('band', 'ambiguous'), ('after', 'external')])
+def __test_bybit_netting_cancel_takes_the_staying_exits_stop_off_too__(
+        tmp_path, monkeypatch, at, verdict):
+    """The clear of a cancelled exit takes every live exit's levels off the position.
+
+    ``Trail-Y`` stays live, but the position's one trading stop is clear once
+    the venue took the cancel of ``Trail-X``: a stop-loss fire after that is
+    no stop of ``Trail-Y``'s, and one in the clear's band may be either
+    exit's or none.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}, {}])
+    _attach_store(plugin, tmp_path, f"cancel-staying-{at}")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    asyncio.run(plugin.execute_exit(__test_helper_trail_y()))
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    sent_ms = now[0]
+    assert __test_helper_cancel_trail_exit(plugin) is True
+    answered_ms = now[0]
+    assert [row.pine_entry_id for row in _active_netting_ownership_rows(plugin)] == ['Trail-Y']
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', sent_ms + 1 if at == 'band' else answered_ms + VENUE_CLOCK_LEAD_MAX_MS + 1),
+        plugin._market)
+
+    assert events == []
+    assert entered == [verdict == 'ambiguous']
+
+
+def __test_bybit_refused_first_attach_leaves_no_write_record__(tmp_path, monkeypatch):
+    """A first attach the venue refused leaves nothing in the record of the bracket's writes."""
+    __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        BybitAPIError("params error: tp/sl/ts invalid", ret_code=10001)])
+    _attach_store(plugin, tmp_path, "net-refused-first-attach-record")
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+
+    assert __test_helper_position_writes(plugin) == []
+
+
+def __test_bybit_position_write_history_keeps_every_write_a_late_fire_may_need__(
+        tmp_path, monkeypatch):
+    """A position's journalled writes are left out only once no late fire can have stood on them.
+
+    A fired stop's execution can be delivered up to the retention late. A
+    write stays while it may be what the venue carried at some time inside
+    that reach, answered or not: the newest one the venue surely took before
+    it began, and every write after that one. The writes before that one go,
+    however many there were.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}] * 41)
+    _attach_store(plugin, tmp_path, "position-write-retention")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    for sl_price in [None, 90000.0] * 20:
+        now[0] += 60_000
+        new = _trail_exit_envelope(sl_price=sl_price)
+        asyncio.run(plugin.modify_exit(old, new))
+        old = new
+    written = __test_helper_position_writes(plugin)
+    assert len(written) == 41
+    now[0] += 8 * 86_400_000
+    plugin._responses.append({})
+
+    asyncio.run(plugin.execute_exit(__test_helper_trail_y()))
+
+    kept = __test_helper_position_writes(plugin)
+    assert kept[:-1] == written[-1:]
+    assert kept[-1].owners != written[-1].owners
+
+
+def __test_bybit_landed_attach_stands_when_its_write_record_cannot_be_read__(
+        tmp_path, monkeypatch, caplog):
+    """The venue took the attach: a journal read failing afterwards never makes it look failed."""
+    __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "net-landed-record-read-fails")
+    store = plugin.store_ctx
+    read = store.keyed_events_for_run_id
+    landed: list[bool] = []
+    original_call = plugin._call
+
+    async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+        result = await original_call(endpoint, params, method=method, body=body, auth=auth)
+        landed.append(endpoint == '/v5/position/trading-stop')
+        return result
+
+    def failing_read(kind):
+        if landed:
+            raise sqlite3.OperationalError("disk I/O error")
+        return read(kind)
+
+    monkeypatch.setattr(plugin, '_call', call)
+    monkeypatch.setattr(store, 'keyed_events_for_run_id', failing_read)
+    with caplog.at_level(logging.ERROR):
+        legs = asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+
+    assert len(legs) >= 1
+    assert 'disk I/O error' in caplog.text
+
+
+def __test_bybit_two_writes_of_one_bracket_in_one_millisecond_stay_apart__(
+        tmp_path, monkeypatch):
+    """Two writes of one bracket sent in the same millisecond are answered and dropped apart.
+
+    Each write has its own id in the record: dropping the one that never
+    took effect leaves the other, and answering that one answers it alone.
+    """
+    plugin, row, _now = __test_helper_attached_netting_stop(
+        tmp_path, monkeypatch, "same-ms-writes")
+    attached = __test_helper_attach_writes(plugin, row)
+    monkeypatch.setattr(execution_module, 'epoch_time', lambda: 1_752_700_000.0)
+    first = plugin._open_trading_stop_write(0, (True, True, True), [row])
+    second = plugin._open_trading_stop_write(0, (True, True, True), [row])
+    assert first is not None and second is not None and first != second
+
+    plugin._drop_trading_stop_write(first)
+    plugin._answer_trading_stop_write(second)
+
+    writes = __test_helper_attach_writes(plugin, row)
+    assert [(write.write_id, write.sent_ms, write.answered_ms, write.last_sent_ms)
+            for write in writes] == [(attached[0].write_id, attached[0].sent_ms,
+                                      attached[0].answered_ms, 1_752_700_000_000)]
+
+
+def __test_bybit_restart_adoption_reads_no_history_before_the_runs_held_exposure__(
+        tmp_path, monkeypatch):
+    """The restart adoption reads fired stops only as far back as they can matter.
+
+    A fire can only close exposure the journal still holds, which a live
+    entry row created before it carries: the read never reaches back to a
+    bracket released before the oldest such row, however old.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, "adoption-window-bound")
+    plugin._responses.extend([{}, {}])
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    assert __test_helper_cancel_trail_exit(plugin) is True
+    now[0] += 30 * 86_400_000
+    entry_ms = now[0]
+    plugin.store_ctx.upsert_order(
+        'entry-1', symbol='BTCUSDT', side='buy', qty=0.002, filled_qty=0.002,
+        state='confirmed', intent_key='entry-1', pine_entry_id='Long',
+        extras={'kind': ENTRY_KIND_POSITION})
+    plugin._responses.append({})
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope(bar_ts_ms=1_752_600_120_000)))
+    now[0] += 600_000
+    fresh = __test_helper_restart(plugin, store, identity)
+    starts: list[int] = []
+
+    async def drain(_market, start_ms, _end_ms):
+        starts.append(start_ms)
+        return [], True
+
+    monkeypatch.setattr(fresh, '_drain_deriv_exec_window', drain)
+    asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0]))
+
+    assert starts and min(starts) >= entry_ms - EXECUTION_SINCE_SKEW_MS
+
+
+def __test_bybit_pyramid_split_after_a_quantity_modify_uses_the_quantity_standing_at_the_fire__(
+        tmp_path, monkeypatch):
+    """A modify that changed an exit's quantity long ago does not make later splits ambiguous.
+
+    Two pyramid exits share the netting stop; the first one's modify kept its
+    levels and raised its quantity. An hour later the shared stop fires for
+    both: only the replacement's lifetime can hold that fire, so the split
+    gives each exit the quantity it stands for then.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}, {}])
+    _attach_store(plugin, tmp_path, "net-pyramid-qty-modify")
+    first = _trail_exit_envelope(pine_id='X1', from_entry='L1')
+    asyncio.run(plugin.execute_exit(first))
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope(pine_id='X2', from_entry='L2')))
+    now[0] += 60_000
+    asyncio.run(plugin.modify_exit(first, _trail_exit_envelope(
+        pine_id='X1', from_entry='L1', qty=0.003)))
+    now[0] += 3_600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(_venue_stop_execution(
+        execId='pyramid', orderId='venue-pyramid', stopOrderType='StopLoss', side='Sell',
+        execQty='0.005', closedSize='0.005', execTime=str(now[0])), plugin._market)
+
+    assert [(event.pine_id, event.fill_qty) for event in events] == [
+        ('X1', pytest.approx(0.003)), ('X2', pytest.approx(0.002))]
+    assert entered == []
+
+
+def __test_bybit_superseding_dispatch_fire_after_a_restored_superseded_stop_ended__(
+        tmp_path, monkeypatch):
+    """A superseded row put back released keeps the end its bracket really had.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The exit's stop-loss was dropped by a modify the venue took; a later
+    modify back to the first stop's dispatch was refused, which closes the
+    first row again. A stop-loss fire after the venue took the first modify
+    may be the first stop's only within the venue clock bound, and no stop of
+    the exit's otherwise: with nothing else on the position that may carry a
+    stop-loss it is the exit's own, and with the fail-safe stop that may,
+    ambiguous.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, "net-restored-released-end")
+    first = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(first))
+    first_coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    now[0] += 600_000
+    second = _trail_exit_envelope(bar_ts_ms=1_752_600_060_000, sl_price=None)
+    asyncio.run(plugin.modify_exit(first, second))
+    until_ms = __test_helper_handover_record(plugin, first_coid)['until_ms']
+    assert isinstance(until_ms, int)
+    now[0] += 5_000
+    plugin._responses.append(BybitAPIError("params error: tp/sl/ts invalid", ret_code=10001))
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(second, first))
+    restored = plugin.store_ctx.get_order(first_coid)
+    assert restored is not None and restored.closed_ts_ms is not None
+    assert restored.closed_ts_ms > until_ms + 5_000
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    fire = __test_helper_netting_stop_fire('after', until_ms + 1_000)
+
+    events = plugin._backfill_one_execution(fire, plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in events] == [
+        ('Trail-X', LegType.STOP_LOSS)]
+    assert entered == []
+    monkeypatch.setattr(plugin, '_failsafe_stop_may_stand', lambda *_args: True)
+    assert plugin._attribute_venue_bracket_execution(
+        {**fire, 'execId': 'after-2', 'orderId': 'venue-after-2'}, plugin._market) == ([], True)
+
+
+def __test_bybit_superseding_dispatch_fire_without_exec_time_on_a_pending_handover__(
+        tmp_path, monkeypatch):
+    """A fire without a readable ``execTime`` of a stop whose handover is pending is ambiguous.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The venue may or may not have taken the replacement's write: without the
+    execution's time nothing places it before that, so it is never booked to
+    the exit with certainty, and never read as external either.
+    """
+    fresh, _released = __test_helper_crashed_superseding_dispatch(
+        tmp_path, monkeypatch, "handover-no-exec-time")
+    entered = __test_helper_record_verdicts(fresh, monkeypatch)
+
+    events = fresh._backfill_one_execution(
+        __test_helper_netting_stop_fire('timeless', 0), fresh._market)
+
+    assert events == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize('proof', ['attach_flat', 'clear_flat', 'flat_sweep'])
+def __test_bybit_superseding_dispatch_proven_flat_stands_when_its_settle_fails__(
+        tmp_path, monkeypatch, caplog, proof):
+    """A position the venue proved flat is acted on whatever the handover's journal write does.
+
+    The replacement is a superseding dispatch (a write under another
+    dispatch id taking the exit's row over), the plugin's ``supersedes``
+    hand-over; the core's own modify keeps the pinned dispatch anchor and
+    re-attaches the same row instead.
+
+    The settle of a pending handover fails to journal: the attach still
+    reports the moot exit, the clear still completes and the flat sweep
+    still closes the entry rows; the failure is logged, the handover stays
+    pending for a later proof.
+    """
+    fresh, released = __test_helper_crashed_superseding_dispatch(
+        tmp_path, monkeypatch, f"flat-settle-fails-{proof}")
+
+    def failing_settle(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(fresh, '_settle_bracket_handovers', failing_settle)
+    zero = BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001)
+    with caplog.at_level(logging.ERROR, logger='pynecore_bybit.execution'):
+        if proof == 'attach_flat':
+            fresh._responses.append(zero)
+            with pytest.raises(BracketAttachAfterFillRejectedError) as raised:
+                asyncio.run(fresh.execute_exit(_trail_exit_envelope(
+                    bar_ts_ms=1_752_600_120_000)))
+            assert raised.value.qty == 0.0
+        elif proof == 'clear_flat':
+            fresh._responses.append(zero)
+            assert __test_helper_cancel_trail_exit(fresh) is True
+        else:
+            fresh.store_ctx.upsert_order(
+                'entry-1', symbol='BTCUSDT', side='buy', qty=0.002, filled_qty=0.002,
+                state='confirmed', intent_key='entry-1', pine_entry_id='Long',
+                extras={'kind': ENTRY_KIND_POSITION})
+            fresh._ingest_position_sizes([_position_row()])
+            fresh._close_entry_rows_when_flat(fresh._market)
+            entry = fresh.store_ctx.get_order('entry-1')
+            assert entry is not None and entry.closed_ts_ms is not None
+
+    assert 'could not be settled' in caplog.text
+    assert __test_helper_handover_record(fresh, released.client_order_id)['until_ms'] is None
+
+
+def __test_helper_hedge_attach(plugin, *, exit_id: str = 'S-X', from_entry: str = 'S',
+                               attach_coid: str = 'attach-s', qty: float = 0.02,
+                               sl_price: float | None = 1887.0) -> None:
+    """Persist and amend a hedge exit's bracket on the short leg (``positionIdx`` 2).
+
+    The way the core's one-way emulator writes it: the ownership row first
+    (the same row again on a modify), then the leg's amend.
+    """
+    from pynecore.core.broker.store_helpers import create_bracket_ownership_row
+    create_bracket_ownership_row(
+        plugin.store_ctx, coid=f"{attach_coid}:2", symbol=f"{plugin._market.symbol}.P",
+        side='buy', qty=qty, intent_key=f"{exit_id}\x00{from_entry}", pine_entry_id=exit_id,
+        from_entry=from_entry, leg_id='2', attach_coid=attach_coid,
+        tp_price=1879.0, sl_price=sl_price, trail_price=None, trail_offset=None)
+    plugin._responses.append({})
+    asyncio.run(plugin.amend_bracket('BTCUSDT', '2', side='buy', tp_price=1879.0,
+                                     sl_price=sl_price, trail_offset=None, qty=qty,
+                                     coid=attach_coid))
+
+
+def __test_bybit_hedge_amend_whose_layers_cannot_be_journalled_leaves_no_write_record__(
+        tmp_path, monkeypatch):
+    """A hedge amend that never left (its layers' journal write failed) leaves no record behind.
+
+    The layers are written before the write is journalled, as the request's
+    first step: when they fail the request is never sent, as before the
+    journal held writes, and no write of it stays journalled.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "hedge-amend-layers-fail")
+    persist = plugin._persist_trading_stop_layers
+
+    def failing_persist(_idx):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(plugin, '_persist_trading_stop_layers', failing_persist)
+    with pytest.raises(sqlite3.OperationalError):
+        __test_helper_hedge_attach(plugin)
+    monkeypatch.setattr(plugin, '_persist_trading_stop_layers', persist)
+
+    assert __test_helper_position_writes(plugin, 2) == []
+    assert [call[0] for call in plugin.calls] == []
+
+
+def __test_helper_unjournalled_attach_then_stop_loss_modifies(
+        tmp_path, monkeypatch, name: str, how: str):
+    """A netting exit attached without a journalled write, then its stop-loss dropped and put back.
+
+    ``how``: ``'upgrade'``, the attach sent by the plugin before the journal
+    held writes (no write recorded at all), or ``'journal_failed'``, the
+    attach's journal write failing (the write is sent all the same). The
+    modifies are the core's (the same row re-attached) and journalled, each
+    answered 300 ms after it left. Returns ``(plugin, drop)``: ``drop`` the
+    journalled write that took the stop-loss off.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}, {}])
+    _attach_store(plugin, tmp_path, name)
+    store = plugin.store_ctx
+    replace = store.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == TRADING_STOP_WRITES_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    with monkeypatch.context() as unjournalled:
+        if how == 'upgrade':
+            unjournalled.setattr(plugin, '_open_trading_stop_write', lambda *_args: None)
+        else:
+            unjournalled.setattr(store, 'replace_keyed_events', failing_replace)
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    assert __test_helper_position_writes(plugin) == []
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(), _trail_exit_envelope(sl_price=None)))
+    drop = __test_helper_position_writes(plugin)[-1]
+    now[0] += 600_000
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(sl_price=None), _trail_exit_envelope()))
+    now[0] += 600_000
+    return plugin, drop
+
+
+@pytest.mark.parametrize('at', ['in_trail', 'pre_send', 'flight', 'post_answer', 'lead_in'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_stop_loss_fire_around_a_drop_after_an_unjournalled_attach_is_the_exits__(
+        tmp_path, monkeypatch, how, at):
+    """The stop-loss of an attach the history does not show still stood until a drop landed.
+
+    The attach put the stop-loss on the venue without a journalled write;
+    the drop's write is the lifetime's first journalled one. Until the venue
+    surely took the drop, it may still have carried the attach's stop-loss:
+    a fire around the drop is the exit's own when nothing else can have
+    carried a stop-loss, never external.
+    """
+    plugin, drop = __test_helper_unjournalled_attach_then_stop_loss_modifies(
+        tmp_path, monkeypatch, f"unjournalled-attach-{how}-{at}", how)
+    assert drop.answered_ms is not None and not drop.fields[1]
+    exec_ms = {'in_trail': drop.sent_ms - VENUE_CLOCK_TRAIL_MAX_MS + 1,
+               'pre_send': drop.sent_ms - 1,
+               'flight': drop.sent_ms + 150,
+               'post_answer': drop.answered_ms + 1,
+               'lead_in': drop.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1}[at]
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(
+        __test_helper_netting_stop_fire('fire', exec_ms), plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in events] == [
+        ('Trail-X', LegType.STOP_LOSS)]
+    assert entered == []
+
+
+def __test_helper_unjournalled_exit_writes(tmp_path, monkeypatch, name: str, how: str, steps,
+                                           *, held: bool = False):
+    """Netting writes of ``Trail-X`` and ``Trail-Y`` the history does not show, then a journalled one.
+
+    ``how``: ``'upgrade'``, the writes sent by the plugin before the journal
+    held writes (then a restart), or ``'journal_failed'``, their journal
+    writes failing (sent all the same). ``steps`` run in that span, each ten
+    minutes after the one before, every write answered 300 ms after it left:
+    ``'aX'`` attaches ``Trail-X`` with its stop-loss, ``'dX'`` is the core's
+    modify dropping it, ``'cX'`` its cancel (a clear). ``held`` journals the
+    run's filled ``Long`` entry first, so the run holds the position the
+    stops protect. Returns ``(plugin, store, identity, now, shapes)`` with
+    the span's last write answered.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, name)
+    if held:
+        plugin.store_ctx.upsert_order(
+            'entry-Long', symbol='BTCUSDT', side='buy', qty=0.004, filled_qty=0.004,
+            state='confirmed', intent_key='entry-Long', pine_entry_id='Long',
+            extras={'kind': ENTRY_KIND_POSITION})
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    shapes = {'X': {}, 'Y': dict(pine_id='Trail-Y', tp_price=120000.0, sl_price=95000.0,
+                                 trail_offset=80.0, bar_ts_ms=1_752_600_060_000)}
+    replace = plugin.store_ctx.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == TRADING_STOP_WRITES_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    with monkeypatch.context() as unjournalled:
+        if how == 'upgrade':
+            unjournalled.setattr(plugin, '_open_trading_stop_write', lambda *_args: None)
+        else:
+            unjournalled.setattr(plugin.store_ctx, 'replace_keyed_events', failing_replace)
+        for step in steps:
+            kind, shape = step[0], shapes[step[1]]
+            plugin._responses.append({})
+            if kind == 'a':
+                asyncio.run(plugin.execute_exit(_trail_exit_envelope(**shape)))
+            elif kind == 'd':
+                asyncio.run(plugin.modify_exit(_trail_exit_envelope(**shape), _trail_exit_envelope(
+                    **{**shape, 'sl_price': None})))
+            else:
+                assert __test_helper_cancel_trail_exit(plugin, pine_id=f"Trail-{step[1]}") is True
+            now[0] += 600_000
+    assert __test_helper_position_writes(plugin) == []
+    if how == 'upgrade':
+        plugin = __test_helper_restart(plugin, store, identity)
+        __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    return plugin, store, identity, now, shapes
+
+
+@pytest.mark.parametrize('delivery', ['late', 'adoption'])
+@pytest.mark.parametrize('lead_ms', [VENUE_CLOCK_TRAIL_MAX_MS - 1, 1])
+@pytest.mark.parametrize('steps', [['aX'], ['aX', 'aY'], ['aX', 'dX'], ['aX', 'aY', 'dX']])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_stop_fire_before_an_unjournalled_rows_writing_is_ambiguous_after_its_drop__(
+        tmp_path, monkeypatch, how, steps, lead_ms, delivery):
+    """A fire within the trail bound before a row's writing the journal does not show is ambiguous.
+
+    ``Trail-X`` attached with its stop-loss before the journal held writes
+    (``steps``, with ``Trail-Y`` attached after it, and the stop-loss dropped
+    there too). The position's first journalled write is ``Trail-X``'s
+    modify dropping the stop-loss (moving the take-profit when it was
+    dropped already): neither the journal nor the row shows the stop-loss
+    the attach put on. A stop-loss fire stamped within the venue clock trail
+    bound before ``Trail-X``'s row was written came from its stop only if
+    the venue clock trailed: it claims nothing and is left to the reconcile,
+    never external, also when it is delivered after the drop.
+    """
+    plugin, store, identity, now, _shapes = __test_helper_unjournalled_exit_writes(
+        tmp_path, monkeypatch,
+        f"unjournalled-writing-band-{how}-{'-'.join(steps)}-{lead_ms}-{delivery}", how, steps)
+    row = next(row for row in _active_netting_ownership_rows(plugin)
+               if row.pine_entry_id == 'Trail-X')
+    since = bracket_stood_since_ms(row)
+    plugin._responses.append({})
+    if 'dX' in steps:
+        asyncio.run(plugin.modify_exit(_trail_exit_envelope(sl_price=None), _trail_exit_envelope(
+            sl_price=None, tp_price=111000.0)))
+    else:
+        asyncio.run(plugin.modify_exit(_trail_exit_envelope(),
+                                       _trail_exit_envelope(sl_price=None)))
+    assert not __test_helper_position_writes(plugin)[-1].fields[1]
+    now[0] += 600_000
+    fire = __test_helper_netting_stop_fire('fire', since - lead_ms)
+    if delivery == 'adoption':
+        fresh = __test_helper_restart(plugin, store, identity)
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fire]))
+
+        assert asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0])) == []
+        assert fresh._attribute_venue_bracket_execution(fire, fresh._market) == ([], True)
+        return
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    assert plugin._backfill_one_execution(fire, plugin._market) == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize('delivery', ['live', 'late', 'adoption'])
+@pytest.mark.parametrize('at', ['landed', 'halfway', 'before_second'])
+@pytest.mark.parametrize('first', ['X', 'Y'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_stop_loss_fire_after_an_unjournalled_drop_of_another_exit_is_no_exits__(
+        tmp_path, monkeypatch, how, first, at, delivery):
+    """A stop-loss fire after a write the history does not show took the stop-loss off is no exit's.
+
+    ``Trail-X`` and ``Trail-Y`` both put a stop-loss on the position; one
+    exit's modify dropped its own, replacing the position's whole trading
+    stop, before the journal held the writes. The other exit's stop-loss
+    stood no more although its row still declared one until its own
+    journalled modify dropped it. A fire between the two drops is the run's
+    in no delivery.
+    """
+    second = 'Y' if first == 'X' else 'X'
+    plugin, store, identity, now, shapes = __test_helper_unjournalled_exit_writes(
+        tmp_path, monkeypatch, f"unjournalled-drop-{how}-{first}-{at}-{delivery}", how,
+        ['aX', 'aY', f"d{first}"])
+    landed_ms = now[0] - 600_000 + 300
+    plugin._responses.append({})
+    shape = shapes[second]
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(**shape),
+                                   _trail_exit_envelope(**{**shape, 'sl_price': None})))
+    drop = __test_helper_position_writes(plugin)[-1]
+    assert not drop.fields[1]
+    exec_ms = {'landed': landed_ms + VENUE_CLOCK_LEAD_MAX_MS,
+               'halfway': (landed_ms + drop.sent_ms) // 2,
+               'before_second': drop.sent_ms - VENUE_CLOCK_TRAIL_MAX_MS - 1}[at]
+    fire = __test_helper_netting_stop_fire('fire', exec_ms)
+    now[0] += 600_000
+    if delivery == 'adoption':
+        fresh = __test_helper_restart(plugin, store, identity)
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fire]))
+
+        assert asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0])) == []
+        assert fresh._attribute_venue_bracket_execution(fire, fresh._market) == ([], False)
+        return
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    if delivery == 'live':
+        events = plugin._translate_executions({'topic': 'execution', 'data': [fire]},
+                                              plugin._market)
+    else:
+        events = plugin._backfill_one_execution(fire, plugin._market)
+
+    assert events == []
+    assert entered == [False]
+
+
+@pytest.mark.parametrize('first', ['X', 'Y'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_stop_loss_fire_after_an_unjournalled_drop_of_another_exit_is_the_failsafes__(
+        tmp_path, monkeypatch, how, first):
+    """With a native fail-safe stop standing, that fire is the fail-safe's, never the other exit's."""
+    second = 'Y' if first == 'X' else 'X'
+    plugin, _store, _identity, now, shapes = __test_helper_unjournalled_exit_writes(
+        tmp_path, monkeypatch, f"unjournalled-drop-failsafe-{how}-{first}", how,
+        ['aX', 'aY', f"d{first}"])
+    landed_ms = now[0] - 600_000 + 300
+    plugin._responses.append({})
+    shape = shapes[second]
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(**shape),
+                                   _trail_exit_envelope(**{**shape, 'sl_price': None})))
+    drop = __test_helper_position_writes(plugin)[-1]
+    __test_helper_other_stop(plugin, monkeypatch, 'failsafe_journalled', 1_752_600_000_000)
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', (landed_ms + drop.sent_ms) // 2), plugin._market)
+
+    assert [(event.pine_id, event.from_entry, event.leg_type) for event in events] == [
+        ('SL-part', 'Long', LegType.STOP_LOSS)]
+    assert entered == []
+
+
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_stop_loss_fire_after_an_unjournalled_clear_is_not_the_remaining_exits__(
+        tmp_path, monkeypatch, how):
+    """A fire after a clear the history does not show is not the exit still live.
+
+    ``Trail-X`` and ``Trail-Y`` attached, then ``Trail-Y``'s cancel cleared
+    the position's trading stop before the journal held the writes: the
+    venue carried nothing of the run, although ``Trail-X``'s row still
+    declares its stop-loss. A stop-loss fire before ``Trail-X``'s first
+    journalled write (a modify of its take-profit) is not ``Trail-X``'s.
+    """
+    plugin, _store, _identity, now, _shapes = __test_helper_unjournalled_exit_writes(
+        tmp_path, monkeypatch, f"unjournalled-clear-{how}", how, ['aX', 'aY', 'cY'], held=True)
+    cleared_ms = now[0] - 600_000 + 300
+    plugin._responses.append({})
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(),
+                                   _trail_exit_envelope(tp_price=111000.0)))
+    modify = __test_helper_position_writes(plugin)[-1]
+    assert modify.fields == (True, True, True)
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', (cleared_ms + modify.sent_ms) // 2), plugin._market)
+
+    assert events == []
+    assert entered == [False]
+
+
+@pytest.mark.parametrize('at', ['pre_send', 'flight', 'post_answer', 'lead_in'])
+def __test_bybit_hedge_stop_loss_fire_around_a_drop_after_an_unjournalled_amend_is_the_exits__(
+        tmp_path, monkeypatch, at):
+    """A hedge leg's stop-loss from an amend the history does not show stood until a drop landed.
+
+    The run holds the short leg (its filled entry row keeps the guard's
+    record of the leg's trading stop). ``X``'s first amend left before the
+    journal held writes; its modify dropping the stop-loss is its first
+    journalled write and knew the leg carried ``X``'s stop-loss. A fire
+    around the drop is ``X``'s own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, f"hedge-unjournalled-amend-{at}")
+    plugin.store_ctx.upsert_order(
+        'entry-S', symbol='BTCUSDT', side='sell', qty=0.02, filled_qty=0.02, state='confirmed',
+        intent_key='entry-S', pine_entry_id='S', extras={'kind': ENTRY_KIND_POSITION})
+    with monkeypatch.context() as unjournalled:
+        unjournalled.setattr(plugin, '_open_trading_stop_write', lambda *_args: None)
+        __test_helper_hedge_attach(plugin, exit_id='X', from_entry='S', attach_coid='attach-x')
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    __test_helper_hedge_attach(plugin, exit_id='X', from_entry='S', attach_coid='attach-x',
+                               sl_price=None)
+    drop = __test_helper_position_writes(plugin, 2)[-1]
+    assert drop.answered_ms is not None and not drop.fields[1]
+    exec_ms = {'pre_send': drop.sent_ms - 1, 'flight': drop.sent_ms + 150,
+               'post_answer': drop.answered_ms + 1,
+               'lead_in': drop.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1}[at]
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(_venue_stop_execution(
+        execId='fire', orderId='venue-fire', stopOrderType='StopLoss', side='Buy',
+        execQty='0.02', closedSize='0.02', execTime=str(exec_ms)), plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in events] == [('X', LegType.STOP_LOSS)]
+    assert entered == []
+
+
+@pytest.mark.parametrize('delivery', ['live', 'late'])
+@pytest.mark.parametrize('at', ['start_band', 'attach_band'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_second_exits_attach_band_stays_split_after_it_drops_its_stop_loss__(
+        tmp_path, monkeypatch, how, at, delivery):
+    """The exit the first journalled write attaches has no past before that write.
+
+    ``Trail-X`` attached without a journalled write; ``Trail-Y``'s attach is
+    the position's first journalled write, and its modify drops its
+    stop-loss ten minutes later. A stop-loss fire while ``Trail-Y``'s attach
+    was in flight, processed after the drop, is still the run's stop split
+    between both exits: ``Trail-Y`` declared its stop-loss then, and nothing
+    of it stood before its attach that could have lacked it. One just
+    before ``Trail-Y``'s row was written (within the venue clock trail bound)
+    is ``Trail-X``'s alone if it executed before the writing, and split if
+    after: ambiguous.
+    """
+    plugin, _store, _identity, now, _shapes = __test_helper_unjournalled_exit_writes(
+        tmp_path, monkeypatch, f"second-attach-then-drop-{how}-{at}-{delivery}", how, ['aX'])
+    plugin._responses.append({})
+    asyncio.run(plugin.execute_exit(__test_helper_trail_y()))
+    second = next(row for row in _active_netting_ownership_rows(plugin)
+                  if row.pine_entry_id == 'Trail-Y')
+    attach = __test_helper_attach_writes(plugin, second)[-1]
+    now[0] += 600_000
+    plugin._responses.append({})
+    asyncio.run(plugin.modify_exit(__test_helper_trail_y(), __test_helper_trail_y(sl_price=None)))
+    now[0] += 600_000
+    exec_ms = (bracket_stood_since_ms(second) - 500 if at == 'start_band'
+               else attach.sent_ms + 100)
+    fire = __test_helper_netting_stop_fire('fire', exec_ms) | {
+        'execQty': '0.004', 'closedSize': '0.004'}
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    if delivery == 'live':
+        events = plugin._translate_executions({'topic': 'execution', 'data': [fire]},
+                                              plugin._market)
+    else:
+        events = plugin._backfill_one_execution(fire, plugin._market)
+
+    if at == 'start_band':
+        assert events == []
+        assert entered == [True]
+        return
+    assert [(event.pine_id, event.fill_qty) for event in events] == [
+        ('Trail-X', pytest.approx(0.002)), ('Trail-Y', pytest.approx(0.002))]
+    assert entered == []
+
+
+@pytest.mark.parametrize('at', ['start_band', 'attach_band'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_stop_fire_in_a_second_exits_attach_band_after_an_unjournalled_attach_is_split__(
+        tmp_path, monkeypatch, how, at):
+    """The second exit's attach band splits both exits when the first exit's attach is not in the history.
+
+    ``Trail-X`` attached long before, without a journalled write.
+    ``Trail-Y``'s journalled attach knew the position carried
+    ``Trail-X``'s stop-loss when it left: a fire while its write was in
+    flight is the run's stop whichever the venue carried, split between both
+    exits oldest first. One just before ``Trail-Y``'s row was written (within
+    the venue clock trail bound) is ``Trail-X``'s alone or split, by which
+    side of the writing it executed on: ambiguous.
+    """
+    plugin, _store, _identity, now, _shapes = __test_helper_unjournalled_exit_writes(
+        tmp_path, monkeypatch, f"unjournalled-second-attach-{how}-{at}", how, ['aX'])
+    plugin._responses.append({})
+    asyncio.run(plugin.execute_exit(__test_helper_trail_y()))
+    second = next(row for row in _active_netting_ownership_rows(plugin)
+                  if row.pine_entry_id == 'Trail-Y')
+    attach = __test_helper_attach_writes(plugin, second)[-1]
+    now[0] += 600_000
+    exec_ms = (bracket_stood_since_ms(second) - 500 if at == 'start_band'
+               else attach.sent_ms + 100)
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', exec_ms) | {'execQty': '0.004', 'closedSize': '0.004'}, plugin._market)
+
+    if at == 'start_band':
+        assert events == []
+        assert entered == [True]
+        return
+    assert [(event.pine_id, event.fill_qty) for event in events] == [
+        ('Trail-X', pytest.approx(0.002)), ('Trail-Y', pytest.approx(0.002))]
+    assert entered == []
+
+
+def __test_helper_short_leg(tmp_path, monkeypatch, name: str) -> SimpleNamespace:
+    """The run's short hedge leg (``positionIdx`` 2) with exits of their own levels, written as the core does.
+
+    The run holds 0.04 of the leg (its filled ``S`` entry row). Each exit
+    persists its own ownership row with only its own levels, and every
+    write of the leg sends the levels merged over the exits owning it (the
+    highest take-profit and the lowest stop-loss of the short), each
+    answered 300 ms after it left (``answers``: when). Returns the leg's
+    ``plugin``, ``now`` and ``answers`` with ``attach(exit_id, tp=..., sl=...)``
+    (returns when the write left), ``cancel(exit_id)``, ``restart()``,
+    ``fire(kind, exec_ms)`` and ``judge(fire, delivery)``: ``(bookings as
+    (exit id, leg type, quantity), external verdicts)``, a fire the adoption
+    does not read back counting as external.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, name)
+    plugin._position_mode = POSITION_MODE_HEDGE
+    plugin.store_ctx.upsert_order(
+        'entry-S', symbol='BTCUSDT', side='sell', qty=0.04, filled_qty=0.04, state='confirmed',
+        intent_key='entry-S', pine_entry_id='S', extras={'kind': ENTRY_KIND_POSITION})
+    leg = SimpleNamespace(plugin=plugin, now=now, answers=[], levels={})
+
+    def hook() -> None:
+        original = leg.plugin._call
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            result = await original(endpoint, params, method=method, body=body, auth=auth)
+            if endpoint == '/v5/position/trading-stop':
+                now[0] += 300
+                leg.answers.append(now[0])
+            return result
+
+        monkeypatch.setattr(leg.plugin, '_call', call)
+
+    def restart() -> None:
+        leg.plugin = __test_helper_restart(leg.plugin, store, identity)
+        leg.plugin._position_mode = POSITION_MODE_HEDGE
+        hook()
+
+    def write(coid: str) -> int:
+        tps = [levels['tp'] for levels in leg.levels.values() if 'tp' in levels]
+        sls = [levels['sl'] for levels in leg.levels.values() if 'sl' in levels]
+        sent = now[0]
+        leg.plugin._responses.append({})
+        asyncio.run(leg.plugin.amend_bracket(
+            'BTCUSDT', '2', side='buy', tp_price=max(tps) if tps else None,
+            sl_price=min(sls) if sls else None, trail_offset=None, qty=0.02, coid=coid))
+        return sent
+
+    def attach(exit_id: str, **levels: float) -> int:
+        leg.levels[exit_id] = dict(levels)
+        create_bracket_ownership_row(
+            leg.plugin.store_ctx, coid=f"attach-{exit_id.lower()}:2", symbol='BTCUSDT.P',
+            side='buy', qty=0.02, intent_key=f"{exit_id}\x00S", pine_entry_id=exit_id,
+            from_entry='S', leg_id='2', attach_coid=f"attach-{exit_id.lower()}",
+            tp_price=levels.get('tp'), sl_price=levels.get('sl'), trail_price=None,
+            trail_offset=None)
+        return write(f"attach-{exit_id.lower()}")
+
+    def cancel(exit_id: str) -> int:
+        coid = f"attach-{exit_id.lower()}:2"
+        update_bracket_ownership_state(
+            leg.plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_CLEARING,
+            extras_patch={EXTRAS_KEY_BRACKET_OWN_CLEAR_COID: f"clear-{exit_id.lower()}"})
+        del leg.levels[exit_id]
+        sent = write(f"clear-{exit_id.lower()}")
+        update_bracket_ownership_state(
+            leg.plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+        return sent
+
+    def fire(kind: str, exec_ms: int) -> dict:
+        return _venue_stop_execution(
+            execId='fire', orderId='venue-fire',
+            stopOrderType='StopLoss' if kind == 'sl' else 'TakeProfit', side='Buy',
+            execQty='0.04', closedSize='0.04', execTime=str(exec_ms))
+
+    def judge(fired: dict, delivery: str):
+        now[0] += 600_000
+        if delivery == 'adoption':
+            fresh = __test_helper_restart(leg.plugin, store, identity)
+            fresh._position_mode = POSITION_MODE_HEDGE
+            monkeypatch.setattr(fresh, '_drain_deriv_exec_window',
+                                __test_helper_window_drain([fired]))
+            if not asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0])):
+                return [], [False]
+            claims, ambiguous = fresh._attribute_venue_bracket_execution(fired, fresh._market)
+            return ([(pine_id, leg_type, pytest.approx(qty))
+                     for pine_id, _entry, leg_type, qty in claims], [True] if ambiguous else [])
+        entered = __test_helper_record_verdicts(leg.plugin, monkeypatch)
+        if delivery == 'live':
+            events = leg.plugin._translate_executions(
+                {'topic': 'execution', 'data': [fired]}, leg.plugin._market)
+        else:
+            events = leg.plugin._backfill_one_execution(fired, leg.plugin._market)
+        return ([(event.pine_id, event.leg_type, pytest.approx(event.fill_qty))
+                 for event in events], entered)
+
+    leg.restart, leg.attach, leg.cancel, leg.fire, leg.judge = restart, attach, cancel, fire, judge
+    hook()
+    return leg
+
+
+@pytest.mark.parametrize('delivery', ['live', 'late', 'adoption'])
+@pytest.mark.parametrize('fired', ['sl', 'tp'])
+@pytest.mark.parametrize('order', ['bare_gap', 'overlap'])
+def __test_bybit_hedge_fire_in_one_window_with_a_release_and_a_later_attach_is_ambiguous__(
+        tmp_path, monkeypatch, order, fired, delivery):
+    """A fire whose clock window holds a release and a later attach is no single reading's.
+
+    On the short leg ``X`` and, three seconds later, ``Y`` attach (``Y`` does
+    not change the merged levels); ten minutes later ``X``'s cancel lands
+    ``Y``'s levels. Three seconds apart, ``Y``'s cancel clears the leg and
+    ``Z`` attaches (``bare_gap``), or ``Z`` attaches before ``Y``'s cancel
+    (``overlap``). A fire stamped 60 ms past the venue clock lead bound of
+    ``X``'s clear, about three seconds after the last write was answered, may
+    have executed while the venue carried ``Y``'s stop, nothing or the
+    merged ``Y`` and ``Z`` stop, or ``Z``'s: readings that book differently,
+    none of them excluded, so it is left to the reconcile. Never ``Y`` and
+    ``Z`` together where ``Z``'s attach left after ``Y``'s clear: no state of
+    the venue held both.
+    """
+    leg = __test_helper_short_leg(tmp_path, monkeypatch, f"one-window-{order}-{fired}-{delivery}")
+    leg.attach('X', tp=1879.0, sl=1887.0)
+    leg.now[0] += 3_000
+    leg.attach('Y', tp=1870.0, sl=1890.0)
+    leg.now[0] += 600_000
+    leg.cancel('X')
+    x_clear_answered = leg.answers[-1]
+    leg.now[0] += 3_000
+    if order == 'bare_gap':
+        leg.cancel('Y')
+        leg.now[0] += 3_000
+        leg.attach('Z', tp=1860.0, sl=1895.0)
+    else:
+        leg.attach('Z', tp=1860.0, sl=1895.0)
+        leg.now[0] += 3_000
+        leg.cancel('Y')
+    exec_ms = x_clear_answered + VENUE_CLOCK_LEAD_MAX_MS + 60
+    assert exec_ms > leg.answers[-1]
+
+    bookings, entered = leg.judge(leg.fire(fired, exec_ms), delivery)
+
+    assert bookings == []
+    assert entered == ([False] if delivery == 'adoption' else [True])
+
+
+@pytest.mark.parametrize('delivery', ['live', 'late', 'adoption'])
+@pytest.mark.parametrize('fired', ['StopLoss', 'TakeProfit'])
+def __test_bybit_netting_fire_in_one_window_with_a_clear_and_a_later_attach_is_ambiguous__(
+        tmp_path, monkeypatch, fired, delivery):
+    """The one-way position's fire whose clock window holds a clear and a later attach is ambiguous.
+
+    Ten minutes apart, ``Trail-X`` attaches on the long position and its
+    cancel clears the trading stop, then ``Trail-Y`` attaches; ten minutes
+    later ``Trail-Y``'s cancel clears it and three seconds later ``Trail-Z``
+    attaches. A fire stamped five seconds after ``Trail-Y``'s clear was
+    answered, past ``Trail-Z``'s answer, may have executed while the venue
+    still carried ``Trail-Y``'s stop, nothing, or ``Trail-Z``'s: never
+    booked to ``Trail-Y`` and ``Trail-Z`` together, nor to either alone.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(
+        tmp_path, f"netting-one-window-{fired}-{delivery}")
+    plugin.store_ctx.upsert_order(
+        'entry-Long', symbol='BTCUSDT', side='buy', qty=0.006, filled_qty=0.006,
+        state='confirmed', intent_key='entry-Long', pine_entry_id='Long',
+        extras={'kind': ENTRY_KIND_POSITION})
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    answers: list[int] = []
+
+    def attach(exit_id: str) -> None:
+        plugin._responses.append({})
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope(
+            **__test_helper_GRID_NETTING[exit_id],
+            bar_ts_ms=1_752_600_000_000 + 60_000 * 'XYZ'.index(exit_id))))
+        answers.append(now[0])
+
+    def cancel(exit_id: str) -> None:
+        plugin._responses.append({})
+        assert __test_helper_cancel_trail_exit(plugin, pine_id=f"Trail-{exit_id}") is True
+        answers.append(now[0])
+
+    attach('X')
+    now[0] += 600_000
+    cancel('X')
+    now[0] += 600_000
+    attach('Y')
+    now[0] += 600_000
+    cancel('Y')
+    y_clear_answered = answers[-1]
+    now[0] += 3_000
+    attach('Z')
+    exec_ms = y_clear_answered + 5_000
+    assert answers[-1] < exec_ms < y_clear_answered + VENUE_CLOCK_LEAD_MAX_MS
+    fire = __test_helper_netting_stop_fire('fire', exec_ms, stop_type=fired) | {
+        'execQty': '0.006', 'closedSize': '0.006'}
+    now[0] += 600_000
+    if delivery == 'adoption':
+        fresh = __test_helper_restart(plugin, store, identity)
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fire]))
+
+        assert asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0])) == []
+        assert fresh._attribute_venue_bracket_execution(fire, fresh._market) == ([], True)
+        return
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    if delivery == 'live':
+        events = plugin._translate_executions({'topic': 'execution', 'data': [fire]},
+                                              plugin._market)
+    else:
+        events = plugin._backfill_one_execution(fire, plugin._market)
+
+    assert events == []
+    assert entered == [True]
+
+
+#: The bookings of :func:`__test_bybit_hedge_exits_of_different_fields_are_booked_by_their_own_fields__`,
+#: by ``(shape, fired field, when)``: taken from a run of the committed plugin
+#: (the same for a fresh run and after a restart, for every delivery);
+#: ``None`` is a fire booked as no exit's, not ambiguous.
+__test_helper_SPLIT_FIELDS_BOOKINGS = {
+    ('tp_sl', 'sl', 'long_after'): [('Y', 0.04)],
+    ('tp_sl', 'sl', 'modify_x'): [('Y', 0.04)],
+    ('tp_sl', 'sl', 'modify_y'): [('Y', 0.04)],
+    ('tp_sl', 'sl', 'cancel_x'): [('Y', 0.04)],
+    ('tp_sl', 'sl', 'cancel_y'): None,
+    ('tp_sl', 'tp', 'long_after'): [('X', 0.04)],
+    ('tp_sl', 'tp', 'modify_x'): [('X', 0.04)],
+    ('tp_sl', 'tp', 'modify_y'): [('X', 0.04)],
+    ('tp_sl', 'tp', 'cancel_x'): None,
+    ('tp_sl', 'tp', 'cancel_y'): [('X', 0.04)],
+    ('sl_tp', 'sl', 'long_after'): [('X', 0.04)],
+    ('sl_tp', 'sl', 'modify_x'): [('X', 0.04)],
+    ('sl_tp', 'sl', 'modify_y'): [('X', 0.04)],
+    ('sl_tp', 'sl', 'cancel_x'): None,
+    ('sl_tp', 'sl', 'cancel_y'): [('X', 0.04)],
+    ('sl_tp', 'tp', 'long_after'): [('Y', 0.04)],
+    ('sl_tp', 'tp', 'modify_x'): [('Y', 0.04)],
+    ('sl_tp', 'tp', 'modify_y'): [('Y', 0.04)],
+    ('sl_tp', 'tp', 'cancel_x'): [('Y', 0.04)],
+    ('sl_tp', 'tp', 'cancel_y'): None,
+    ('both_tp', 'sl', 'long_after'): [('X', 0.04)],
+    ('both_tp', 'sl', 'modify_x'): [('X', 0.04)],
+    ('both_tp', 'sl', 'modify_y'): [('X', 0.04)],
+    ('both_tp', 'sl', 'cancel_x'): None,
+    ('both_tp', 'sl', 'cancel_y'): [('X', 0.04)],
+    ('both_tp', 'tp', 'long_after'): [('X', 0.02), ('Y', 0.02)],
+    ('both_tp', 'tp', 'modify_x'): [('X', 0.02), ('Y', 0.02)],
+    ('both_tp', 'tp', 'modify_y'): [('X', 0.02), ('Y', 0.02)],
+    ('both_tp', 'tp', 'cancel_x'): [('Y', 0.04)],
+    ('both_tp', 'tp', 'cancel_y'): [('X', 0.04)],
+}
+
+
+@pytest.mark.parametrize('delivery', ['live', 'late', 'adoption'])
+@pytest.mark.parametrize('restart', [False, True])
+@pytest.mark.parametrize('when', ['long_after', 'modify_x', 'modify_y', 'cancel_x', 'cancel_y'])
+@pytest.mark.parametrize('fired', ['sl', 'tp'])
+@pytest.mark.parametrize('shape', ['tp_sl', 'sl_tp', 'both_tp'])
+def __test_bybit_hedge_exits_of_different_fields_are_booked_by_their_own_fields__(
+        tmp_path, monkeypatch, shape, fired, when, restart, delivery):
+    """A hedge leg's fire belongs to the exits whose own levels put the fired field on.
+
+    Two exits of the short leg declare different fields: ``tp_sl``, ``X``
+    a take-profit only and ``Y`` a stop-loss only; ``sl_tp`` the mirror;
+    ``both_tp``, ``X`` both and ``Y`` a take-profit only. Every write of the
+    leg carries the merge of both, so its fields say nothing of which exit
+    asked for which: a fire long after the attaches, in the flight of a
+    modify of either exit, or after either exit's cancel, in a fresh run
+    and after a restart, is booked exactly as the committed plugin booked
+    it, never to an exit for a field it did not declare.
+    """
+    leg = __test_helper_short_leg(
+        tmp_path, monkeypatch, f"split-fields-{shape}-{fired}-{when}-{restart}-{delivery}")
+    own = {'tp_sl': ({'tp': 1879.0}, {'sl': 1887.0}), 'sl_tp': ({'sl': 1887.0}, {'tp': 1879.0}),
+           'both_tp': ({'tp': 1879.0, 'sl': 1887.0}, {'tp': 1879.0})}[shape]
+    leg.attach('X', **own[0])
+    leg.now[0] += 60_000
+    leg.attach('Y', **own[1])
+    leg.now[0] += 600_000
+    if restart:
+        leg.restart()
+    if when == 'long_after':
+        leg.now[0] += 3_600_000
+        exec_ms = leg.now[0]
+    elif when.startswith('modify'):
+        exit_id = when[-1].upper()
+        moved = {name: level + (1.0 if name == 'sl' else -1.0)
+                 for name, level in leg.levels[exit_id].items()}
+        exec_ms = leg.attach(exit_id, **moved) + 150
+    else:
+        leg.cancel(when[-1].upper())
+        leg.now[0] += 3_600_000
+        exec_ms = leg.now[0]
+    leg_type = LegType.STOP_LOSS if fired == 'sl' else LegType.TAKE_PROFIT
+    expected = __test_helper_SPLIT_FIELDS_BOOKINGS[(shape, fired, when)]
+
+    bookings, entered = leg.judge(leg.fire(fired, exec_ms), delivery)
+
+    if expected is None:
+        assert (bookings, entered) == ([], [False])
+    else:
+        assert (bookings, entered) == (
+            [(exit_id, leg_type, pytest.approx(qty)) for exit_id, qty in expected], [])
+
+
+@pytest.mark.parametrize('delivery', ['live', 'late', 'adoption'])
+@pytest.mark.parametrize('at', ['after_x', 'halfway', 'before_y'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_hedge_stop_loss_fire_before_an_exit_declared_one_is_no_exits__(
+        tmp_path, monkeypatch, how, at, delivery):
+    """A hedge leg's stop-loss fire from before any exit put one on is no exit's.
+
+    Before the journal held the writes (``how``), ``X`` attached a
+    take-profit only, then ``Y`` a stop-loss only; ``Y``'s journalled
+    modify knows the leg carried both exits' levels. A stop-loss fire while
+    the leg carried ``X``'s take-profit alone is not ``X``'s: it never
+    declared a stop-loss, whatever the merged write after it carried.
+    """
+    leg = __test_helper_short_leg(tmp_path, monkeypatch, f"hedge-tp-only-{how}-{at}-{delivery}")
+    replace = leg.plugin.store_ctx.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == TRADING_STOP_WRITES_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    with monkeypatch.context() as unjournalled:
+        if how == 'upgrade':
+            unjournalled.setattr(leg.plugin, '_open_trading_stop_write', lambda *_args: None)
+        else:
+            unjournalled.setattr(leg.plugin.store_ctx, 'replace_keyed_events', failing_replace)
+        leg.attach('X', tp=1879.0)
+        x_answered = leg.answers[-1]
+        leg.now[0] += 600_000
+        y_since = leg.now[0]
+        leg.attach('Y', sl=1887.0)
+        leg.now[0] += 600_000
+    if how == 'upgrade':
+        leg.restart()
+    leg.attach('Y', sl=1888.0)
+    exec_ms = {'after_x': x_answered + VENUE_CLOCK_LEAD_MAX_MS,
+               'halfway': (x_answered + y_since) // 2,
+               'before_y': y_since - VENUE_CLOCK_TRAIL_MAX_MS - 1}[at]
+
+    assert leg.judge(leg.fire('sl', exec_ms), delivery) == ([], [False])
+
+
+@pytest.mark.parametrize('delivery', ['late', 'adoption'])
+@pytest.mark.parametrize(('at', 'fired'), [
+    ('x_writing', 'sl'), ('x_writing', 'trail'), ('y_writing', 'tp'), ('y_writing', 'trail'),
+])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_hedge_fire_before_an_unjournalled_writing_is_judged_by_the_fields_it_could_put_on__(
+        tmp_path, monkeypatch, how, at, fired, delivery):
+    """Only a field the row may have put on makes a fire before its unjournalled writing ambiguous.
+
+    Before the journal held the writes (``how``), ``X`` attached a
+    take-profit only, then ``Y`` a stop-loss only; ``Y``'s journalled modify
+    records each exit's own levels. Within the venue clock trail bound before
+    ``X``'s writing a stop-loss or trailing-stop fire is no exit's: ``X``
+    put neither on in any record of its levels, and no exit of the leg ever
+    declared a trailing stop. Before ``Y``'s writing a take-profit fire is
+    ``X``'s on either side of it (``Y`` never declared one), a trailing-stop
+    fire no exit's.
+    """
+    leg = __test_helper_short_leg(
+        tmp_path, monkeypatch, f"hedge-writing-band-{how}-{at}-{fired}-{delivery}")
+    replace = leg.plugin.store_ctx.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == TRADING_STOP_WRITES_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    with monkeypatch.context() as unjournalled:
+        if how == 'upgrade':
+            unjournalled.setattr(leg.plugin, '_open_trading_stop_write', lambda *_args: None)
+        else:
+            unjournalled.setattr(leg.plugin.store_ctx, 'replace_keyed_events', failing_replace)
+        x_sent = leg.attach('X', tp=1879.0)
+        leg.now[0] += 600_000
+        y_sent = leg.attach('Y', sl=1887.0)
+        leg.now[0] += 600_000
+    if how == 'upgrade':
+        leg.restart()
+    leg.attach('Y', sl=1888.0)
+    exec_ms = (x_sent if at == 'x_writing' else y_sent) - VENUE_CLOCK_TRAIL_MAX_MS + 1
+    fire = (leg.fire(fired, exec_ms) if fired != 'trail' else _venue_stop_execution(
+        execId='fire', orderId='venue-fire', stopOrderType='TrailingStop', side='Buy',
+        execQty='0.04', closedSize='0.04', execTime=str(exec_ms)))
+
+    bookings, entered = leg.judge(fire, delivery)
+
+    if fired == 'tp':
+        assert (bookings, entered) == ([('X', LegType.TAKE_PROFIT, pytest.approx(0.04))], [])
+    else:
+        assert (bookings, entered) == ([], [False])
+
+
+@pytest.mark.parametrize('delivery', ['late', 'adoption'])
+@pytest.mark.parametrize('fired', ['StopLoss', 'TakeProfit'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+def __test_bybit_netting_fire_before_an_unjournalled_writing_of_an_exit_without_the_field_is_ambiguous__(
+        tmp_path, monkeypatch, how, fired, delivery):
+    """On the one-way position the levels an unjournalled writing put on are not known for any field.
+
+    ``Trail-X`` attached a take-profit and a trailing stop, no stop-loss,
+    before the journal held the writes; its modify moving the take-profit is
+    the position's first journalled write. Its row, the write and the
+    position's prior state show no stop-loss, as they would after an
+    unjournalled modify that dropped one: the one-way position's records hold
+    the whole stop the last writing exit sent, never an exit's levels at
+    its attach. A fire within the venue clock trail bound before the row's
+    writing, of the take-profit it declares or of the stop-loss it may have
+    put on then, claims nothing and is left to the reconcile.
+    """
+    plugin, store, identity, now, _shapes = __test_helper_unjournalled_exit_writes(
+        tmp_path, monkeypatch, f"netting-writing-band-{how}-{fired}-{delivery}", how, [])
+    with monkeypatch.context() as unjournalled:
+        if how == 'upgrade':
+            unjournalled.setattr(plugin, '_open_trading_stop_write', lambda *_args: None)
+        else:
+            replace = plugin.store_ctx.replace_keyed_events
+
+            def failing_replace(kind, values, *, removed=()):
+                if kind == TRADING_STOP_WRITES_EVENT:
+                    raise sqlite3.OperationalError("disk I/O error")
+                return replace(kind, values, removed=removed)
+
+            unjournalled.setattr(plugin.store_ctx, 'replace_keyed_events', failing_replace)
+        plugin._responses.append({})
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope(sl_price=None)))
+    now[0] += 600_000
+    if how == 'upgrade':
+        plugin = __test_helper_restart(plugin, store, identity)
+        __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    row = _active_netting_ownership_rows(plugin)[0]
+    since = bracket_stood_since_ms(row)
+    plugin._responses.append({})
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(sl_price=None), _trail_exit_envelope(
+        sl_price=None, tp_price=111000.0)))
+    assert len(__test_helper_position_writes(plugin)) == 1
+    now[0] += 600_000
+    fire = __test_helper_netting_stop_fire('fire', since - VENUE_CLOCK_TRAIL_MAX_MS + 1,
+                                           stop_type=fired)
+    if delivery == 'adoption':
+        fresh = __test_helper_restart(plugin, store, identity)
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fire]))
+
+        assert asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0])) == []
+        assert fresh._attribute_venue_bracket_execution(fire, fresh._market) == ([], True)
+        return
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    assert plugin._backfill_one_execution(fire, plugin._market) == []
+    assert entered == [True]
+
+
+#: The bookings of :func:`__test_bybit_stop_fire_around_an_unjournalled_removal_follows_what_stood_before__`,
+#: by ``(sequence, offset)``: ``None`` external, ``'ambiguous'`` neither booked nor external,
+#: ``'band'`` ambiguous because the fire lies within the venue clock bound of
+#: a release the journal does not show the write of (not read back by the
+#: restart adoption). Inside the band the committed plugin's bookings; after
+#: it the committed plugin booked the exit too, whose stop-loss the venue no
+#: longer carried.
+__test_helper_UNJOURNALLED_REMOVAL_BOOKINGS = {
+    ('clear', 'pre_send'): 'ambiguous',
+    ('clear', 'flight'): 'ambiguous',
+    ('clear', 'post_answer'): 'ambiguous',
+    ('clear', 'lead_in'): 'band',
+    ('clear', 'after'): None,
+    ('drop', 'pre_send'): 'Trail-X',
+    ('drop', 'flight'): 'Trail-X',
+    ('drop', 'post_answer'): 'Trail-X',
+    ('drop', 'lead_in'): 'Trail-X',
+    ('drop', 'after'): None,
+}
+
+
+@pytest.mark.parametrize('delivery', ['late', 'adoption'])
+@pytest.mark.parametrize('at', ['pre_send', 'flight', 'post_answer', 'lead_in', 'after'])
+@pytest.mark.parametrize('how', ['upgrade', 'journal_failed'])
+@pytest.mark.parametrize('sequence', ['clear', 'drop'])
+def __test_bybit_stop_fire_around_an_unjournalled_removal_follows_what_stood_before__(
+        tmp_path, monkeypatch, sequence, how, at, delivery):
+    """A stop-loss fire in the band of the last write before the journal held writes.
+
+    ``clear``: ``Trail-X`` and ``Trail-Y`` attached, ``Trail-X``'s cancel
+    cleared the position; ``drop``: ``Trail-X``'s modify dropped its
+    stop-loss. Then the journal held the writes (``how``) and ``Trail-Y``'s
+    (``clear``) or ``Trail-X``'s (``drop``, putting the stop-loss back)
+    modify knew what that last write left on the position, and when the
+    venue answered it, but not when it left. Until the venue surely took it
+    the stop-losses the exits' writes put on before may still have stood:
+    a fire there is judged as the journalled writes are (the run's, or
+    ambiguous between both exits while both stood). After that bound the
+    position carried no stop-loss of the run's.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(
+        tmp_path, f"unjournalled-removal-{sequence}-{how}-{at}-{delivery}")
+    plugin.store_ctx.upsert_order(
+        'entry-Long', symbol='BTCUSDT', side='buy', qty=0.004, filled_qty=0.004,
+        state='confirmed', intent_key='entry-Long', pine_entry_id='Long',
+        extras={'kind': ENTRY_KIND_POSITION})
+    answers: list[int] = []
+
+    def hook(target) -> None:
+        original = target._call
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            result = await original(endpoint, params, method=method, body=body, auth=auth)
+            if endpoint == '/v5/position/trading-stop':
+                now[0] += 300
+                answers.append(now[0])
+            return result
+
+        monkeypatch.setattr(target, '_call', call)
+
+    hook(plugin)
+    replace = plugin.store_ctx.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == TRADING_STOP_WRITES_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    y = dict(pine_id='Trail-Y', tp_price=120000.0, sl_price=95000.0, trail_offset=80.0,
+             bar_ts_ms=1_752_600_060_000)
+    with monkeypatch.context() as unjournalled:
+        if how == 'upgrade':
+            unjournalled.setattr(plugin, '_open_trading_stop_write', lambda *_args: None)
+        else:
+            unjournalled.setattr(plugin.store_ctx, 'replace_keyed_events', failing_replace)
+        plugin._responses.append({})
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+        now[0] += 600_000
+        if sequence == 'clear':
+            plugin._responses.append({})
+            asyncio.run(plugin.execute_exit(_trail_exit_envelope(**y)))
+            now[0] += 600_000
+        sent = now[0]
+        plugin._responses.append({})
+        if sequence == 'clear':
+            assert __test_helper_cancel_trail_exit(plugin) is True
+        else:
+            asyncio.run(plugin.modify_exit(_trail_exit_envelope(),
+                                           _trail_exit_envelope(sl_price=None)))
+        answered = answers[-1]
+        now[0] += 600_000
+    if how == 'upgrade':
+        plugin = __test_helper_restart(plugin, store, identity)
+        hook(plugin)
+    plugin._responses.append({})
+    if sequence == 'clear':
+        asyncio.run(plugin.modify_exit(_trail_exit_envelope(**y),
+                                       _trail_exit_envelope(**{**y, 'sl_price': 95500.0})))
+    else:
+        asyncio.run(plugin.modify_exit(_trail_exit_envelope(sl_price=None),
+                                       _trail_exit_envelope()))
+    assert __test_helper_position_writes(plugin)[0].prior is not None
+    exec_ms = {'pre_send': sent - 1, 'flight': sent + 150, 'post_answer': answered + 1,
+               'lead_in': answered + VENUE_CLOCK_LEAD_MAX_MS - 1,
+               'after': answered + VENUE_CLOCK_LEAD_MAX_MS + 60_000}[at]
+    fire = __test_helper_netting_stop_fire('fire', exec_ms)
+    expected = __test_helper_UNJOURNALLED_REMOVAL_BOOKINGS[(sequence, at)]
+    now[0] += 600_000
+    if delivery == 'adoption':
+        fresh = __test_helper_restart(plugin, store, identity)
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fire]))
+        unbooked = asyncio.run(fresh._unbooked_venue_stop_executions(fresh._market, now[0]))
+        claims, ambiguous = fresh._attribute_venue_bracket_execution(fire, fresh._market)
+        verdict = ([pine_id for pine_id, _entry, _leg, _qty in claims], ambiguous, bool(unbooked))
+    else:
+        entered = __test_helper_record_verdicts(plugin, monkeypatch)
+        events = plugin._backfill_one_execution(fire, plugin._market)
+        verdict = ([event.pine_id for event in events], entered == [True], entered != [False])
+
+    assert verdict == {None: ([], False, False), 'ambiguous': ([], True, True),
+                       'band': ([], True, delivery == 'late')}.get(
+        expected, ([expected], False, True))
+
+
+#: The netting trail exits of the differential grid
+#: (:func:`__test_bybit_stop_fires_long_after_each_write_are_booked_as_the_committed_plugin_did__`).
+__test_helper_GRID_NETTING = {
+    'X': dict(pine_id='Trail-X', tp_price=110000.0, sl_price=90000.0, trail_offset=50.0),
+    'Y': dict(pine_id='Trail-Y', tp_price=120000.0, sl_price=95000.0, trail_offset=80.0),
+    'Z': dict(pine_id='Trail-Z', tp_price=130000.0, sl_price=85000.0, trail_offset=70.0),
+}
+
+#: The hedge exits' own levels of the differential grid, by shape: ``X``'s, ``Y``'s.
+__test_helper_GRID_HEDGE = {
+    'both': ({'tp': 1879.0, 'sl': 1887.0}, {'tp': 1878.0, 'sl': 1888.0}),
+    'tp_sl': ({'tp': 1879.0}, {'sl': 1887.0}),
+    'both_tp': ({'tp': 1879.0, 'sl': 1887.0}, {'tp': 1878.0}),
+}
+
+
+def __test_helper_grid_cells() -> list[str]:
+    """Every cell of the differential grid, as ``mode:config:ops:stop type``.
+
+    Netting: ``Trail-X`` and ``Trail-Y`` attached in either order, then up
+    to two writes of ``m`` (a modify moving the take-profit), ``d`` (one
+    dropping the stop-loss), ``s`` (one putting it back), ``t`` (one dropping
+    the trail: a clear, then order legs) or ``c`` (a cancel) of either;
+    and ``Trail-X``, ``Trail-Y``, ``Trail-Z`` with up to one such write. Hedge:
+    two exits of the short leg (``both``, ``tp_sl``, ``both_tp`` own levels; of
+    one entry or of two), then up to two of ``m``, ``d``, ``s`` or ``c``. A
+    stop-loss, take-profit (and on netting trailing-stop) fire of each.
+    """
+    out: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def valid(state: dict, op: str) -> bool:
+        kind, exit_id = op[0], op[1]
+        shape = state.get(exit_id)
+        if not isinstance(shape, dict):
+            return False
+        if shape.get('orders'):
+            return kind == 'c'
+        if kind == 'd':
+            return shape.get('sl') is not None
+        if kind == 's':
+            return shape.get('sl') is None and shape.get('sl0') is not None
+        if kind == 't':
+            return shape.get('trail') is not None
+        return True
+
+    def applied(state: dict, op: str) -> dict:
+        kind, exit_id = op[0], op[1]
+        state = {key: dict(value) if isinstance(value, dict) else value
+                 for key, value in state.items()}
+        shape = state[exit_id]
+        if kind == 'c':
+            state[exit_id] = 'cancelled'
+        elif kind == 'd':
+            shape['sl'] = None
+        elif kind == 's':
+            shape['sl'] = shape['sl0']
+        elif kind == 't':
+            shape['trail'] = None
+            shape['orders'] = True
+        return state
+
+    def walk(ops: list[str], state: dict, pool: list[str], depth: int, mode: str,
+             config: str) -> None:
+        out.append((mode, config, tuple(ops)))
+        if depth:
+            for op in pool:
+                if valid(state, op):
+                    walk(ops + [op], applied(state, op), pool, depth - 1, mode, config)
+
+    def netting(exits: str) -> dict:
+        return {exit_id: {'sl': __test_helper_GRID_NETTING[exit_id]['sl_price'],
+                          'sl0': __test_helper_GRID_NETTING[exit_id]['sl_price'],
+                          'trail': __test_helper_GRID_NETTING[exit_id]['trail_offset']}
+                for exit_id in exits}
+
+    for order in ('XY', 'YX'):
+        walk([], netting('XY'), [kind + exit_id for exit_id in 'XY' for kind in 'mdstc'], 2,
+             'net', order)
+    walk([], netting('XYZ'), [kind + exit_id for exit_id in 'XYZ' for kind in 'mdstc'], 1,
+         'net', 'XYZ')
+    for shape, (x, y) in __test_helper_GRID_HEDGE.items():
+        for entries in ('one', 'two'):
+            walk([], {'X': {'sl': x.get('sl'), 'sl0': x.get('sl')},
+                      'Y': {'sl': y.get('sl'), 'sl0': y.get('sl')}},
+                 [kind + exit_id for exit_id in 'XY' for kind in 'mdsc'], 2, 'hedge',
+                 f"{shape}/{entries}")
+    return [f"{mode}:{config}:{'_'.join(ops) or '-'}:{kind}" for mode, config, ops in out
+            for kind in (('StopLoss', 'TakeProfit', 'TrailingStop') if mode == 'net'
+                         else ('StopLoss', 'TakeProfit'))]
+
+
+class _GridVenue:
+    """The venue of the differential grid: every trading-stop write taken, every order created."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.orders = 0
+
+    def __len__(self) -> int:
+        return 1
+
+    def append(self, _value) -> None:
+        """Canned answers are not used: the venue answers every call itself."""
+
+    def pop(self, _index: int = 0) -> dict:
+        if self.plugin.calls[-1][0] == '/v5/order/create':
+            self.orders += 1
+            return {'orderId': f"venue-order-{self.orders}"}
+        return {}
+
+
+def __test_helper_grid_run(tmp_path, monkeypatch, cell: str) -> str:
+    """Run one cell of the differential grid; the fire's bookings as ``exit=quantity`` words.
+
+    Every write is answered 300 ms after it left, ten minutes apart; the
+    fire is stamped an hour after the last write (outside every venue clock
+    band) for the whole position the live exits hold, and backfilled ten
+    minutes later. ``'external'`` / ``'ambiguous'`` when no exit is booked.
+    """
+    mode, config, ops_text, kind = cell.split(':')
+    ops = [] if ops_text == '-' else ops_text.split('_')
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, _store, _identity = __test_helper_open_probe_run(tmp_path, 'grid')
+    plugin._responses = _GridVenue(plugin)
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    live: dict[str, bool] = {}
+    if mode == 'net':
+        unit = 0.002
+        plugin.store_ctx.upsert_order(
+            'entry-Long', symbol='BTCUSDT', side='buy', qty=0.006, filled_qty=0.006,
+            state='confirmed', intent_key='entry-Long', pine_entry_id='Long',
+            extras={'kind': ENTRY_KIND_POSITION})
+        current: dict[str, DispatchEnvelope] = {}
+        for exit_id in config:
+            envelope = _trail_exit_envelope(
+                **__test_helper_GRID_NETTING[exit_id],
+                bar_ts_ms=1_752_600_000_000 + 60_000 * 'XYZ'.index(exit_id))
+            asyncio.run(plugin.execute_exit(envelope))
+            current[exit_id] = envelope
+            live[exit_id] = True
+            now[0] += 600_000
+        for op in ops:
+            kind_op, exit_id = op[0], op[1]
+            old = current[exit_id]
+            intent = old.intent
+            assert isinstance(intent, ExitIntent)
+            values = dict(pine_id=intent.pine_id, tp_price=intent.tp_price,
+                          sl_price=intent.sl_price, trail_price=intent.trail_price,
+                          trail_offset=intent.trail_offset, bar_ts_ms=old.bar_ts_ms)
+            if kind_op == 'c':
+                assert asyncio.run(plugin.execute_cancel(DispatchEnvelope(
+                    intent=CancelIntent(pine_id=intent.pine_id, symbol='BTCUSDT',
+                                        from_entry='Long'),
+                    run_tag='t3st', bar_ts_ms=old.bar_ts_ms + 1, coid_max_len=36))) is True
+                live.pop(exit_id)
+            else:
+                if kind_op == 'm':
+                    values['tp_price'] = (intent.tp_price or 0.0) + 1000.0
+                elif kind_op == 'd':
+                    values['sl_price'] = None
+                elif kind_op == 's':
+                    values['sl_price'] = __test_helper_GRID_NETTING[exit_id]['sl_price']
+                elif kind_op == 't':
+                    values['trail_price'] = None
+                    values['trail_offset'] = None
+                new = _trail_exit_envelope(**values)
+                asyncio.run(plugin.modify_exit(old, new))
+                current[exit_id] = new
+            now[0] += 600_000
+        side = 'Sell'
+    else:
+        plugin._position_mode = POSITION_MODE_HEDGE
+        shape, entries = config.split('/')
+        unit = 0.02
+        levels = {'X': dict(__test_helper_GRID_HEDGE[shape][0]),
+                  'Y': dict(__test_helper_GRID_HEDGE[shape][1])}
+        froms = {'X': 'S', 'Y': 'S' if entries == 'one' else 'S2'}
+        for name in ({'S'} if entries == 'one' else {'S', 'S2'}):
+            qty = 0.04 if entries == 'one' else 0.02
+            plugin.store_ctx.upsert_order(
+                f"entry-{name}", symbol='BTCUSDT', side='sell', qty=qty, filled_qty=qty,
+                state='confirmed', intent_key=f"entry-{name}", pine_entry_id=name,
+                extras={'kind': ENTRY_KIND_POSITION})
+
+        def persist(exit_id: str) -> None:
+            own = levels[exit_id]
+            create_bracket_ownership_row(
+                plugin.store_ctx, coid=f"attach-{exit_id.lower()}:2", symbol='BTCUSDT.P',
+                side='buy', qty=unit, intent_key=f"{exit_id}\\x00{froms[exit_id]}",
+                pine_entry_id=exit_id, from_entry=froms[exit_id], leg_id='2',
+                attach_coid=f"attach-{exit_id.lower()}", tp_price=own.get('tp'),
+                sl_price=own.get('sl'), trail_price=None, trail_offset=None)
+
+        def write(coid: str) -> None:
+            tps = [own['tp'] for exit_id, own in levels.items()
+                   if exit_id in live and own.get('tp') is not None]
+            sls = [own['sl'] for exit_id, own in levels.items()
+                   if exit_id in live and own.get('sl') is not None]
+            asyncio.run(plugin.amend_bracket(
+                'BTCUSDT', '2', side='buy', tp_price=max(tps) if tps else None,
+                sl_price=min(sls) if sls else None, trail_offset=None, qty=unit, coid=coid))
+
+        for exit_id in 'XY':
+            live[exit_id] = True
+            persist(exit_id)
+            write(f"attach-{exit_id.lower()}")
+            now[0] += 600_000
+        for op in ops:
+            kind_op, exit_id = op[0], op[1]
+            if kind_op == 'c':
+                coid = f"attach-{exit_id.lower()}:2"
+                update_bracket_ownership_state(
+                    plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_CLEARING,
+                    extras_patch={EXTRAS_KEY_BRACKET_OWN_CLEAR_COID: f"clear-{exit_id.lower()}"})
+                live.pop(exit_id)
+                write(f"clear-{exit_id.lower()}")
+                update_bracket_ownership_state(
+                    plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_RELEASED,
+                    close_row=True)
+            else:
+                own = levels[exit_id]
+                if kind_op == 'm':
+                    for name in list(own):
+                        if own[name] is not None:
+                            own[name] += 1.0 if name == 'sl' else -1.0
+                elif kind_op == 'd':
+                    own['sl'] = None
+                elif kind_op == 's':
+                    own['sl'] = __test_helper_GRID_HEDGE[shape][0 if exit_id == 'X' else 1]['sl']
+                persist(exit_id)
+                write(f"attach-{exit_id.lower()}")
+            now[0] += 600_000
+        side = 'Buy'
+    now[0] += 3_600_000
+    qty = repr(round(unit * max(1, len(live)), 6))
+    fire = _venue_stop_execution(execId='fire', orderId='venue-fire', stopOrderType=kind,
+                                 side=side, execQty=qty, closedSize=qty, execTime=str(now[0]))
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+    events = plugin._backfill_one_execution(fire, plugin._market)
+    booked = sorted(f"{event.pine_id}={round(event.fill_qty, 6)}" for event in events)
+    if booked:
+        return ' '.join(booked)
+    return 'ambiguous' if entered == [True] else 'external'
+
+
+#: What the committed plugin booked for every cell of
+#: :func:`__test_helper_grid_cells` (taken from a run of it on the same grid).
+__test_helper_GRID_HEAD = {
+    'net:XY:-:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_mX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_dX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:mX_dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_tX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:mX_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:mX_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:XY:mX_cX:StopLoss': 'Trail-Y=0.002',
+    'net:XY:mX_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:mX_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:mX_mY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_dY:StopLoss': 'Trail-X=0.004',
+    'net:XY:mX_dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mX_tY:StopLoss': 'Trail-X=0.004',
+    'net:XY:mX_tY:TakeProfit': 'Trail-X=0.004',
+    'net:XY:mX_tY:TrailingStop': 'Trail-X=0.004',
+    'net:XY:mX_cY:StopLoss': 'Trail-X=0.002',
+    'net:XY:mX_cY:TakeProfit': 'Trail-X=0.002',
+    'net:XY:mX_cY:TrailingStop': 'Trail-X=0.002',
+    'net:XY:dX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_mX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_sX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_sX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_sX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_tX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:dX_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:XY:dX_cX:StopLoss': 'Trail-Y=0.002',
+    'net:XY:dX_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:dX_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:dX_mY:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_dY:StopLoss': 'external',
+    'net:XY:dX_dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_tY:StopLoss': 'external',
+    'net:XY:dX_tY:TakeProfit': 'Trail-X=0.004',
+    'net:XY:dX_tY:TrailingStop': 'Trail-X=0.004',
+    'net:XY:dX_cY:StopLoss': 'external',
+    'net:XY:dX_cY:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:TrailingStop': 'Trail-X=0.002',
+    'net:XY:tX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:tX:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tX:TrailingStop': 'Trail-Y=0.004',
+    'net:XY:tX_cX:StopLoss': 'Trail-Y=0.002',
+    'net:XY:tX_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:tX_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:tX_mY:StopLoss': 'Trail-Y=0.004',
+    'net:XY:tX_mY:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tX_mY:TrailingStop': 'Trail-Y=0.004',
+    'net:XY:tX_dY:StopLoss': 'external',
+    'net:XY:tX_dY:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tX_dY:TrailingStop': 'Trail-Y=0.004',
+    'net:XY:tX_tY:StopLoss': 'external',
+    'net:XY:tX_tY:TakeProfit': 'external',
+    'net:XY:tX_tY:TrailingStop': 'external',
+    'net:XY:tX_cY:StopLoss': 'external',
+    'net:XY:tX_cY:TakeProfit': 'external',
+    'net:XY:tX_cY:TrailingStop': 'external',
+    'net:XY:cX:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:cX_mY:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX_mY:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX_mY:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:cX_dY:StopLoss': 'external',
+    'net:XY:cX_dY:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX_dY:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:cX_tY:StopLoss': 'external',
+    'net:XY:cX_tY:TakeProfit': 'external',
+    'net:XY:cX_tY:TrailingStop': 'external',
+    'net:XY:cX_cY:StopLoss': 'external',
+    'net:XY:cX_cY:TakeProfit': 'external',
+    'net:XY:cX_cY:TrailingStop': 'external',
+    'net:XY:mY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_mX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_dX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:mY_dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_tX:StopLoss': 'Trail-Y=0.004',
+    'net:XY:mY_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:mY_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:XY:mY_cX:StopLoss': 'Trail-Y=0.002',
+    'net:XY:mY_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:mY_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:mY_mY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_dY:StopLoss': 'Trail-X=0.004',
+    'net:XY:mY_dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:mY_tY:StopLoss': 'Trail-X=0.004',
+    'net:XY:mY_tY:TakeProfit': 'Trail-X=0.004',
+    'net:XY:mY_tY:TrailingStop': 'Trail-X=0.004',
+    'net:XY:mY_cY:StopLoss': 'Trail-X=0.002',
+    'net:XY:mY_cY:TakeProfit': 'Trail-X=0.002',
+    'net:XY:mY_cY:TrailingStop': 'Trail-X=0.002',
+    'net:XY:dY:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_mX:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_dX:StopLoss': 'external',
+    'net:XY:dY_dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_tX:StopLoss': 'external',
+    'net:XY:dY_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:dY_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:XY:dY_cX:StopLoss': 'external',
+    'net:XY:dY_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:dY_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:XY:dY_mY:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_sY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_sY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_sY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_tY:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_tY:TakeProfit': 'Trail-X=0.004',
+    'net:XY:dY_tY:TrailingStop': 'Trail-X=0.004',
+    'net:XY:dY_cY:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cY:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dY_cY:TrailingStop': 'Trail-X=0.002',
+    'net:XY:tY:StopLoss': 'Trail-X=0.004',
+    'net:XY:tY:TakeProfit': 'Trail-X=0.004',
+    'net:XY:tY:TrailingStop': 'Trail-X=0.004',
+    'net:XY:tY_mX:StopLoss': 'Trail-X=0.004',
+    'net:XY:tY_mX:TakeProfit': 'Trail-X=0.004',
+    'net:XY:tY_mX:TrailingStop': 'Trail-X=0.004',
+    'net:XY:tY_dX:StopLoss': 'external',
+    'net:XY:tY_dX:TakeProfit': 'Trail-X=0.004',
+    'net:XY:tY_dX:TrailingStop': 'Trail-X=0.004',
+    'net:XY:tY_tX:StopLoss': 'external',
+    'net:XY:tY_tX:TakeProfit': 'external',
+    'net:XY:tY_tX:TrailingStop': 'external',
+    'net:XY:tY_cX:StopLoss': 'external',
+    'net:XY:tY_cX:TakeProfit': 'external',
+    'net:XY:tY_cX:TrailingStop': 'external',
+    'net:XY:tY_cY:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cY:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cY:TrailingStop': 'Trail-X=0.002',
+    'net:XY:cY:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:TrailingStop': 'Trail-X=0.002',
+    'net:XY:cY_mX:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY_mX:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY_mX:TrailingStop': 'Trail-X=0.002',
+    'net:XY:cY_dX:StopLoss': 'external',
+    'net:XY:cY_dX:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY_dX:TrailingStop': 'Trail-X=0.002',
+    'net:XY:cY_tX:StopLoss': 'external',
+    'net:XY:cY_tX:TakeProfit': 'external',
+    'net:XY:cY_tX:TrailingStop': 'external',
+    'net:XY:cY_cX:StopLoss': 'external',
+    'net:XY:cY_cX:TakeProfit': 'external',
+    'net:XY:cY_cX:TrailingStop': 'external',
+    'net:YX:-:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_mX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_dX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:mX_dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_tX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:mX_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:mX_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:YX:mX_cX:StopLoss': 'Trail-Y=0.002',
+    'net:YX:mX_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:mX_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:mX_mY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_dY:StopLoss': 'Trail-X=0.004',
+    'net:YX:mX_dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mX_tY:StopLoss': 'Trail-X=0.004',
+    'net:YX:mX_tY:TakeProfit': 'Trail-X=0.004',
+    'net:YX:mX_tY:TrailingStop': 'Trail-X=0.004',
+    'net:YX:mX_cY:StopLoss': 'Trail-X=0.002',
+    'net:YX:mX_cY:TakeProfit': 'Trail-X=0.002',
+    'net:YX:mX_cY:TrailingStop': 'Trail-X=0.002',
+    'net:YX:dX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_mX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_sX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_sX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_sX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_tX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:dX_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:YX:dX_cX:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:dX_mY:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_dY:StopLoss': 'external',
+    'net:YX:dX_dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_tY:StopLoss': 'external',
+    'net:YX:dX_tY:TakeProfit': 'Trail-X=0.004',
+    'net:YX:dX_tY:TrailingStop': 'Trail-X=0.004',
+    'net:YX:dX_cY:StopLoss': 'external',
+    'net:YX:dX_cY:TakeProfit': 'Trail-X=0.002',
+    'net:YX:dX_cY:TrailingStop': 'Trail-X=0.002',
+    'net:YX:tX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:tX:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tX:TrailingStop': 'Trail-Y=0.004',
+    'net:YX:tX_cX:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:tX_mY:StopLoss': 'Trail-Y=0.004',
+    'net:YX:tX_mY:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tX_mY:TrailingStop': 'Trail-Y=0.004',
+    'net:YX:tX_dY:StopLoss': 'external',
+    'net:YX:tX_dY:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tX_dY:TrailingStop': 'Trail-Y=0.004',
+    'net:YX:tX_tY:StopLoss': 'external',
+    'net:YX:tX_tY:TakeProfit': 'external',
+    'net:YX:tX_tY:TrailingStop': 'external',
+    'net:YX:tX_cY:StopLoss': 'external',
+    'net:YX:tX_cY:TakeProfit': 'external',
+    'net:YX:tX_cY:TrailingStop': 'external',
+    'net:YX:cX:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:cX_mY:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_mY:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_mY:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:cX_dY:StopLoss': 'external',
+    'net:YX:cX_dY:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_dY:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:cX_tY:StopLoss': 'external',
+    'net:YX:cX_tY:TakeProfit': 'external',
+    'net:YX:cX_tY:TrailingStop': 'external',
+    'net:YX:cX_cY:StopLoss': 'external',
+    'net:YX:cX_cY:TakeProfit': 'external',
+    'net:YX:cX_cY:TrailingStop': 'external',
+    'net:YX:mY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_mX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_dX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:mY_dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_tX:StopLoss': 'Trail-Y=0.004',
+    'net:YX:mY_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:mY_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:YX:mY_cX:StopLoss': 'Trail-Y=0.002',
+    'net:YX:mY_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:mY_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:mY_mY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_dY:StopLoss': 'Trail-X=0.004',
+    'net:YX:mY_dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:mY_tY:StopLoss': 'Trail-X=0.004',
+    'net:YX:mY_tY:TakeProfit': 'Trail-X=0.004',
+    'net:YX:mY_tY:TrailingStop': 'Trail-X=0.004',
+    'net:YX:mY_cY:StopLoss': 'Trail-X=0.002',
+    'net:YX:mY_cY:TakeProfit': 'Trail-X=0.002',
+    'net:YX:mY_cY:TrailingStop': 'Trail-X=0.002',
+    'net:YX:dY:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_mX:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_dX:StopLoss': 'external',
+    'net:YX:dY_dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_tX:StopLoss': 'external',
+    'net:YX:dY_tX:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:dY_tX:TrailingStop': 'Trail-Y=0.004',
+    'net:YX:dY_cX:StopLoss': 'external',
+    'net:YX:dY_cX:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:TrailingStop': 'Trail-Y=0.002',
+    'net:YX:dY_mY:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_sY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_sY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_sY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_tY:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_tY:TakeProfit': 'Trail-X=0.004',
+    'net:YX:dY_tY:TrailingStop': 'Trail-X=0.004',
+    'net:YX:dY_cY:StopLoss': 'Trail-X=0.002',
+    'net:YX:dY_cY:TakeProfit': 'Trail-X=0.002',
+    'net:YX:dY_cY:TrailingStop': 'Trail-X=0.002',
+    'net:YX:tY:StopLoss': 'Trail-X=0.004',
+    'net:YX:tY:TakeProfit': 'Trail-X=0.004',
+    'net:YX:tY:TrailingStop': 'Trail-X=0.004',
+    'net:YX:tY_mX:StopLoss': 'Trail-X=0.004',
+    'net:YX:tY_mX:TakeProfit': 'Trail-X=0.004',
+    'net:YX:tY_mX:TrailingStop': 'Trail-X=0.004',
+    'net:YX:tY_dX:StopLoss': 'external',
+    'net:YX:tY_dX:TakeProfit': 'Trail-X=0.004',
+    'net:YX:tY_dX:TrailingStop': 'Trail-X=0.004',
+    'net:YX:tY_tX:StopLoss': 'external',
+    'net:YX:tY_tX:TakeProfit': 'external',
+    'net:YX:tY_tX:TrailingStop': 'external',
+    'net:YX:tY_cX:StopLoss': 'external',
+    'net:YX:tY_cX:TakeProfit': 'external',
+    'net:YX:tY_cX:TrailingStop': 'external',
+    'net:YX:tY_cY:StopLoss': 'Trail-X=0.002',
+    'net:YX:tY_cY:TakeProfit': 'Trail-X=0.002',
+    'net:YX:tY_cY:TrailingStop': 'Trail-X=0.002',
+    'net:YX:cY:StopLoss': 'Trail-X=0.002',
+    'net:YX:cY:TakeProfit': 'Trail-X=0.002',
+    'net:YX:cY:TrailingStop': 'Trail-X=0.002',
+    'net:YX:cY_mX:StopLoss': 'Trail-X=0.002',
+    'net:YX:cY_mX:TakeProfit': 'Trail-X=0.002',
+    'net:YX:cY_mX:TrailingStop': 'Trail-X=0.002',
+    'net:YX:cY_dX:StopLoss': 'external',
+    'net:YX:cY_dX:TakeProfit': 'Trail-X=0.002',
+    'net:YX:cY_dX:TrailingStop': 'Trail-X=0.002',
+    'net:YX:cY_tX:StopLoss': 'external',
+    'net:YX:cY_tX:TakeProfit': 'external',
+    'net:YX:cY_tX:TrailingStop': 'external',
+    'net:YX:cY_cX:StopLoss': 'external',
+    'net:YX:cY_cX:TakeProfit': 'external',
+    'net:YX:cY_cX:TrailingStop': 'external',
+    'net:XYZ:-:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:StopLoss': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:dX:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tX:StopLoss': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:tX:TakeProfit': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:tX:TrailingStop': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:cX:StopLoss': 'Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:TakeProfit': 'Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:TrailingStop': 'Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mY:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dY:StopLoss': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:dY:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dY:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:StopLoss': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:tY:TakeProfit': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:tY:TrailingStop': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:cY:StopLoss': 'Trail-X=0.002 Trail-Z=0.002',
+    'net:XYZ:cY:TakeProfit': 'Trail-X=0.002 Trail-Z=0.002',
+    'net:XYZ:cY:TrailingStop': 'Trail-X=0.002 Trail-Z=0.002',
+    'net:XYZ:mZ:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mZ:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mZ:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dZ:StopLoss': 'Trail-X=0.002 Trail-Y=0.004',
+    'net:XYZ:dZ:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dZ:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tZ:StopLoss': 'Trail-X=0.002 Trail-Y=0.004',
+    'net:XYZ:tZ:TakeProfit': 'Trail-X=0.002 Trail-Y=0.004',
+    'net:XYZ:tZ:TrailingStop': 'Trail-X=0.002 Trail-Y=0.004',
+    'net:XYZ:cZ:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:TrailingStop': 'Trail-X=0.002 Trail-Y=0.002',
+    'hedge:both/one:-:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX_mX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX_dX:StopLoss': 'Y=0.04',
+    'hedge:both/one:mX_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX_cX:StopLoss': 'Y=0.02',
+    'hedge:both/one:mX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/one:mX_mY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX_dY:StopLoss': 'X=0.04',
+    'hedge:both/one:mX_dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX_cY:StopLoss': 'X=0.02',
+    'hedge:both/one:mX_cY:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_mX:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_cX:StopLoss': 'Y=0.02',
+    'hedge:both/one:dX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/one:dX_mY:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_dY:StopLoss': 'external',
+    'hedge:both/one:dX_dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_cY:StopLoss': 'external',
+    'hedge:both/one:dX_cY:TakeProfit': 'X=0.02',
+    'hedge:both/one:cX:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_mY:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX_mY:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_dY:StopLoss': 'external',
+    'hedge:both/one:cX_dY:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_cY:StopLoss': 'external',
+    'hedge:both/one:cX_cY:TakeProfit': 'external',
+    'hedge:both/one:mY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY_mX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY_dX:StopLoss': 'Y=0.04',
+    'hedge:both/one:mY_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY_cX:StopLoss': 'Y=0.02',
+    'hedge:both/one:mY_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/one:mY_mY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY_dY:StopLoss': 'X=0.04',
+    'hedge:both/one:mY_dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mY_cY:StopLoss': 'X=0.02',
+    'hedge:both/one:mY_cY:TakeProfit': 'X=0.02',
+    'hedge:both/one:dY:StopLoss': 'X=0.04',
+    'hedge:both/one:dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_mX:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_dX:StopLoss': 'external',
+    'hedge:both/one:dY_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:StopLoss': 'external',
+    'hedge:both/one:dY_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/one:dY_mY:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_sY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_sY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cY:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cY:TakeProfit': 'X=0.02',
+    'hedge:both/one:cY:StopLoss': 'X=0.02',
+    'hedge:both/one:cY:TakeProfit': 'X=0.02',
+    'hedge:both/one:cY_mX:StopLoss': 'X=0.02',
+    'hedge:both/one:cY_mX:TakeProfit': 'X=0.02',
+    'hedge:both/one:cY_dX:StopLoss': 'external',
+    'hedge:both/one:cY_dX:TakeProfit': 'X=0.02',
+    'hedge:both/one:cY_cX:StopLoss': 'external',
+    'hedge:both/one:cY_cX:TakeProfit': 'external',
+    'hedge:both/two:-:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX_mX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX_dX:StopLoss': 'Y=0.04',
+    'hedge:both/two:mX_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX_cX:StopLoss': 'Y=0.02',
+    'hedge:both/two:mX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/two:mX_mY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX_dY:StopLoss': 'X=0.04',
+    'hedge:both/two:mX_dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX_cY:StopLoss': 'X=0.02',
+    'hedge:both/two:mX_cY:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_mX:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_cX:StopLoss': 'Y=0.02',
+    'hedge:both/two:dX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/two:dX_mY:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_dY:StopLoss': 'external',
+    'hedge:both/two:dX_dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_cY:StopLoss': 'external',
+    'hedge:both/two:dX_cY:TakeProfit': 'X=0.02',
+    'hedge:both/two:cX:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_mY:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX_mY:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_dY:StopLoss': 'external',
+    'hedge:both/two:cX_dY:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_cY:StopLoss': 'external',
+    'hedge:both/two:cX_cY:TakeProfit': 'external',
+    'hedge:both/two:mY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY_mX:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY_dX:StopLoss': 'Y=0.04',
+    'hedge:both/two:mY_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY_cX:StopLoss': 'Y=0.02',
+    'hedge:both/two:mY_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/two:mY_mY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY_dY:StopLoss': 'X=0.04',
+    'hedge:both/two:mY_dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mY_cY:StopLoss': 'X=0.02',
+    'hedge:both/two:mY_cY:TakeProfit': 'X=0.02',
+    'hedge:both/two:dY:StopLoss': 'X=0.04',
+    'hedge:both/two:dY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_mX:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_dX:StopLoss': 'external',
+    'hedge:both/two:dY_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:StopLoss': 'external',
+    'hedge:both/two:dY_cX:TakeProfit': 'Y=0.02',
+    'hedge:both/two:dY_mY:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_sY:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_sY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cY:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cY:TakeProfit': 'X=0.02',
+    'hedge:both/two:cY:StopLoss': 'X=0.02',
+    'hedge:both/two:cY:TakeProfit': 'X=0.02',
+    'hedge:both/two:cY_mX:StopLoss': 'X=0.02',
+    'hedge:both/two:cY_mX:TakeProfit': 'X=0.02',
+    'hedge:both/two:cY_dX:StopLoss': 'external',
+    'hedge:both/two:cY_dX:TakeProfit': 'X=0.02',
+    'hedge:both/two:cY_cX:StopLoss': 'external',
+    'hedge:both/two:cY_cX:TakeProfit': 'external',
+    'hedge:tp_sl/one:-:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:-:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX_mX:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX_mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX_cX:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:mX_cX:TakeProfit': 'external',
+    'hedge:tp_sl/one:mX_mY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX_mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX_dY:StopLoss': 'external',
+    'hedge:tp_sl/one:mX_dY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX_cY:StopLoss': 'external',
+    'hedge:tp_sl/one:mX_cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_mY:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_mY:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_dY:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_dY:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:TakeProfit': 'external',
+    'hedge:tp_sl/one:mY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mY_mX:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mY_mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mY_cX:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:mY_cX:TakeProfit': 'external',
+    'hedge:tp_sl/one:mY_mY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mY_mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mY_dY:StopLoss': 'external',
+    'hedge:tp_sl/one:mY_dY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mY_cY:StopLoss': 'external',
+    'hedge:tp_sl/one:mY_cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY:StopLoss': 'external',
+    'hedge:tp_sl/one:dY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_mX:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:TakeProfit': 'external',
+    'hedge:tp_sl/one:dY_mY:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_sY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dY_sY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cY:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cY:StopLoss': 'external',
+    'hedge:tp_sl/one:cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cY_mX:StopLoss': 'external',
+    'hedge:tp_sl/one:cY_mX:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cY_cX:StopLoss': 'external',
+    'hedge:tp_sl/one:cY_cX:TakeProfit': 'external',
+    'hedge:tp_sl/two:-:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:-:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX_mX:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX_mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX_cX:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:mX_cX:TakeProfit': 'external',
+    'hedge:tp_sl/two:mX_mY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX_mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX_dY:StopLoss': 'external',
+    'hedge:tp_sl/two:mX_dY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX_cY:StopLoss': 'external',
+    'hedge:tp_sl/two:mX_cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_mY:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_mY:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_dY:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_dY:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:TakeProfit': 'external',
+    'hedge:tp_sl/two:mY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mY_mX:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mY_mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mY_cX:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:mY_cX:TakeProfit': 'external',
+    'hedge:tp_sl/two:mY_mY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mY_mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mY_dY:StopLoss': 'external',
+    'hedge:tp_sl/two:mY_dY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mY_cY:StopLoss': 'external',
+    'hedge:tp_sl/two:mY_cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY:StopLoss': 'external',
+    'hedge:tp_sl/two:dY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_mX:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_mX:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:TakeProfit': 'external',
+    'hedge:tp_sl/two:dY_mY:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_mY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_sY:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dY_sY:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cY:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cY:StopLoss': 'external',
+    'hedge:tp_sl/two:cY:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cY_mX:StopLoss': 'external',
+    'hedge:tp_sl/two:cY_mX:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cY_cX:StopLoss': 'external',
+    'hedge:tp_sl/two:cY_cX:TakeProfit': 'external',
+    'hedge:both_tp/one:-:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:-:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX_mX:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX_dX:StopLoss': 'external',
+    'hedge:both_tp/one:mX_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX_cX:StopLoss': 'external',
+    'hedge:both_tp/one:mX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:mX_mY:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX_cY:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mX_cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX:StopLoss': 'external',
+    'hedge:both_tp/one:dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_mX:StopLoss': 'external',
+    'hedge:both_tp/one:dX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_cX:StopLoss': 'external',
+    'hedge:both_tp/one:dX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:dX_mY:StopLoss': 'external',
+    'hedge:both_tp/one:dX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_cY:StopLoss': 'external',
+    'hedge:both_tp/one:dX_cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cX:StopLoss': 'external',
+    'hedge:both_tp/one:cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:cX_mY:StopLoss': 'external',
+    'hedge:both_tp/one:cX_mY:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:cX_cY:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:TakeProfit': 'external',
+    'hedge:both_tp/one:mY:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mY_mX:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mY_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mY_dX:StopLoss': 'external',
+    'hedge:both_tp/one:mY_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mY_cX:StopLoss': 'external',
+    'hedge:both_tp/one:mY_cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:mY_mY:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mY_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mY_cY:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mY_cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cY:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cY_mX:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cY_mX:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cY_dX:StopLoss': 'external',
+    'hedge:both_tp/one:cY_dX:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cY_cX:StopLoss': 'external',
+    'hedge:both_tp/one:cY_cX:TakeProfit': 'external',
+    'hedge:both_tp/two:-:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:-:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX_mX:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX_dX:StopLoss': 'external',
+    'hedge:both_tp/two:mX_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX_cX:StopLoss': 'external',
+    'hedge:both_tp/two:mX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:mX_mY:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX_cY:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mX_cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX:StopLoss': 'external',
+    'hedge:both_tp/two:dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_mX:StopLoss': 'external',
+    'hedge:both_tp/two:dX_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_cX:StopLoss': 'external',
+    'hedge:both_tp/two:dX_cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:dX_mY:StopLoss': 'external',
+    'hedge:both_tp/two:dX_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_cY:StopLoss': 'external',
+    'hedge:both_tp/two:dX_cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cX:StopLoss': 'external',
+    'hedge:both_tp/two:cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:cX_mY:StopLoss': 'external',
+    'hedge:both_tp/two:cX_mY:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:cX_cY:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:TakeProfit': 'external',
+    'hedge:both_tp/two:mY:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mY_mX:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mY_mX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mY_dX:StopLoss': 'external',
+    'hedge:both_tp/two:mY_dX:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mY_cX:StopLoss': 'external',
+    'hedge:both_tp/two:mY_cX:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:mY_mY:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mY_mY:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mY_cY:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mY_cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cY:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cY:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cY_mX:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cY_mX:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cY_dX:StopLoss': 'external',
+    'hedge:both_tp/two:cY_dX:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cY_cX:StopLoss': 'external',
+    'hedge:both_tp/two:cY_cX:TakeProfit': 'external',}
+
+#: The cells the committed plugin booked an exit for a fire of a field the
+#: venue no longer carried for the run: the position's last write before the
+#: fire (another exit's modify without the field, a cancel's clear, a trail
+#: drop's clear) took it off, and the fire, stamped long after the venue
+#: surely took that write, is no exit's.
+__test_helper_GRID_NOT_CARRIED = frozenset({
+    'net:XY:mX_dX:StopLoss',
+    'net:XY:mX_tX:StopLoss',
+    'net:XY:mX_tX:TakeProfit',
+    'net:XY:mX_tX:TrailingStop',
+    'net:XY:mX_cX:StopLoss',
+    'net:XY:mX_cX:TakeProfit',
+    'net:XY:mX_cX:TrailingStop',
+    'net:XY:mX_dY:StopLoss',
+    'net:XY:mX_tY:StopLoss',
+    'net:XY:mX_tY:TakeProfit',
+    'net:XY:mX_tY:TrailingStop',
+    'net:XY:mX_cY:StopLoss',
+    'net:XY:mX_cY:TakeProfit',
+    'net:XY:mX_cY:TrailingStop',
+    'net:XY:dX:StopLoss',
+    'net:XY:dX_mX:StopLoss',
+    'net:XY:dX_tX:StopLoss',
+    'net:XY:dX_tX:TakeProfit',
+    'net:XY:dX_tX:TrailingStop',
+    'net:XY:dX_cX:StopLoss',
+    'net:XY:dX_cX:TakeProfit',
+    'net:XY:dX_cX:TrailingStop',
+    'net:XY:dX_tY:TakeProfit',
+    'net:XY:dX_tY:TrailingStop',
+    'net:XY:dX_cY:TakeProfit',
+    'net:XY:dX_cY:TrailingStop',
+    'net:XY:tX:StopLoss',
+    'net:XY:tX:TakeProfit',
+    'net:XY:tX:TrailingStop',
+    'net:XY:tX_cX:StopLoss',
+    'net:XY:tX_cX:TakeProfit',
+    'net:XY:tX_cX:TrailingStop',
+    'net:XY:cX:StopLoss',
+    'net:XY:cX:TakeProfit',
+    'net:XY:cX:TrailingStop',
+    'net:XY:mY_dX:StopLoss',
+    'net:XY:mY_tX:StopLoss',
+    'net:XY:mY_tX:TakeProfit',
+    'net:XY:mY_tX:TrailingStop',
+    'net:XY:mY_cX:StopLoss',
+    'net:XY:mY_cX:TakeProfit',
+    'net:XY:mY_cX:TrailingStop',
+    'net:XY:mY_dY:StopLoss',
+    'net:XY:mY_tY:StopLoss',
+    'net:XY:mY_tY:TakeProfit',
+    'net:XY:mY_tY:TrailingStop',
+    'net:XY:mY_cY:StopLoss',
+    'net:XY:mY_cY:TakeProfit',
+    'net:XY:mY_cY:TrailingStop',
+    'net:XY:dY:StopLoss',
+    'net:XY:dY_tX:TakeProfit',
+    'net:XY:dY_tX:TrailingStop',
+    'net:XY:dY_cX:TakeProfit',
+    'net:XY:dY_cX:TrailingStop',
+    'net:XY:dY_mY:StopLoss',
+    'net:XY:dY_tY:StopLoss',
+    'net:XY:dY_tY:TakeProfit',
+    'net:XY:dY_tY:TrailingStop',
+    'net:XY:dY_cY:StopLoss',
+    'net:XY:dY_cY:TakeProfit',
+    'net:XY:dY_cY:TrailingStop',
+    'net:XY:tY:StopLoss',
+    'net:XY:tY:TakeProfit',
+    'net:XY:tY:TrailingStop',
+    'net:XY:tY_cY:StopLoss',
+    'net:XY:tY_cY:TakeProfit',
+    'net:XY:tY_cY:TrailingStop',
+    'net:XY:cY:StopLoss',
+    'net:XY:cY:TakeProfit',
+    'net:XY:cY:TrailingStop',
+    'net:YX:mX_dX:StopLoss',
+    'net:YX:mX_tX:StopLoss',
+    'net:YX:mX_tX:TakeProfit',
+    'net:YX:mX_tX:TrailingStop',
+    'net:YX:mX_cX:StopLoss',
+    'net:YX:mX_cX:TakeProfit',
+    'net:YX:mX_cX:TrailingStop',
+    'net:YX:mX_dY:StopLoss',
+    'net:YX:mX_tY:StopLoss',
+    'net:YX:mX_tY:TakeProfit',
+    'net:YX:mX_tY:TrailingStop',
+    'net:YX:mX_cY:StopLoss',
+    'net:YX:mX_cY:TakeProfit',
+    'net:YX:mX_cY:TrailingStop',
+    'net:YX:dX:StopLoss',
+    'net:YX:dX_mX:StopLoss',
+    'net:YX:dX_tX:StopLoss',
+    'net:YX:dX_tX:TakeProfit',
+    'net:YX:dX_tX:TrailingStop',
+    'net:YX:dX_cX:StopLoss',
+    'net:YX:dX_cX:TakeProfit',
+    'net:YX:dX_cX:TrailingStop',
+    'net:YX:dX_tY:TakeProfit',
+    'net:YX:dX_tY:TrailingStop',
+    'net:YX:dX_cY:TakeProfit',
+    'net:YX:dX_cY:TrailingStop',
+    'net:YX:tX:StopLoss',
+    'net:YX:tX:TakeProfit',
+    'net:YX:tX:TrailingStop',
+    'net:YX:tX_cX:StopLoss',
+    'net:YX:tX_cX:TakeProfit',
+    'net:YX:tX_cX:TrailingStop',
+    'net:YX:cX:StopLoss',
+    'net:YX:cX:TakeProfit',
+    'net:YX:cX:TrailingStop',
+    'net:YX:mY_dX:StopLoss',
+    'net:YX:mY_tX:StopLoss',
+    'net:YX:mY_tX:TakeProfit',
+    'net:YX:mY_tX:TrailingStop',
+    'net:YX:mY_cX:StopLoss',
+    'net:YX:mY_cX:TakeProfit',
+    'net:YX:mY_cX:TrailingStop',
+    'net:YX:mY_dY:StopLoss',
+    'net:YX:mY_tY:StopLoss',
+    'net:YX:mY_tY:TakeProfit',
+    'net:YX:mY_tY:TrailingStop',
+    'net:YX:mY_cY:StopLoss',
+    'net:YX:mY_cY:TakeProfit',
+    'net:YX:mY_cY:TrailingStop',
+    'net:YX:dY:StopLoss',
+    'net:YX:dY_tX:TakeProfit',
+    'net:YX:dY_tX:TrailingStop',
+    'net:YX:dY_cX:TakeProfit',
+    'net:YX:dY_cX:TrailingStop',
+    'net:YX:dY_mY:StopLoss',
+    'net:YX:dY_tY:StopLoss',
+    'net:YX:dY_tY:TakeProfit',
+    'net:YX:dY_tY:TrailingStop',
+    'net:YX:dY_cY:StopLoss',
+    'net:YX:dY_cY:TakeProfit',
+    'net:YX:dY_cY:TrailingStop',
+    'net:YX:tY:StopLoss',
+    'net:YX:tY:TakeProfit',
+    'net:YX:tY:TrailingStop',
+    'net:YX:tY_cY:StopLoss',
+    'net:YX:tY_cY:TakeProfit',
+    'net:YX:tY_cY:TrailingStop',
+    'net:YX:cY:StopLoss',
+    'net:YX:cY:TakeProfit',
+    'net:YX:cY:TrailingStop',
+    'net:XYZ:dX:StopLoss',
+    'net:XYZ:tX:StopLoss',
+    'net:XYZ:tX:TakeProfit',
+    'net:XYZ:tX:TrailingStop',
+    'net:XYZ:cX:StopLoss',
+    'net:XYZ:cX:TakeProfit',
+    'net:XYZ:cX:TrailingStop',
+    'net:XYZ:dY:StopLoss',
+    'net:XYZ:tY:StopLoss',
+    'net:XYZ:tY:TakeProfit',
+    'net:XYZ:tY:TrailingStop',
+    'net:XYZ:cY:StopLoss',
+    'net:XYZ:cY:TakeProfit',
+    'net:XYZ:cY:TrailingStop',
+    'net:XYZ:dZ:StopLoss',
+    'net:XYZ:tZ:StopLoss',
+    'net:XYZ:tZ:TakeProfit',
+    'net:XYZ:tZ:TrailingStop',
+    'net:XYZ:cZ:StopLoss',
+    'net:XYZ:cZ:TakeProfit',
+    'net:XYZ:cZ:TrailingStop',})
+
+
+@pytest.mark.parametrize('cell', __test_helper_grid_cells())
+def __test_bybit_stop_fires_long_after_each_write_are_booked_as_the_committed_plugin_did__(
+        tmp_path, monkeypatch, cell):
+    """Out of every venue clock band, a fire is booked to the exits and quantities the committed plugin booked.
+
+    The differential grid of :func:`__test_helper_grid_cells`: two and three
+    netting trail exits, hedge exits of fixed and of changing fields, of one
+    entry and of two, after every order of attaches, modifies, stop-loss
+    drops and put-backs, trail drops and cancels. The attribution judges
+    what the venue carried and which exit's own levels carried the fired
+    field then; long after every write that is what the rows declare, so it
+    books what the committed plugin booked. The one exception is
+    :data:`__test_helper_GRID_NOT_CARRIED`: the committed plugin booked an
+    exit there although no write of the run left the fired field on the
+    position; such a fire is no exit's.
+    """
+    expected = ('external' if cell in __test_helper_GRID_NOT_CARRIED
+                else __test_helper_GRID_HEAD[cell])
+
+    assert __test_helper_grid_run(tmp_path, monkeypatch, cell) == expected
+
+
+#: Where a fire of the in-band grid is stamped around one write
+#: (:func:`__test_helper_band_run`): within the venue clock trail bound before
+#: it left, a millisecond before it left (its rows already rewritten), while it
+#: was in flight, a millisecond after its answer, and a millisecond inside and
+#: outside the venue clock lead bound after the answer.
+__test_helper_BAND_OFFSETS = ('in_trail', 'pre_send', 'flight', 'post_answer', 'lead_in',
+                              'lead_out')
+
+#: The hedge exits' own levels of the in-band grid, by shape.
+__test_helper_BAND_HEDGE = {
+    'both': {'X': {'tp': 1879.0, 'sl': 1887.0}, 'Y': {'tp': 1878.0, 'sl': 1888.0}},
+    'tp_sl': {'X': {'tp': 1879.0}, 'Y': {'sl': 1887.0}},
+    'both_tp': {'X': {'tp': 1879.0, 'sl': 1887.0}, 'Y': {'tp': 1878.0}},
+    'three': {'X': {'tp': 1879.0, 'sl': 1887.0}, 'Y': {'sl': 1888.0},
+              'Z': {'tp': 1878.0, 'sl': 1889.0}},
+    'apart': {'X': {'tp': 1879.0, 'sl': 1887.0}, 'Y': {'tp': 1870.0, 'sl': 1890.0},
+              'Z': {'tp': 1860.0, 'sl': 1895.0}},
+}
+
+#: How long after the step before it a quick step of the in-band grid runs
+#: (an upper-case op of :func:`__test_helper_quick_band_sequences`): well
+#: within the venue clock bounds of that step's write.
+__test_helper_QUICK_STEP_MS = 3_000
+
+
+def __test_helper_band_sequences() -> list[str]:
+    """Every write sequence of the in-band grid, as ``mode:config:ops``.
+
+    Netting (the trail exits of :data:`__test_helper_GRID_NETTING`): the
+    exits of ``config`` attached in its order, then ``ops``, each one write:
+    ``c`` a cancel, ``r`` a cancel whose clear the venue refuses, ``u`` one
+    whose clear has an unknown outcome (it landed), ``n`` one answered "not
+    modified", ``m`` a modify moving the take-profit, ``d`` one dropping the
+    stop-loss, ``t`` one dropping the trail (a clear, then order legs), ``q``
+    one changing the quantity, ``f`` a modify refused on a flat position,
+    ``v`` a flat view of the position, ``w`` a view of it flipped. Hedge
+    (short leg, the own levels of :data:`__test_helper_BAND_HEDGE`, of one
+    entry or of two): ``c`` a cancel, ``m`` a modify of every own level,
+    ``d`` / ``p`` one dropping the stop-loss / take-profit, ``s`` one putting
+    the stop-loss back, ``v`` a flat view of the leg. Every step runs ten
+    minutes after the one before (quick steps:
+    :func:`__test_helper_quick_band_sequences`).
+    """
+    netting = ['', 'cX', 'cY', 'cX_cY', 'dY_cX', 'dX_cY', 'tX_cY', 'tY_cX', 'qX_cY', 'dX',
+               'rX_cY', 'fX', 'uX_nX', 'uX_nY', 'vX_mX', 'wX_mY']
+    out = [f"net:{order}:{ops}" for order in ('XY', 'YX') for ops in netting]
+    out += [f"net:XYZ:{ops}" for ops in ('', 'cX', 'cZ', 'dX', 'tY', 'mX_cZ')]
+    out += [f"net:X:{ops}" for ops in ('', 'cX', 'dX', 'mX', 'fX', 'uX_nX', 'vX_mX', 'wX_mX',
+                                        'fX_mX')]
+    for shape in ('both', 'tp_sl', 'both_tp'):
+        for entries in ('one', 'two'):
+            out += [f"hedge:{shape}/{entries}:{ops}"
+                    for ops in ('', 'dX', 'dY_cX', 'cX_cY', 'mX', 'dX_sX')
+                    if not (shape == 'tp_sl' and ops == 'dX_sX')]
+    out += [f"hedge:three/one:{ops}" for ops in ('', 'pZ', 'pZ_cX', 'dX', 'cZ')]
+    out += [f"hedge:both/one:{ops}" for ops in ('vX', 'vX_mX')]
+    return out
+
+
+def __test_helper_quick_band_sequences() -> list[str]:
+    """The write sequences of the in-band grid with quick successive steps.
+
+    Ops as in :func:`__test_helper_band_sequences`, plus ``a``: the exit's
+    attach (an exit attached by an op is not attached with ``config``'s).
+    An upper-case op runs :data:`__test_helper_QUICK_STEP_MS` after the step
+    before it, so a fire placed around one write lies within the venue clock
+    bounds of the next ones too: a release, a bare position and a later
+    attach in one window (hedge exits of ``apart``, whose ``Y`` does not
+    change the merged levels; ``bare`` ``Y``'s cancel before ``Z``'s
+    attach, ``overlap`` after it), and the one-way position's clear followed
+    by an attach.
+    """
+    return ['hedge:apart/one:AY_cX_CY_AZ', 'hedge:apart/one:AY_cX_AZ_CY',
+            'net:X:cX_aY_cY_AZ', 'net:X:cX_aY_AZ_CY']
+
+
+class _BandVenue:
+    """The venue of the in-band grid: every call taken, unless the next trading-stop write is to fail."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.orders = 0
+        self.error: BybitAPIError | None = None
+
+    def __len__(self) -> int:
+        return 1
+
+    def append(self, _value) -> None:
+        """Canned answers are not used: the venue answers every call itself."""
+
+    def pop(self, _index: int = 0) -> dict | BybitAPIError:
+        endpoint = self.plugin.calls[-1][0]
+        if endpoint == '/v5/order/create':
+            self.orders += 1
+            return {'orderId': f"venue-order-{self.orders}"}
+        if self.error is not None and endpoint == '/v5/position/trading-stop':
+            error, self.error = self.error, None
+            return error
+        return {}
+
+
+def __test_helper_band_run(tmp_path, monkeypatch, sequence: str, delivery: str,
+                           timings: dict[int, list] | None = None) -> dict:
+    """Run one write sequence of the in-band grid and judge a fire at every offset of every write.
+
+    Each write is ten minutes after the one before (a quick step of
+    :func:`__test_helper_quick_band_sequences` three seconds) and answered
+    300 ms after it left. ``delivery`` ``'dry'`` only runs the sequence and returns
+    each write's timings by step: ``[sent, answered, journalled answer]``
+    (the local times its first trading-stop request left and was answered,
+    and the latest answer the journal recorded for the step; ``'nopost'``
+    for a step without a request: a view). Otherwise ``timings`` (of a dry
+    run) place a stop-loss and a take-profit fire at each offset of
+    :data:`__test_helper_BAND_OFFSETS` of each step, for the whole position
+    the live exits held then, built when the fire executed, and the fires
+    are judged: ``'immediate'`` delivered right then (inside the write's
+    request for ``pre_send`` and ``flight``, the clock restored after),
+    ``'late'`` backfilled after the whole sequence, ``'adoption'`` read by a
+    restarted process. Returns the verdict of every cell
+    (``sequence:step:offset:stop type``): the booked ``exit=quantity``
+    words, else ``'ambiguous'`` / ``'external'``.
+    """
+    mode, config, ops_text = sequence.split(':')
+    ops = ops_text.split('_') if ops_text else []
+    later = {op[1] for op in ops if op[0] in 'aA'}
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(
+        tmp_path, f"band-{delivery}-{sequence.replace(':', '-').replace('/', '-')}")
+    venue = _BandVenue(plugin)
+    plugin._responses = venue
+    state = SimpleNamespace(step=0, live=[], posts={}, inside={})
+    original_call = plugin._call
+
+    async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+        first = endpoint == '/v5/position/trading-stop' and state.step not in state.posts
+        if first:
+            state.posts[state.step] = [now[0], None]
+            for run in state.inside.get((state.step, 'pre_send'), ()):
+                run()
+        try:
+            return await original_call(endpoint, params, method=method, body=body, auth=auth)
+        finally:
+            if first:
+                for run in state.inside.get((state.step, 'flight'), ()):
+                    run()
+            if endpoint == '/v5/position/trading-stop':
+                now[0] += 300
+                if state.posts[state.step][1] is None:
+                    state.posts[state.step][1] = now[0]
+
+    monkeypatch.setattr(plugin, '_call', call)
+    steps: list = []
+    if mode == 'net':
+        unit, side = 0.002, 'Sell'
+        plugin.store_ctx.upsert_order(
+            'entry-Long', symbol='BTCUSDT', side='buy', qty=0.009, filled_qty=0.009,
+            state='confirmed', intent_key='entry-Long', pine_entry_id='Long',
+            extras={'kind': ENTRY_KIND_POSITION})
+        current: dict[str, DispatchEnvelope] = {}
+
+        def net_attach(exit_id: str) -> None:
+            envelope = _trail_exit_envelope(
+                **__test_helper_GRID_NETTING[exit_id],
+                bar_ts_ms=1_752_600_000_000 + 60_000 * 'XYZ'.index(exit_id))
+            asyncio.run(plugin.execute_exit(envelope))
+            current[exit_id] = envelope
+            state.live.append(exit_id)
+
+        def net_op(kind: str, exit_id: str) -> None:
+            old = current[exit_id]
+            intent = old.intent
+            assert isinstance(intent, ExitIntent)
+            if kind in 'vw':
+                plugin._observe_position_rows(
+                    [_position_row() if kind == 'v' else _position_row(size='0.009', side='Sell')],
+                    plugin._market, read_started_at=None)
+                state.live.clear()
+                return
+            if kind in 'crun':
+                venue.error = {
+                    'r': BybitAPIError("params error: tp/sl/ts invalid", ret_code=10001),
+                    'u': BybitAPIError("Server Timeout", ret_code=10000),
+                    'n': BybitAPIError("not modified", ret_code=34040)}.get(kind)
+                with contextlib.suppress(Exception):
+                    asyncio.run(plugin.execute_cancel(DispatchEnvelope(
+                        intent=CancelIntent(pine_id=intent.pine_id, symbol='BTCUSDT',
+                                            from_entry='Long'),
+                        run_tag='t3st', bar_ts_ms=old.bar_ts_ms + 1, coid_max_len=36)))
+                if kind in 'cu' and exit_id in state.live:
+                    state.live.remove(exit_id)
+                return
+            values = dict(pine_id=intent.pine_id, tp_price=intent.tp_price,
+                          sl_price=intent.sl_price, trail_price=intent.trail_price,
+                          trail_offset=intent.trail_offset, bar_ts_ms=old.bar_ts_ms, qty=intent.qty)
+            if kind in 'mf':
+                values['tp_price'] = (intent.tp_price or 0.0) + 1000.0
+            elif kind == 'd':
+                values['sl_price'] = None
+            elif kind == 't':
+                values['trail_price'] = None
+                values['trail_offset'] = None
+            elif kind == 'q':
+                values['qty'] = 0.003
+            if kind == 'f':
+                venue.error = BybitAPIError("can not set tp/sl/ts for zero position",
+                                            ret_code=10001)
+            new = _trail_exit_envelope(**values)
+            with contextlib.suppress(Exception):
+                asyncio.run(plugin.modify_exit(old, new))
+            if kind == 'f':
+                state.live.clear()
+            elif exit_id not in state.live:
+                state.live.append(exit_id)
+            current[exit_id] = new
+
+        steps = [functools.partial(net_attach, exit_id) for exit_id in config
+                 if exit_id not in later]
+        steps += [functools.partial(net_attach, op[1]) if op[0] in 'aA'
+                  else functools.partial(net_op, op[0].lower(), op[1]) for op in ops]
+    else:
+        plugin._position_mode = POSITION_MODE_HEDGE
+        unit, side = 0.02, 'Buy'
+        shape, entries = config.split('/')
+        levels = {exit_id: dict(own) for exit_id, own in __test_helper_BAND_HEDGE[shape].items()}
+        froms = {exit_id: 'S' if entries == 'one' or exit_id == 'X' else 'S2'
+                 for exit_id in levels}
+        for name in sorted(set(froms.values())):
+            qty = round(0.02 * sum(1 for entry in froms.values() if entry == name), 6)
+            plugin.store_ctx.upsert_order(
+                f"entry-{name}", symbol='BTCUSDT', side='sell', qty=qty, filled_qty=qty,
+                state='confirmed', intent_key=f"entry-{name}", pine_entry_id=name,
+                extras={'kind': ENTRY_KIND_POSITION})
+
+        def persist(exit_id: str) -> None:
+            own = levels[exit_id]
+            create_bracket_ownership_row(
+                plugin.store_ctx, coid=f"attach-{exit_id.lower()}:2", symbol='BTCUSDT.P',
+                side='buy', qty=0.02, intent_key=f"{exit_id}\\x00{froms[exit_id]}",
+                pine_entry_id=exit_id, from_entry=froms[exit_id], leg_id='2',
+                attach_coid=f"attach-{exit_id.lower()}", tp_price=own.get('tp'),
+                sl_price=own.get('sl'), trail_price=None, trail_offset=None)
+
+        def write(coid: str) -> None:
+            tps = [levels[exit_id]['tp'] for exit_id in state.live if 'tp' in levels[exit_id]]
+            sls = [levels[exit_id]['sl'] for exit_id in state.live if 'sl' in levels[exit_id]]
+            asyncio.run(plugin.amend_bracket(
+                'BTCUSDT', '2', side='buy', tp_price=max(tps) if tps else None,
+                sl_price=min(sls) if sls else None, trail_offset=None, qty=0.02, coid=coid))
+
+        def hedge_attach(exit_id: str) -> None:
+            state.live.append(exit_id)
+            persist(exit_id)
+            write(f"attach-{exit_id.lower()}")
+
+        def hedge_op(kind: str, exit_id: str) -> None:
+            if kind == 'v':
+                plugin._observe_position_rows([_position_row(positionIdx=2)], plugin._market,
+                                              read_started_at=None)
+                state.live.clear()
+                return
+            if kind == 'c':
+                coid = f"attach-{exit_id.lower()}:2"
+                update_bracket_ownership_state(
+                    plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_CLEARING,
+                    extras_patch={EXTRAS_KEY_BRACKET_OWN_CLEAR_COID: f"clear-{exit_id.lower()}"})
+                state.live.remove(exit_id)
+                write(f"clear-{exit_id.lower()}")
+                update_bracket_ownership_state(
+                    plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_RELEASED,
+                    close_row=True)
+                return
+            own = levels[exit_id]
+            if kind == 'm':
+                for name in list(own):
+                    own[name] += 1.0 if name == 'sl' else -1.0
+            elif kind == 'd':
+                own.pop('sl', None)
+            elif kind == 'p':
+                own.pop('tp', None)
+            elif kind == 's':
+                own['sl'] = __test_helper_BAND_HEDGE[shape][exit_id]['sl']
+            persist(exit_id)
+            write(f"attach-{exit_id.lower()}")
+
+        steps = [functools.partial(hedge_attach, exit_id) for exit_id in levels
+                 if exit_id not in later]
+        steps += [functools.partial(hedge_attach, op[1]) if op[0] in 'aA'
+                  else functools.partial(hedge_op, op[0].lower(), op[1]) for op in ops]
+    quick = [False] * (len(steps) - len(ops)) + [op[0].isupper() for op in ops]
+    fires: dict[str, tuple[dict, int]] = {}
+    verdicts: dict[str, str] = {}
+
+    def verdict(judge, fire: dict) -> str:
+        claims, ambiguous = judge._attribute_venue_bracket_execution(fire, judge._market)
+        booked = sorted(f"{pine_id}={round(qty, 6)}" for pine_id, _entry, _leg, qty in claims)
+        return ' '.join(booked) if booked else 'ambiguous' if ambiguous else 'external'
+
+    def fire_at(step: int, offset: str) -> None:
+        sent, answered, journalled = timings[step]
+        journalled = answered if journalled in (None, 'nopost') else max(answered, journalled)
+        exec_ms = {'in_trail': sent - VENUE_CLOCK_TRAIL_MAX_MS + 1, 'pre_send': sent - 1,
+                   'flight': sent + 150, 'post_answer': answered + 1,
+                   'lead_in': answered + VENUE_CLOCK_LEAD_MAX_MS - 1,
+                   'lead_out': journalled + VENUE_CLOCK_LEAD_MAX_MS + 1}[offset]
+        qty = repr(round(unit * max(1, len(state.live)), 6))
+        for kind in ('StopLoss', 'TakeProfit'):
+            cell = f"{mode}:{config}:{ops_text or '-'}:{step}:{offset}:{kind}"
+            fire = _venue_stop_execution(
+                execId=f"fire-{step}-{offset}-{kind}", orderId=f"venue-fire-{step}-{offset}-{kind}",
+                stopOrderType=kind, side=side, execQty=qty, closedSize=qty,
+                execTime=str(exec_ms))
+            fires[cell] = (fire, exec_ms)
+            if delivery != 'immediate':
+                continue
+            saved = now[0]
+            now[0] = max(now[0], exec_ms)
+            verdicts[cell] = verdict(plugin, fire)
+            now[0] = saved
+
+    for step, run in enumerate(steps):
+        state.step = step
+        start = now[0]
+        if timings is not None:
+            nopost = timings[step][2] == 'nopost'
+            before = ['in_trail', *(['pre_send'] if nopost else [])]
+            for offset in before:
+                fire_at(step, offset)
+            if not nopost:
+                state.inside = {(step, offset): [functools.partial(fire_at, step, offset)]
+                                for offset in ('pre_send', 'flight')}
+        run()
+        if step not in state.posts:
+            state.posts[step] = [start, now[0], 'nopost']
+        if timings is not None:
+            after = ['post_answer', 'lead_in', 'lead_out']
+            if timings[step][2] == 'nopost':
+                after.insert(0, 'flight')
+            for offset in after:
+                fire_at(step, offset)
+        now[0] += (__test_helper_QUICK_STEP_MS if step + 1 < len(steps) and quick[step + 1]
+                   else 600_000)
+    if delivery == 'dry':
+        writes = [write for history in plugin._trading_stop_histories().values()
+                  for write in history]
+        return {step: post if len(post) == 3 else [*post, max(
+            (write.answered_ms for write in writes if write.answered_ms is not None
+             and post[0] <= write.answered_ms < min(
+                post[0] + 300_000, state.posts.get(step + 1, [post[0] + 300_000])[0])),
+            default=None)]
+                for step, post in state.posts.items()}
+    if delivery == 'immediate':
+        return verdicts
+    now[0] = max(exec_ms for _fire, exec_ms in fires.values()) + 600_000
+    judge = plugin
+    if delivery == 'adoption':
+        judge = __test_helper_restart(plugin, store, identity)
+        if mode == 'hedge':
+            judge._position_mode = POSITION_MODE_HEDGE
+    return {cell: verdict(judge, fire) for cell, (fire, _exec_ms) in fires.items()}
+
+
+#: What the committed plugin booked for every cell of the in-band grid
+#: (:func:`__test_helper_band_sequences`, ``sequence:step:offset:stop type``) when the
+#: fire was delivered the moment it executed (taken from runs of it on the same
+#: grid, each fire delivered before the next step ran).
+__test_helper_BAND_HEAD = {
+    'hedge:both/one:-:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:-:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:-:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:-:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:-:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:-:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:-:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:-:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:-:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:-:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:-:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:-:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:-:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:-:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:-:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:-:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:cX_cY:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:cX_cY:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:cX_cY:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:cX_cY:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:cX_cY:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:cX_cY:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:cX_cY:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:cX_cY:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:cX_cY:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:cX_cY:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:cX_cY:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:cX_cY:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:cX_cY:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:cX_cY:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:2:flight:StopLoss': 'ambiguous',
+    'hedge:both/one:cX_cY:2:flight:TakeProfit': 'ambiguous',
+    'hedge:both/one:cX_cY:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:cX_cY:2:lead_in:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX_cY:2:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_cY:2:lead_out:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX_cY:2:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_cY:2:post_answer:StopLoss': 'ambiguous',
+    'hedge:both/one:cX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both/one:cX_cY:2:pre_send:StopLoss': 'ambiguous',
+    'hedge:both/one:cX_cY:2:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both/one:cX_cY:3:flight:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX_cY:3:flight:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_cY:3:in_trail:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX_cY:3:in_trail:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_cY:3:lead_in:StopLoss': 'external',
+    'hedge:both/one:cX_cY:3:lead_in:TakeProfit': 'external',
+    'hedge:both/one:cX_cY:3:lead_out:StopLoss': 'external',
+    'hedge:both/one:cX_cY:3:lead_out:TakeProfit': 'external',
+    'hedge:both/one:cX_cY:3:post_answer:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX_cY:3:post_answer:TakeProfit': 'Y=0.02',
+    'hedge:both/one:cX_cY:3:pre_send:StopLoss': 'Y=0.02',
+    'hedge:both/one:cX_cY:3:pre_send:TakeProfit': 'Y=0.02',
+    'hedge:both/one:dX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:dX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:dX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:dX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:dX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:dX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:dX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:dX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:dX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:dX_sX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX_sX:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:dX_sX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:dX_sX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:dX_sX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX_sX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:dX_sX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX_sX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:dX_sX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX_sX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:dX_sX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX_sX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:dX_sX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:dX_sX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_sX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_sX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_sX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_sX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_sX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:in_trail:StopLoss': 'Y=0.04',
+    'hedge:both/one:dX_sX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dX_sX:3:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:dY_cX:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:dY_cX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:dY_cX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:dY_cX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:dY_cX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:dY_cX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:dY_cX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:dY_cX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:2:flight:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_cX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:2:lead_in:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_cX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:2:lead_out:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_cX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:2:post_answer:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_cX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:2:pre_send:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_cX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:3:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:3:flight:TakeProfit': 'ambiguous',
+    'hedge:both/one:dY_cX:3:in_trail:StopLoss': 'X=0.04',
+    'hedge:both/one:dY_cX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:dY_cX:3:lead_in:StopLoss': 'external',
+    'hedge:both/one:dY_cX:3:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both/one:dY_cX:3:lead_out:StopLoss': 'external',
+    'hedge:both/one:dY_cX:3:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both/one:dY_cX:3:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:3:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both/one:dY_cX:3:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:dY_cX:3:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both/one:mX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:mX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:mX:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:mX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:mX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:mX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:mX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:mX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:mX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:mX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:mX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:mX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:mX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:mX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:mX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:mX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:vX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:vX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:vX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:vX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:vX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:vX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:vX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:vX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:2:flight:StopLoss': 'ambiguous',
+    'hedge:both/one:vX:2:flight:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:2:lead_in:StopLoss': 'ambiguous',
+    'hedge:both/one:vX:2:lead_in:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX:2:lead_out:StopLoss': 'ambiguous',
+    'hedge:both/one:vX:2:lead_out:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX:2:post_answer:StopLoss': 'ambiguous',
+    'hedge:both/one:vX:2:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX:2:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/one:vX_mX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX_mX:0:in_trail:StopLoss': 'external',
+    'hedge:both/one:vX_mX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/one:vX_mX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/one:vX_mX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX_mX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/one:vX_mX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX_mX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/one:vX_mX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX_mX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/one:vX_mX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX_mX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/one:vX_mX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/one:vX_mX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:2:flight:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:2:flight:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:2:lead_in:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:2:lead_in:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:2:lead_out:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:2:lead_out:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:2:post_answer:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:2:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:2:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/one:vX_mX:3:flight:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:3:flight:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:3:in_trail:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:3:in_trail:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:3:lead_in:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:3:lead_in:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:3:lead_out:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:3:lead_out:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:3:post_answer:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:3:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both/one:vX_mX:3:pre_send:StopLoss': 'ambiguous',
+    'hedge:both/one:vX_mX:3:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both/two:-:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/two:-:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/two:-:0:in_trail:StopLoss': 'external',
+    'hedge:both/two:-:0:in_trail:TakeProfit': 'external',
+    'hedge:both/two:-:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/two:-:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/two:-:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/two:-:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/two:-:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/two:-:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/two:-:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/two:-:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/two:-:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/two:-:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/two:-:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:-:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/two:cX_cY:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/two:cX_cY:0:in_trail:StopLoss': 'external',
+    'hedge:both/two:cX_cY:0:in_trail:TakeProfit': 'external',
+    'hedge:both/two:cX_cY:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/two:cX_cY:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/two:cX_cY:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/two:cX_cY:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/two:cX_cY:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/two:cX_cY:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/two:cX_cY:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/two:cX_cY:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/two:cX_cY:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/two:cX_cY:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/two:cX_cY:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:2:flight:StopLoss': 'ambiguous',
+    'hedge:both/two:cX_cY:2:flight:TakeProfit': 'ambiguous',
+    'hedge:both/two:cX_cY:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:cX_cY:2:lead_in:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX_cY:2:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_cY:2:lead_out:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX_cY:2:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_cY:2:post_answer:StopLoss': 'ambiguous',
+    'hedge:both/two:cX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both/two:cX_cY:2:pre_send:StopLoss': 'ambiguous',
+    'hedge:both/two:cX_cY:2:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both/two:cX_cY:3:flight:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX_cY:3:flight:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_cY:3:in_trail:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX_cY:3:in_trail:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_cY:3:lead_in:StopLoss': 'external',
+    'hedge:both/two:cX_cY:3:lead_in:TakeProfit': 'external',
+    'hedge:both/two:cX_cY:3:lead_out:StopLoss': 'external',
+    'hedge:both/two:cX_cY:3:lead_out:TakeProfit': 'external',
+    'hedge:both/two:cX_cY:3:post_answer:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX_cY:3:post_answer:TakeProfit': 'Y=0.02',
+    'hedge:both/two:cX_cY:3:pre_send:StopLoss': 'Y=0.02',
+    'hedge:both/two:cX_cY:3:pre_send:TakeProfit': 'Y=0.02',
+    'hedge:both/two:dX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/two:dX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX:0:in_trail:StopLoss': 'external',
+    'hedge:both/two:dX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/two:dX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/two:dX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/two:dX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/two:dX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/two:dX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/two:dX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/two:dX_sX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX_sX:0:in_trail:StopLoss': 'external',
+    'hedge:both/two:dX_sX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/two:dX_sX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/two:dX_sX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX_sX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/two:dX_sX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX_sX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/two:dX_sX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX_sX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/two:dX_sX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX_sX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/two:dX_sX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/two:dX_sX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_sX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_sX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_sX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_sX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_sX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:in_trail:StopLoss': 'Y=0.04',
+    'hedge:both/two:dX_sX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dX_sX:3:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/two:dY_cX:0:in_trail:StopLoss': 'external',
+    'hedge:both/two:dY_cX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/two:dY_cX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/two:dY_cX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/two:dY_cX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/two:dY_cX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/two:dY_cX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/two:dY_cX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:2:flight:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_cX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:2:lead_in:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_cX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:2:lead_out:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_cX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:2:post_answer:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_cX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:2:pre_send:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_cX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:3:flight:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:3:flight:TakeProfit': 'ambiguous',
+    'hedge:both/two:dY_cX:3:in_trail:StopLoss': 'X=0.04',
+    'hedge:both/two:dY_cX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:dY_cX:3:lead_in:StopLoss': 'external',
+    'hedge:both/two:dY_cX:3:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both/two:dY_cX:3:lead_out:StopLoss': 'external',
+    'hedge:both/two:dY_cX:3:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both/two:dY_cX:3:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:3:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both/two:dY_cX:3:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/two:dY_cX:3:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both/two:mX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both/two:mX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both/two:mX:0:in_trail:StopLoss': 'external',
+    'hedge:both/two:mX:0:in_trail:TakeProfit': 'external',
+    'hedge:both/two:mX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both/two:mX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both/two:mX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both/two:mX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both/two:mX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both/two:mX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both/two:mX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both/two:mX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both/two:mX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both/two:mX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both/two:mX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:both/two:mX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:-:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:-:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:-:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:-:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/one:-:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:-:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:-:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:-:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:-:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:-:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:-:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:-:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:-:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:-:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:-:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:-:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:-:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:-:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:-:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:-:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:-:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:-:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:-:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:-:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:cX_cY:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/one:cX_cY:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:cX_cY:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:cX_cY:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:cX_cY:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:cX_cY:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:cX_cY:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:cX_cY:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:cX_cY:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:cX_cY:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:cX_cY:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:cX_cY:2:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:2:flight:TakeProfit': 'ambiguous',
+    'hedge:both_tp/one:cX_cY:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:cX_cY:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:cX_cY:2:lead_in:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:2:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:cX_cY:2:lead_out:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:2:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:cX_cY:2:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both_tp/one:cX_cY:2:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:cX_cY:2:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both_tp/one:cX_cY:3:flight:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:3:flight:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:cX_cY:3:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:3:in_trail:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:cX_cY:3:lead_in:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:3:lead_in:TakeProfit': 'external',
+    'hedge:both_tp/one:cX_cY:3:lead_out:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:3:lead_out:TakeProfit': 'external',
+    'hedge:both_tp/one:cX_cY:3:post_answer:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:3:post_answer:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:cX_cY:3:pre_send:StopLoss': 'external',
+    'hedge:both_tp/one:cX_cY:3:pre_send:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:dX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:dX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/one:dX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:2:flight:StopLoss': 'external',
+    'hedge:both_tp/one:dX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:2:lead_in:StopLoss': 'external',
+    'hedge:both_tp/one:dX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:2:lead_out:StopLoss': 'external',
+    'hedge:both_tp/one:dX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:2:post_answer:StopLoss': 'external',
+    'hedge:both_tp/one:dX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX:2:pre_send:StopLoss': 'external',
+    'hedge:both_tp/one:dX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:dX_sX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/one:dX_sX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dX_sX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:2:flight:StopLoss': 'external',
+    'hedge:both_tp/one:dX_sX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:2:lead_in:StopLoss': 'external',
+    'hedge:both_tp/one:dX_sX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:2:lead_out:StopLoss': 'external',
+    'hedge:both_tp/one:dX_sX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:2:post_answer:StopLoss': 'external',
+    'hedge:both_tp/one:dX_sX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:2:pre_send:StopLoss': 'external',
+    'hedge:both_tp/one:dX_sX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:3:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:3:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:3:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:dX_sX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:3:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:3:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:3:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:3:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:3:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:3:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dX_sX:3:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dX_sX:3:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:dY_cX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/one:dY_cX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:2:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:2:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:2:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:2:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:2:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:3:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:3:flight:TakeProfit': 'ambiguous',
+    'hedge:both_tp/one:dY_cX:3:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:dY_cX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:dY_cX:3:lead_in:StopLoss': 'external',
+    'hedge:both_tp/one:dY_cX:3:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:dY_cX:3:lead_out:StopLoss': 'external',
+    'hedge:both_tp/one:dY_cX:3:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/one:dY_cX:3:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:3:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both_tp/one:dY_cX:3:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:dY_cX:3:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both_tp/one:mX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:mX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/one:mX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/one:mX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:mX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:mX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:mX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:mX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/one:mX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/one:mX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:2:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:2:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:2:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:2:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/one:mX:2:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/one:mX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:-:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:-:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:-:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:-:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/two:-:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:-:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:-:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:-:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:-:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:-:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:-:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:-:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:-:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:-:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:-:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:-:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:-:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:-:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:-:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:-:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:-:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:-:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:-:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:-:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:cX_cY:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/two:cX_cY:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:cX_cY:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:cX_cY:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:cX_cY:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:cX_cY:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:cX_cY:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:cX_cY:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:cX_cY:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:cX_cY:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:cX_cY:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:cX_cY:2:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:2:flight:TakeProfit': 'ambiguous',
+    'hedge:both_tp/two:cX_cY:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:cX_cY:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:cX_cY:2:lead_in:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:2:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:cX_cY:2:lead_out:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:2:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:cX_cY:2:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both_tp/two:cX_cY:2:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:cX_cY:2:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both_tp/two:cX_cY:3:flight:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:3:flight:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:cX_cY:3:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:3:in_trail:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:cX_cY:3:lead_in:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:3:lead_in:TakeProfit': 'external',
+    'hedge:both_tp/two:cX_cY:3:lead_out:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:3:lead_out:TakeProfit': 'external',
+    'hedge:both_tp/two:cX_cY:3:post_answer:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:3:post_answer:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:cX_cY:3:pre_send:StopLoss': 'external',
+    'hedge:both_tp/two:cX_cY:3:pre_send:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:dX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:dX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/two:dX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:2:flight:StopLoss': 'external',
+    'hedge:both_tp/two:dX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:2:lead_in:StopLoss': 'external',
+    'hedge:both_tp/two:dX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:2:lead_out:StopLoss': 'external',
+    'hedge:both_tp/two:dX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:2:post_answer:StopLoss': 'external',
+    'hedge:both_tp/two:dX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX:2:pre_send:StopLoss': 'external',
+    'hedge:both_tp/two:dX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:dX_sX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/two:dX_sX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dX_sX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:2:flight:StopLoss': 'external',
+    'hedge:both_tp/two:dX_sX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:2:lead_in:StopLoss': 'external',
+    'hedge:both_tp/two:dX_sX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:2:lead_out:StopLoss': 'external',
+    'hedge:both_tp/two:dX_sX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:2:post_answer:StopLoss': 'external',
+    'hedge:both_tp/two:dX_sX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:2:pre_send:StopLoss': 'external',
+    'hedge:both_tp/two:dX_sX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:3:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:3:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:3:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:dX_sX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:3:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:3:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:3:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:3:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:3:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:3:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dX_sX:3:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dX_sX:3:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:dY_cX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/two:dY_cX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:2:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:2:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:2:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:2:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:2:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:3:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:3:flight:TakeProfit': 'ambiguous',
+    'hedge:both_tp/two:dY_cX:3:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:dY_cX:3:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:dY_cX:3:lead_in:StopLoss': 'external',
+    'hedge:both_tp/two:dY_cX:3:lead_in:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:dY_cX:3:lead_out:StopLoss': 'external',
+    'hedge:both_tp/two:dY_cX:3:lead_out:TakeProfit': 'Y=0.02',
+    'hedge:both_tp/two:dY_cX:3:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:3:post_answer:TakeProfit': 'ambiguous',
+    'hedge:both_tp/two:dY_cX:3:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:dY_cX:3:pre_send:TakeProfit': 'ambiguous',
+    'hedge:both_tp/two:mX:0:flight:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:mX:0:in_trail:StopLoss': 'external',
+    'hedge:both_tp/two:mX:0:in_trail:TakeProfit': 'external',
+    'hedge:both_tp/two:mX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:mX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:mX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:mX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:mX:1:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:1:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:both_tp/two:mX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:both_tp/two:mX:1:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:1:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:1:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:1:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:1:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:1:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:1:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:1:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:2:flight:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:2:flight:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:2:in_trail:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:2:in_trail:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:2:lead_in:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:2:lead_in:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:2:lead_out:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:2:lead_out:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:2:post_answer:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:2:post_answer:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:both_tp/two:mX:2:pre_send:StopLoss': 'X=0.04',
+    'hedge:both_tp/two:mX:2:pre_send:TakeProfit': 'X=0.02 Y=0.02',
+    'hedge:three/one:-:0:flight:StopLoss': 'X=0.02',
+    'hedge:three/one:-:0:flight:TakeProfit': 'X=0.02',
+    'hedge:three/one:-:0:in_trail:StopLoss': 'external',
+    'hedge:three/one:-:0:in_trail:TakeProfit': 'external',
+    'hedge:three/one:-:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:three/one:-:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:three/one:-:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:three/one:-:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:three/one:-:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:three/one:-:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:three/one:-:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:three/one:-:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:three/one:-:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:-:1:flight:TakeProfit': 'X=0.04',
+    'hedge:three/one:-:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:three/one:-:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:three/one:-:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:-:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:three/one:-:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:-:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:three/one:-:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:-:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:three/one:-:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:-:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:three/one:-:2:flight:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:-:2:flight:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:-:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:-:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:three/one:-:2:lead_in:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:-:2:lead_in:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:-:2:lead_out:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:-:2:lead_out:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:-:2:post_answer:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:-:2:post_answer:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:-:2:pre_send:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:-:2:pre_send:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:cZ:0:flight:StopLoss': 'X=0.02',
+    'hedge:three/one:cZ:0:flight:TakeProfit': 'X=0.02',
+    'hedge:three/one:cZ:0:in_trail:StopLoss': 'external',
+    'hedge:three/one:cZ:0:in_trail:TakeProfit': 'external',
+    'hedge:three/one:cZ:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:three/one:cZ:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:three/one:cZ:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:three/one:cZ:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:three/one:cZ:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:three/one:cZ:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:three/one:cZ:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:three/one:cZ:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:three/one:cZ:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:1:flight:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:three/one:cZ:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:three/one:cZ:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:2:flight:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:cZ:2:flight:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:cZ:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:2:lead_in:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:cZ:2:lead_in:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:cZ:2:lead_out:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:cZ:2:lead_out:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:cZ:2:post_answer:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:cZ:2:post_answer:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:cZ:2:pre_send:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:cZ:2:pre_send:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:cZ:3:flight:StopLoss': 'ambiguous',
+    'hedge:three/one:cZ:3:flight:TakeProfit': 'X=0.02 Z=0.02',
+    'hedge:three/one:cZ:3:in_trail:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:cZ:3:in_trail:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:cZ:3:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:3:lead_in:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:3:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:cZ:3:lead_out:TakeProfit': 'X=0.04',
+    'hedge:three/one:cZ:3:post_answer:StopLoss': 'ambiguous',
+    'hedge:three/one:cZ:3:post_answer:TakeProfit': 'X=0.02 Z=0.02',
+    'hedge:three/one:cZ:3:pre_send:StopLoss': 'ambiguous',
+    'hedge:three/one:cZ:3:pre_send:TakeProfit': 'X=0.02 Z=0.02',
+    'hedge:three/one:dX:0:flight:StopLoss': 'X=0.02',
+    'hedge:three/one:dX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:three/one:dX:0:in_trail:StopLoss': 'external',
+    'hedge:three/one:dX:0:in_trail:TakeProfit': 'external',
+    'hedge:three/one:dX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:three/one:dX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:three/one:dX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:three/one:dX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:three/one:dX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:three/one:dX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:three/one:dX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:three/one:dX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:three/one:dX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:dX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:three/one:dX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:three/one:dX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:three/one:dX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:dX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:three/one:dX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:dX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:three/one:dX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:dX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:three/one:dX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:dX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:three/one:dX:2:flight:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:dX:2:flight:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:dX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:three/one:dX:2:lead_in:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:dX:2:lead_in:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:2:lead_out:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:dX:2:lead_out:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:2:post_answer:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:dX:2:post_answer:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:2:pre_send:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:dX:2:pre_send:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:3:flight:StopLoss': 'Y=0.02 Z=0.04',
+    'hedge:three/one:dX:3:flight:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:3:in_trail:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:dX:3:in_trail:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:3:lead_in:StopLoss': 'Y=0.02 Z=0.04',
+    'hedge:three/one:dX:3:lead_in:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:3:lead_out:StopLoss': 'Y=0.02 Z=0.04',
+    'hedge:three/one:dX:3:lead_out:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:3:post_answer:StopLoss': 'Y=0.02 Z=0.04',
+    'hedge:three/one:dX:3:post_answer:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:dX:3:pre_send:StopLoss': 'Y=0.02 Z=0.04',
+    'hedge:three/one:dX:3:pre_send:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ:0:flight:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ:0:flight:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ:0:in_trail:StopLoss': 'external',
+    'hedge:three/one:pZ:0:in_trail:TakeProfit': 'external',
+    'hedge:three/one:pZ:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ:1:flight:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ:2:flight:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:2:flight:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ:2:lead_in:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:2:lead_in:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ:2:lead_out:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:2:lead_out:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ:2:post_answer:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:2:post_answer:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ:2:pre_send:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:2:pre_send:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ:3:flight:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:3:flight:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ:3:in_trail:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:3:in_trail:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ:3:lead_in:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:3:lead_in:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ:3:lead_out:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:3:lead_out:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ:3:post_answer:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:3:post_answer:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ:3:pre_send:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ:3:pre_send:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ_cX:0:flight:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:in_trail:StopLoss': 'external',
+    'hedge:three/one:pZ_cX:0:in_trail:TakeProfit': 'external',
+    'hedge:three/one:pZ_cX:0:lead_in:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:lead_out:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:post_answer:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:pre_send:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ_cX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ_cX:1:flight:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ_cX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:1:in_trail:StopLoss': 'X=0.02',
+    'hedge:three/one:pZ_cX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:three/one:pZ_cX:1:lead_in:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ_cX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:1:lead_out:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ_cX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:1:post_answer:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ_cX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:1:pre_send:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ_cX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:2:flight:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:2:flight:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ_cX:2:in_trail:StopLoss': 'X=0.02 Y=0.02',
+    'hedge:three/one:pZ_cX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:2:lead_in:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:2:lead_in:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ_cX:2:lead_out:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:2:lead_out:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ_cX:2:post_answer:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:2:post_answer:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ_cX:2:pre_send:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:2:pre_send:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ_cX:3:flight:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:3:flight:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ_cX:3:in_trail:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:3:in_trail:TakeProfit': 'X=0.02 Z=0.04',
+    'hedge:three/one:pZ_cX:3:lead_in:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:3:lead_in:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ_cX:3:lead_out:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:3:lead_out:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ_cX:3:post_answer:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:3:post_answer:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ_cX:3:pre_send:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:3:pre_send:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ_cX:4:flight:StopLoss': 'ambiguous',
+    'hedge:three/one:pZ_cX:4:flight:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:4:in_trail:StopLoss': 'X=0.02 Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:4:in_trail:TakeProfit': 'X=0.06',
+    'hedge:three/one:pZ_cX:4:lead_in:StopLoss': 'Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:4:lead_in:TakeProfit': 'external',
+    'hedge:three/one:pZ_cX:4:lead_out:StopLoss': 'Y=0.02 Z=0.02',
+    'hedge:three/one:pZ_cX:4:lead_out:TakeProfit': 'external',
+    'hedge:three/one:pZ_cX:4:post_answer:StopLoss': 'ambiguous',
+    'hedge:three/one:pZ_cX:4:post_answer:TakeProfit': 'X=0.04',
+    'hedge:three/one:pZ_cX:4:pre_send:StopLoss': 'ambiguous',
+    'hedge:three/one:pZ_cX:4:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:-:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/one:-:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:-:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:-:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/one:-:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:-:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:-:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:-:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:-:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/one:-:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:-:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/one:-:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:-:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:-:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:-:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:-:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:-:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:-:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:-:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:-:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:-:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:-:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:-:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:-:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:cX_cY:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:cX_cY:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:cX_cY:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:cX_cY:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:cX_cY:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:cX_cY:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:cX_cY:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:cX_cY:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:cX_cY:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:cX_cY:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:cX_cY:2:flight:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:2:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:cX_cY:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:cX_cY:2:lead_in:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:2:lead_in:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:2:lead_out:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:2:lead_out:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:2:post_answer:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:2:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:2:pre_send:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:2:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:cX_cY:3:flight:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:3:flight:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:3:in_trail:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:3:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:3:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:3:lead_in:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:3:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:cX_cY:3:lead_out:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:3:post_answer:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:3:post_answer:TakeProfit': 'external',
+    'hedge:tp_sl/one:cX_cY:3:pre_send:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/one:cX_cY:3:pre_send:TakeProfit': 'external',
+    'hedge:tp_sl/one:dX:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/one:dX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dX:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:dX:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/one:dX:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:dX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dX:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:dX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dX:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/one:dX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dX:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/one:dX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dX:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:dX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dX:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:2:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:2:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:2:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:2:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dX:2:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/one:dY_cX:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dY_cX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dY_cX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dY_cX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dY_cX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dY_cX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:2:flight:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:2:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:dY_cX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:2:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:2:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:2:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:2:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:2:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:2:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:2:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:2:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:3:flight:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:3:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:3:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:3:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:dY_cX:3:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:3:lead_in:TakeProfit': 'external',
+    'hedge:tp_sl/one:dY_cX:3:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:3:lead_out:TakeProfit': 'external',
+    'hedge:tp_sl/one:dY_cX:3:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:3:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:dY_cX:3:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/one:dY_cX:3:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:mX:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/one:mX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:mX:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:mX:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/one:mX:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/one:mX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:mX:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/one:mX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:mX:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/one:mX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:mX:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/one:mX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:mX:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/one:mX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/one:mX:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:2:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:2:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:2:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:2:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/one:mX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/one:mX:2:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:-:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/two:-:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:-:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:-:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/two:-:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:-:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:-:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:-:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:-:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/two:-:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:-:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/two:-:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:-:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:-:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:-:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:-:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:-:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:-:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:-:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:-:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:-:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:-:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:-:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:-:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:cX_cY:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:cX_cY:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:cX_cY:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:cX_cY:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:cX_cY:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:cX_cY:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:cX_cY:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:cX_cY:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:cX_cY:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:cX_cY:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:cX_cY:2:flight:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:2:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:cX_cY:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:cX_cY:2:lead_in:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:2:lead_in:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:2:lead_out:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:2:lead_out:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:2:post_answer:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:2:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:2:pre_send:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:2:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:cX_cY:3:flight:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:3:flight:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:3:in_trail:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:3:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:3:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:3:lead_in:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:3:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:cX_cY:3:lead_out:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:3:post_answer:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:3:post_answer:TakeProfit': 'external',
+    'hedge:tp_sl/two:cX_cY:3:pre_send:StopLoss': 'Y=0.02',
+    'hedge:tp_sl/two:cX_cY:3:pre_send:TakeProfit': 'external',
+    'hedge:tp_sl/two:dX:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/two:dX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dX:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:dX:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/two:dX:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:dX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dX:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:dX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dX:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/two:dX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dX:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/two:dX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dX:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:dX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dX:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:2:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:2:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:2:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:2:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dX:2:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/two:dY_cX:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dY_cX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dY_cX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dY_cX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dY_cX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dY_cX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:2:flight:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:2:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:dY_cX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:2:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:2:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:2:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:2:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:2:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:2:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:2:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:2:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:3:flight:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:3:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:3:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:3:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:dY_cX:3:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:3:lead_in:TakeProfit': 'external',
+    'hedge:tp_sl/two:dY_cX:3:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:3:lead_out:TakeProfit': 'external',
+    'hedge:tp_sl/two:dY_cX:3:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:3:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:dY_cX:3:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/two:dY_cX:3:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:mX:0:flight:StopLoss': 'external',
+    'hedge:tp_sl/two:mX:0:flight:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:mX:0:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:mX:0:in_trail:TakeProfit': 'external',
+    'hedge:tp_sl/two:mX:0:lead_in:StopLoss': 'external',
+    'hedge:tp_sl/two:mX:0:lead_in:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:mX:0:lead_out:StopLoss': 'external',
+    'hedge:tp_sl/two:mX:0:lead_out:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:mX:0:post_answer:StopLoss': 'external',
+    'hedge:tp_sl/two:mX:0:post_answer:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:mX:0:pre_send:StopLoss': 'external',
+    'hedge:tp_sl/two:mX:0:pre_send:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:mX:1:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:1:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:1:in_trail:StopLoss': 'external',
+    'hedge:tp_sl/two:mX:1:in_trail:TakeProfit': 'X=0.02',
+    'hedge:tp_sl/two:mX:1:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:1:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:1:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:1:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:1:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:1:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:1:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:1:pre_send:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:2:flight:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:2:flight:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:2:in_trail:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:2:in_trail:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:2:lead_in:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:2:lead_in:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:2:lead_out:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:2:lead_out:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:2:post_answer:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:2:post_answer:TakeProfit': 'X=0.04',
+    'hedge:tp_sl/two:mX:2:pre_send:StopLoss': 'Y=0.04',
+    'hedge:tp_sl/two:mX:2:pre_send:TakeProfit': 'X=0.04',
+    'net:X:-:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:-:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:-:0:in_trail:StopLoss': 'external',
+    'net:X:-:0:in_trail:TakeProfit': 'external',
+    'net:X:-:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:-:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:-:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:-:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:-:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:-:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:-:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:-:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:0:in_trail:StopLoss': 'external',
+    'net:X:cX:0:in_trail:TakeProfit': 'external',
+    'net:X:cX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:1:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:1:lead_in:StopLoss': 'external',
+    'net:X:cX:1:lead_in:TakeProfit': 'external',
+    'net:X:cX:1:lead_out:StopLoss': 'external',
+    'net:X:cX:1:lead_out:TakeProfit': 'external',
+    'net:X:cX:1:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:cX:1:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:cX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:dX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:0:in_trail:StopLoss': 'external',
+    'net:X:dX:0:in_trail:TakeProfit': 'external',
+    'net:X:dX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:dX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:dX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:dX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:dX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:1:flight:StopLoss': 'external',
+    'net:X:dX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:dX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:1:lead_in:StopLoss': 'external',
+    'net:X:dX:1:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:1:lead_out:StopLoss': 'external',
+    'net:X:dX:1:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:1:post_answer:StopLoss': 'external',
+    'net:X:dX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:dX:1:pre_send:StopLoss': 'external',
+    'net:X:dX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:0:in_trail:StopLoss': 'external',
+    'net:X:fX:0:in_trail:TakeProfit': 'external',
+    'net:X:fX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:1:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:1:lead_in:StopLoss': 'external',
+    'net:X:fX:1:lead_in:TakeProfit': 'external',
+    'net:X:fX:1:lead_out:StopLoss': 'external',
+    'net:X:fX:1:lead_out:TakeProfit': 'external',
+    'net:X:fX:1:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX:1:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:fX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:0:in_trail:StopLoss': 'external',
+    'net:X:fX_mX:0:in_trail:TakeProfit': 'external',
+    'net:X:fX_mX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:1:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:1:lead_in:StopLoss': 'external',
+    'net:X:fX_mX:1:lead_in:TakeProfit': 'external',
+    'net:X:fX_mX:1:lead_out:StopLoss': 'external',
+    'net:X:fX_mX:1:lead_out:TakeProfit': 'external',
+    'net:X:fX_mX:1:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:1:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:2:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:2:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:2:in_trail:StopLoss': 'external',
+    'net:X:fX_mX:2:in_trail:TakeProfit': 'external',
+    'net:X:fX_mX:2:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:2:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:2:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:2:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:2:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:2:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:fX_mX:2:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:fX_mX:2:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:0:in_trail:StopLoss': 'external',
+    'net:X:mX:0:in_trail:TakeProfit': 'external',
+    'net:X:mX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:1:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:1:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:1:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:1:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:1:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:1:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:mX:1:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:mX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:0:in_trail:StopLoss': 'external',
+    'net:X:uX_nX:0:in_trail:TakeProfit': 'external',
+    'net:X:uX_nX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:1:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:1:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:1:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:1:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:1:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:1:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:1:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:2:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:2:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:2:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:2:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:2:lead_in:StopLoss': 'external',
+    'net:X:uX_nX:2:lead_in:TakeProfit': 'external',
+    'net:X:uX_nX:2:lead_out:StopLoss': 'external',
+    'net:X:uX_nX:2:lead_out:TakeProfit': 'external',
+    'net:X:uX_nX:2:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:2:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:uX_nX:2:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:uX_nX:2:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:0:in_trail:StopLoss': 'external',
+    'net:X:vX_mX:0:in_trail:TakeProfit': 'external',
+    'net:X:vX_mX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:1:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:1:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:1:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:1:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:1:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:1:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:1:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:2:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:2:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:2:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:2:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:2:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:2:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:2:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:2:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:2:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:2:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:vX_mX:2:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:vX_mX:2:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:0:in_trail:StopLoss': 'external',
+    'net:X:wX_mX:0:in_trail:TakeProfit': 'external',
+    'net:X:wX_mX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:1:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:1:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:1:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:1:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:1:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:1:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:1:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:1:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:1:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:1:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:2:flight:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:2:flight:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:2:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:2:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:2:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:2:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:2:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:2:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:2:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:2:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:X:wX_mX:2:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:X:wX_mX:2:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:-:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:-:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:-:0:in_trail:StopLoss': 'external',
+    'net:XY:-:0:in_trail:TakeProfit': 'external',
+    'net:XY:-:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:-:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:-:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:-:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:-:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:-:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:-:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:-:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:-:1:flight:StopLoss': 'ambiguous',
+    'net:XY:-:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:-:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:-:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:-:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:-:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:-:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:cX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX:0:in_trail:StopLoss': 'external',
+    'net:XY:cX:0:in_trail:TakeProfit': 'external',
+    'net:XY:cX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX:1:flight:StopLoss': 'ambiguous',
+    'net:XY:cX:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:cX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:cX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:cX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:2:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX:2:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX:2:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX:2:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:cX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:cX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:in_trail:StopLoss': 'external',
+    'net:XY:cX_cY:0:in_trail:TakeProfit': 'external',
+    'net:XY:cX_cY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX_cY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:cX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:cX_cY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:cX_cY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:cX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:cX_cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:2:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX_cY:2:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX_cY:2:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX_cY:2:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX_cY:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:cX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:cX_cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cX_cY:3:flight:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX_cY:3:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX_cY:3:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX_cY:3:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX_cY:3:lead_in:StopLoss': 'external',
+    'net:XY:cX_cY:3:lead_in:TakeProfit': 'external',
+    'net:XY:cX_cY:3:lead_out:StopLoss': 'external',
+    'net:XY:cX_cY:3:lead_out:TakeProfit': 'external',
+    'net:XY:cX_cY:3:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX_cY:3:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cX_cY:3:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:XY:cX_cY:3:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:cY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:0:in_trail:StopLoss': 'external',
+    'net:XY:cY:0:in_trail:TakeProfit': 'external',
+    'net:XY:cY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:cY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:cY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:2:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:2:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:2:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:cY:2:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:cY:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:cY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX:0:in_trail:StopLoss': 'external',
+    'net:XY:dX:0:in_trail:TakeProfit': 'external',
+    'net:XY:dX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX:1:flight:StopLoss': 'ambiguous',
+    'net:XY:dX:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:dX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:dX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:dX:2:flight:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:2:lead_in:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:2:lead_out:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:2:post_answer:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX:2:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:in_trail:StopLoss': 'external',
+    'net:XY:dX_cY:0:in_trail:TakeProfit': 'external',
+    'net:XY:dX_cY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX_cY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:dX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:dX_cY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:dX_cY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:dX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:dX_cY:2:flight:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:2:lead_in:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:2:lead_out:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:2:post_answer:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:2:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:3:flight:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:3:in_trail:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dX_cY:3:lead_in:StopLoss': 'external',
+    'net:XY:dX_cY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:3:lead_out:StopLoss': 'external',
+    'net:XY:dX_cY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dX_cY:3:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:XY:dX_cY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:dX_cY:3:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:XY:dX_cY:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:in_trail:StopLoss': 'external',
+    'net:XY:dY_cX:0:in_trail:TakeProfit': 'external',
+    'net:XY:dY_cX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dY_cX:1:flight:StopLoss': 'ambiguous',
+    'net:XY:dY_cX:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:dY_cX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:dY_cX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:dY_cX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:dY_cX:2:flight:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:2:lead_in:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:2:lead_out:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:2:post_answer:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:2:pre_send:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:3:flight:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:3:in_trail:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:dY_cX:3:lead_in:StopLoss': 'external',
+    'net:XY:dY_cX:3:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:dY_cX:3:lead_out:StopLoss': 'external',
+    'net:XY:dY_cX:3:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:dY_cX:3:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:dY_cX:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:dY_cX:3:pre_send:StopLoss': 'Trail-X=0.004',
+    'net:XY:dY_cX:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:fX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:fX:0:in_trail:StopLoss': 'external',
+    'net:XY:fX:0:in_trail:TakeProfit': 'external',
+    'net:XY:fX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:fX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:fX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:fX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:fX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:fX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:fX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:fX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:fX:1:flight:StopLoss': 'ambiguous',
+    'net:XY:fX:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:fX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:fX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:fX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:fX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:fX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:2:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:XY:fX:2:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:fX:2:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:XY:fX:2:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:fX:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:fX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:fX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:fX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:in_trail:StopLoss': 'external',
+    'net:XY:qX_cY:0:in_trail:TakeProfit': 'external',
+    'net:XY:qX_cY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:2:flight:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:2:flight:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:qX_cY:2:lead_in:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:2:lead_in:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:2:lead_out:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:2:lead_out:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:2:pre_send:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:2:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:3:flight:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:3:flight:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:3:in_trail:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:3:in_trail:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:3:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:3:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:qX_cY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:qX_cY:3:post_answer:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:qX_cY:3:pre_send:StopLoss': 'ambiguous',
+    'net:XY:qX_cY:3:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:rX_cY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:in_trail:StopLoss': 'external',
+    'net:XY:rX_cY:0:in_trail:TakeProfit': 'external',
+    'net:XY:rX_cY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:rX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:rX_cY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:rX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:rX_cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:3:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:3:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:3:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:3:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:rX_cY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:rX_cY:3:post_answer:StopLoss': 'ambiguous',
+    'net:XY:rX_cY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:rX_cY:3:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:rX_cY:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:in_trail:StopLoss': 'external',
+    'net:XY:tX_cY:0:in_trail:TakeProfit': 'external',
+    'net:XY:tX_cY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:tX_cY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:tX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:tX_cY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:tX_cY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:tX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:tX_cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:2:lead_in:StopLoss': 'Trail-Y=0.004',
+    'net:XY:tX_cY:2:lead_in:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tX_cY:2:lead_out:StopLoss': 'Trail-Y=0.004',
+    'net:XY:tX_cY:2:lead_out:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tX_cY:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tX_cY:3:flight:StopLoss': 'Trail-Y=0.004',
+    'net:XY:tX_cY:3:flight:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tX_cY:3:in_trail:StopLoss': 'Trail-Y=0.004',
+    'net:XY:tX_cY:3:in_trail:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tX_cY:3:lead_in:StopLoss': 'external',
+    'net:XY:tX_cY:3:lead_in:TakeProfit': 'external',
+    'net:XY:tX_cY:3:lead_out:StopLoss': 'external',
+    'net:XY:tX_cY:3:lead_out:TakeProfit': 'external',
+    'net:XY:tX_cY:3:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:XY:tX_cY:3:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:tX_cY:3:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:XY:tX_cY:3:pre_send:TakeProfit': 'Trail-Y=0.004',
+    'net:XY:tY_cX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:in_trail:StopLoss': 'external',
+    'net:XY:tY_cX:0:in_trail:TakeProfit': 'external',
+    'net:XY:tY_cX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cX:1:flight:StopLoss': 'ambiguous',
+    'net:XY:tY_cX:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:tY_cX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:tY_cX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:tY_cX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:2:lead_in:StopLoss': 'Trail-X=0.004',
+    'net:XY:tY_cX:2:lead_in:TakeProfit': 'Trail-X=0.004',
+    'net:XY:tY_cX:2:lead_out:StopLoss': 'Trail-X=0.004',
+    'net:XY:tY_cX:2:lead_out:TakeProfit': 'Trail-X=0.004',
+    'net:XY:tY_cX:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:tY_cX:3:flight:StopLoss': 'Trail-X=0.004',
+    'net:XY:tY_cX:3:flight:TakeProfit': 'Trail-X=0.004',
+    'net:XY:tY_cX:3:in_trail:StopLoss': 'Trail-X=0.004',
+    'net:XY:tY_cX:3:in_trail:TakeProfit': 'Trail-X=0.004',
+    'net:XY:tY_cX:3:lead_in:StopLoss': 'external',
+    'net:XY:tY_cX:3:lead_in:TakeProfit': 'external',
+    'net:XY:tY_cX:3:lead_out:StopLoss': 'external',
+    'net:XY:tY_cX:3:lead_out:TakeProfit': 'external',
+    'net:XY:tY_cX:3:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:tY_cX:3:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:tY_cX:3:pre_send:StopLoss': 'Trail-X=0.004',
+    'net:XY:tY_cX:3:pre_send:TakeProfit': 'Trail-X=0.004',
+    'net:XY:uX_nX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:in_trail:StopLoss': 'external',
+    'net:XY:uX_nX:0:in_trail:TakeProfit': 'external',
+    'net:XY:uX_nX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nX:1:flight:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:2:lead_in:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:2:lead_in:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:2:lead_out:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:2:lead_out:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nX:3:flight:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:3:flight:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:3:in_trail:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:3:in_trail:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:3:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:XY:uX_nX:3:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:uX_nX:3:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:XY:uX_nX:3:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:XY:uX_nX:3:post_answer:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:uX_nX:3:pre_send:StopLoss': 'ambiguous',
+    'net:XY:uX_nX:3:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:in_trail:StopLoss': 'external',
+    'net:XY:uX_nY:0:in_trail:TakeProfit': 'external',
+    'net:XY:uX_nY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:2:lead_in:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:2:lead_in:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:2:lead_out:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:2:lead_out:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:uX_nY:3:flight:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:3:flight:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:3:in_trail:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:3:in_trail:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:3:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:3:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:uX_nY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:uX_nY:3:post_answer:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:uX_nY:3:pre_send:StopLoss': 'ambiguous',
+    'net:XY:uX_nY:3:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:in_trail:StopLoss': 'external',
+    'net:XY:vX_mX:0:in_trail:TakeProfit': 'external',
+    'net:XY:vX_mX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:vX_mX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:vX_mX:1:flight:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:vX_mX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:vX_mX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:2:flight:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:2:flight:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:2:lead_in:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:2:lead_in:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:2:lead_out:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:2:lead_out:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:vX_mX:3:flight:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:3:flight:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:3:in_trail:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:3:in_trail:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:3:lead_in:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:3:lead_in:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:3:lead_out:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:3:lead_out:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:3:post_answer:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:vX_mX:3:pre_send:StopLoss': 'ambiguous',
+    'net:XY:vX_mX:3:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:in_trail:StopLoss': 'external',
+    'net:XY:wX_mY:0:in_trail:TakeProfit': 'external',
+    'net:XY:wX_mY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XY:wX_mY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XY:wX_mY:1:flight:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:1:flight:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XY:wX_mY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XY:wX_mY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:2:flight:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:2:flight:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:2:lead_in:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:2:lead_in:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:2:lead_out:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:2:lead_out:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:2:post_answer:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XY:wX_mY:3:flight:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:3:flight:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:3:in_trail:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:3:in_trail:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:3:lead_in:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:3:lead_in:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:3:lead_out:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:3:lead_out:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:3:post_answer:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XY:wX_mY:3:pre_send:StopLoss': 'ambiguous',
+    'net:XY:wX_mY:3:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:-:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:-:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:-:0:in_trail:StopLoss': 'external',
+    'net:XYZ:-:0:in_trail:TakeProfit': 'external',
+    'net:XYZ:-:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:-:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:-:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:-:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:-:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:-:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:-:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:-:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:-:1:flight:StopLoss': 'ambiguous',
+    'net:XYZ:-:1:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:-:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:-:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:-:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:1:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:-:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:-:2:flight:StopLoss': 'ambiguous',
+    'net:XYZ:-:2:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:-:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:-:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:-:2:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:-:2:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:cX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cX:0:in_trail:StopLoss': 'external',
+    'net:XYZ:cX:0:in_trail:TakeProfit': 'external',
+    'net:XYZ:cX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cX:1:flight:StopLoss': 'ambiguous',
+    'net:XYZ:cX:1:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:cX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:cX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:cX:2:flight:StopLoss': 'ambiguous',
+    'net:XYZ:cX:2:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:cX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cX:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:2:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:cX:2:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:cX:3:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:lead_in:StopLoss': 'Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:lead_in:TakeProfit': 'Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:lead_out:StopLoss': 'Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:lead_out:TakeProfit': 'Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:post_answer:StopLoss': 'ambiguous',
+    'net:XYZ:cX:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XYZ:cX:3:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cX:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:in_trail:StopLoss': 'external',
+    'net:XYZ:cZ:0:in_trail:TakeProfit': 'external',
+    'net:XYZ:cZ:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cZ:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cZ:1:flight:StopLoss': 'ambiguous',
+    'net:XYZ:cZ:1:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:cZ:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:cZ:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:cZ:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:1:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:cZ:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:cZ:2:flight:StopLoss': 'ambiguous',
+    'net:XYZ:cZ:2:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:cZ:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:2:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:cZ:2:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:cZ:3:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:3:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:3:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:3:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:3:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:3:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:cZ:3:post_answer:StopLoss': 'ambiguous',
+    'net:XYZ:cZ:3:post_answer:TakeProfit': 'ambiguous',
+    'net:XYZ:cZ:3:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:cZ:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:dX:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:dX:0:in_trail:StopLoss': 'external',
+    'net:XYZ:dX:0:in_trail:TakeProfit': 'external',
+    'net:XYZ:dX:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:dX:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:dX:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:dX:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:dX:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:dX:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:dX:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:dX:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:dX:1:flight:StopLoss': 'ambiguous',
+    'net:XYZ:dX:1:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:dX:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:dX:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:dX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:1:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:dX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:dX:2:flight:StopLoss': 'ambiguous',
+    'net:XYZ:dX:2:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:dX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:dX:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:2:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:dX:2:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:dX:3:flight:StopLoss': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:dX:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:3:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:3:lead_in:StopLoss': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:dX:3:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:3:lead_out:StopLoss': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:dX:3:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:3:post_answer:StopLoss': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:dX:3:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:dX:3:pre_send:StopLoss': 'Trail-Y=0.002 Trail-Z=0.004',
+    'net:XYZ:dX:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:in_trail:StopLoss': 'external',
+    'net:XYZ:mX_cZ:0:in_trail:TakeProfit': 'external',
+    'net:XYZ:mX_cZ:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:1:flight:StopLoss': 'ambiguous',
+    'net:XYZ:mX_cZ:1:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:mX_cZ:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:mX_cZ:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:1:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:mX_cZ:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:mX_cZ:2:flight:StopLoss': 'ambiguous',
+    'net:XYZ:mX_cZ:2:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:mX_cZ:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:2:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:mX_cZ:2:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:mX_cZ:3:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:4:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:4:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:4:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:4:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:4:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:4:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:4:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:4:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:mX_cZ:4:post_answer:StopLoss': 'ambiguous',
+    'net:XYZ:mX_cZ:4:post_answer:TakeProfit': 'ambiguous',
+    'net:XYZ:mX_cZ:4:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:mX_cZ:4:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:0:flight:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:tY:0:flight:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:tY:0:in_trail:StopLoss': 'external',
+    'net:XYZ:tY:0:in_trail:TakeProfit': 'external',
+    'net:XYZ:tY:0:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:tY:0:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:tY:0:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:tY:0:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:tY:0:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:tY:0:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:tY:0:pre_send:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:tY:0:pre_send:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:tY:1:flight:StopLoss': 'ambiguous',
+    'net:XYZ:tY:1:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:tY:1:in_trail:StopLoss': 'Trail-X=0.002',
+    'net:XYZ:tY:1:in_trail:TakeProfit': 'Trail-X=0.002',
+    'net:XYZ:tY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:1:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:tY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:tY:2:flight:StopLoss': 'ambiguous',
+    'net:XYZ:tY:2:flight:TakeProfit': 'ambiguous',
+    'net:XYZ:tY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:XYZ:tY:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:2:pre_send:StopLoss': 'ambiguous',
+    'net:XYZ:tY:2:pre_send:TakeProfit': 'ambiguous',
+    'net:XYZ:tY:3:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:3:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:3:lead_in:StopLoss': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:tY:3:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:tY:3:lead_out:StopLoss': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:tY:3:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Z=0.004',
+    'net:XYZ:tY:3:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:3:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:3:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:XYZ:tY:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002',
+    'net:YX:-:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:-:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:-:0:in_trail:StopLoss': 'external',
+    'net:YX:-:0:in_trail:TakeProfit': 'external',
+    'net:YX:-:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:-:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:-:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:-:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:-:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:-:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:-:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:-:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:-:1:flight:StopLoss': 'ambiguous',
+    'net:YX:-:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:-:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:-:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:-:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:-:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:-:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:cX:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:0:in_trail:StopLoss': 'external',
+    'net:YX:cX:0:in_trail:TakeProfit': 'external',
+    'net:YX:cX:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:1:flight:StopLoss': 'ambiguous',
+    'net:YX:cX:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:cX:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:cX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:cX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:2:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:2:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:2:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX:2:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:cX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:cX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:in_trail:StopLoss': 'external',
+    'net:YX:cX_cY:0:in_trail:TakeProfit': 'external',
+    'net:YX:cX_cY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:cX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:cX_cY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:cX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:cX_cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:2:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:2:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:2:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:2:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:cX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:cX_cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cX_cY:3:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:3:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:3:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:3:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:3:lead_in:StopLoss': 'external',
+    'net:YX:cX_cY:3:lead_in:TakeProfit': 'external',
+    'net:YX:cX_cY:3:lead_out:StopLoss': 'external',
+    'net:YX:cX_cY:3:lead_out:TakeProfit': 'external',
+    'net:YX:cX_cY:3:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:3:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cX_cY:3:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cX_cY:3:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cY:0:in_trail:StopLoss': 'external',
+    'net:YX:cY:0:in_trail:TakeProfit': 'external',
+    'net:YX:cY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:cY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:cY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:cY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:2:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:YX:cY:2:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:YX:cY:2:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:YX:cY:2:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:YX:cY:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:cY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX:0:in_trail:StopLoss': 'external',
+    'net:YX:dX:0:in_trail:TakeProfit': 'external',
+    'net:YX:dX:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX:1:flight:StopLoss': 'ambiguous',
+    'net:YX:dX:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:dX:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:dX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:dX:2:flight:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:2:lead_in:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:2:lead_out:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:2:post_answer:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX:2:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:in_trail:StopLoss': 'external',
+    'net:YX:dX_cY:0:in_trail:TakeProfit': 'external',
+    'net:YX:dX_cY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:dX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:dX_cY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:dX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:dX_cY:2:flight:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:2:lead_in:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:2:lead_out:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:2:post_answer:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:2:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:3:flight:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:3:in_trail:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dX_cY:3:lead_in:StopLoss': 'external',
+    'net:YX:dX_cY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:YX:dX_cY:3:lead_out:StopLoss': 'external',
+    'net:YX:dX_cY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:YX:dX_cY:3:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dX_cY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:dX_cY:3:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:YX:dX_cY:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:in_trail:StopLoss': 'external',
+    'net:YX:dY_cX:0:in_trail:TakeProfit': 'external',
+    'net:YX:dY_cX:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dY_cX:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:1:flight:StopLoss': 'ambiguous',
+    'net:YX:dY_cX:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:dY_cX:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:dY_cX:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:dY_cX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:dY_cX:2:flight:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:2:lead_in:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:2:lead_out:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:2:post_answer:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:2:pre_send:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:3:flight:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:3:in_trail:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:dY_cX:3:lead_in:StopLoss': 'external',
+    'net:YX:dY_cX:3:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:3:lead_out:StopLoss': 'external',
+    'net:YX:dY_cX:3:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:dY_cX:3:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:YX:dY_cX:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:dY_cX:3:pre_send:StopLoss': 'Trail-X=0.004',
+    'net:YX:dY_cX:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:0:in_trail:StopLoss': 'external',
+    'net:YX:fX:0:in_trail:TakeProfit': 'external',
+    'net:YX:fX:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:1:flight:StopLoss': 'ambiguous',
+    'net:YX:fX:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:fX:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:fX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:fX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:2:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:2:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:2:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:fX:2:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:fX:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:fX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:fX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:fX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:in_trail:StopLoss': 'external',
+    'net:YX:qX_cY:0:in_trail:TakeProfit': 'external',
+    'net:YX:qX_cY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:qX_cY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:qX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:qX_cY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:qX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:2:flight:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:2:flight:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:qX_cY:2:lead_in:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:2:lead_in:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:2:lead_out:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:2:lead_out:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:2:pre_send:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:2:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:3:flight:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:3:flight:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:3:in_trail:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:3:in_trail:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:3:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:YX:qX_cY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:YX:qX_cY:3:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:YX:qX_cY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:YX:qX_cY:3:post_answer:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:qX_cY:3:pre_send:StopLoss': 'ambiguous',
+    'net:YX:qX_cY:3:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:rX_cY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:in_trail:StopLoss': 'external',
+    'net:YX:rX_cY:0:in_trail:TakeProfit': 'external',
+    'net:YX:rX_cY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:rX_cY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:rX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:rX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:rX_cY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:rX_cY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:rX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:rX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:rX_cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:3:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:3:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:3:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:3:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:3:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:YX:rX_cY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:YX:rX_cY:3:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:YX:rX_cY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:YX:rX_cY:3:post_answer:StopLoss': 'ambiguous',
+    'net:YX:rX_cY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:rX_cY:3:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:rX_cY:3:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:in_trail:StopLoss': 'external',
+    'net:YX:tX_cY:0:in_trail:TakeProfit': 'external',
+    'net:YX:tX_cY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:tX_cY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:tX_cY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:tX_cY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:tX_cY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:2:lead_in:StopLoss': 'Trail-Y=0.004',
+    'net:YX:tX_cY:2:lead_in:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tX_cY:2:lead_out:StopLoss': 'Trail-Y=0.004',
+    'net:YX:tX_cY:2:lead_out:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tX_cY:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tX_cY:3:flight:StopLoss': 'Trail-Y=0.004',
+    'net:YX:tX_cY:3:flight:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tX_cY:3:in_trail:StopLoss': 'Trail-Y=0.004',
+    'net:YX:tX_cY:3:in_trail:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tX_cY:3:lead_in:StopLoss': 'external',
+    'net:YX:tX_cY:3:lead_in:TakeProfit': 'external',
+    'net:YX:tX_cY:3:lead_out:StopLoss': 'external',
+    'net:YX:tX_cY:3:lead_out:TakeProfit': 'external',
+    'net:YX:tX_cY:3:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tX_cY:3:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tX_cY:3:pre_send:StopLoss': 'Trail-Y=0.004',
+    'net:YX:tX_cY:3:pre_send:TakeProfit': 'Trail-Y=0.004',
+    'net:YX:tY_cX:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:in_trail:StopLoss': 'external',
+    'net:YX:tY_cX:0:in_trail:TakeProfit': 'external',
+    'net:YX:tY_cX:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tY_cX:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tY_cX:1:flight:StopLoss': 'ambiguous',
+    'net:YX:tY_cX:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:tY_cX:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:tY_cX:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:tY_cX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:tY_cX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:tY_cX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:2:lead_in:StopLoss': 'Trail-X=0.004',
+    'net:YX:tY_cX:2:lead_in:TakeProfit': 'Trail-X=0.004',
+    'net:YX:tY_cX:2:lead_out:StopLoss': 'Trail-X=0.004',
+    'net:YX:tY_cX:2:lead_out:TakeProfit': 'Trail-X=0.004',
+    'net:YX:tY_cX:2:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:2:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:tY_cX:3:flight:StopLoss': 'Trail-X=0.004',
+    'net:YX:tY_cX:3:flight:TakeProfit': 'Trail-X=0.004',
+    'net:YX:tY_cX:3:in_trail:StopLoss': 'Trail-X=0.004',
+    'net:YX:tY_cX:3:in_trail:TakeProfit': 'Trail-X=0.004',
+    'net:YX:tY_cX:3:lead_in:StopLoss': 'external',
+    'net:YX:tY_cX:3:lead_in:TakeProfit': 'external',
+    'net:YX:tY_cX:3:lead_out:StopLoss': 'external',
+    'net:YX:tY_cX:3:lead_out:TakeProfit': 'external',
+    'net:YX:tY_cX:3:post_answer:StopLoss': 'Trail-X=0.002',
+    'net:YX:tY_cX:3:post_answer:TakeProfit': 'Trail-X=0.002',
+    'net:YX:tY_cX:3:pre_send:StopLoss': 'Trail-X=0.004',
+    'net:YX:tY_cX:3:pre_send:TakeProfit': 'Trail-X=0.004',
+    'net:YX:uX_nX:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:in_trail:StopLoss': 'external',
+    'net:YX:uX_nX:0:in_trail:TakeProfit': 'external',
+    'net:YX:uX_nX:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:1:flight:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:2:lead_in:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:2:lead_in:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:2:lead_out:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:2:lead_out:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nX:3:flight:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:3:flight:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:3:in_trail:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:3:in_trail:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:3:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:3:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:3:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nX:3:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nX:3:post_answer:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:uX_nX:3:pre_send:StopLoss': 'ambiguous',
+    'net:YX:uX_nX:3:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:in_trail:StopLoss': 'external',
+    'net:YX:uX_nY:0:in_trail:TakeProfit': 'external',
+    'net:YX:uX_nY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:uX_nY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:uX_nY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:2:flight:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:2:flight:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:2:lead_in:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:2:lead_in:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:2:lead_out:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:2:lead_out:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:uX_nY:3:flight:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:3:flight:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:3:in_trail:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:3:in_trail:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:3:lead_in:StopLoss': 'Trail-X=0.002',
+    'net:YX:uX_nY:3:lead_in:TakeProfit': 'Trail-X=0.002',
+    'net:YX:uX_nY:3:lead_out:StopLoss': 'Trail-X=0.002',
+    'net:YX:uX_nY:3:lead_out:TakeProfit': 'Trail-X=0.002',
+    'net:YX:uX_nY:3:post_answer:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:uX_nY:3:pre_send:StopLoss': 'ambiguous',
+    'net:YX:uX_nY:3:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:in_trail:StopLoss': 'external',
+    'net:YX:vX_mX:0:in_trail:TakeProfit': 'external',
+    'net:YX:vX_mX:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:vX_mX:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:vX_mX:1:flight:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:vX_mX:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:vX_mX:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:2:flight:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:2:flight:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:2:lead_in:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:2:lead_in:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:2:lead_out:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:2:lead_out:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:vX_mX:3:flight:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:3:flight:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:3:in_trail:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:3:in_trail:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:3:lead_in:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:3:lead_in:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:3:lead_out:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:3:lead_out:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:3:post_answer:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:vX_mX:3:pre_send:StopLoss': 'ambiguous',
+    'net:YX:vX_mX:3:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:0:flight:StopLoss': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:flight:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:in_trail:StopLoss': 'external',
+    'net:YX:wX_mY:0:in_trail:TakeProfit': 'external',
+    'net:YX:wX_mY:0:lead_in:StopLoss': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:lead_in:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:lead_out:StopLoss': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:lead_out:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:post_answer:StopLoss': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:post_answer:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:pre_send:StopLoss': 'Trail-Y=0.002',
+    'net:YX:wX_mY:0:pre_send:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:wX_mY:1:flight:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:1:flight:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:1:in_trail:StopLoss': 'Trail-Y=0.002',
+    'net:YX:wX_mY:1:in_trail:TakeProfit': 'Trail-Y=0.002',
+    'net:YX:wX_mY:1:lead_in:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:1:lead_in:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:1:lead_out:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:1:lead_out:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:1:post_answer:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:1:post_answer:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:1:pre_send:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:1:pre_send:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:2:flight:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:2:flight:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:2:in_trail:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:2:in_trail:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:2:lead_in:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:2:lead_in:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:2:lead_out:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:2:lead_out:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:2:post_answer:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:2:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:2:pre_send:StopLoss': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:2:pre_send:TakeProfit': 'Trail-X=0.002 Trail-Y=0.002',
+    'net:YX:wX_mY:3:flight:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:3:flight:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:3:in_trail:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:3:in_trail:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:3:lead_in:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:3:lead_in:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:3:lead_out:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:3:lead_out:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:3:post_answer:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:3:post_answer:TakeProfit': 'ambiguous',
+    'net:YX:wX_mY:3:pre_send:StopLoss': 'ambiguous',
+    'net:YX:wX_mY:3:pre_send:TakeProfit': 'ambiguous',
+}
+
+#: The cells of the in-band grid whose execution lies within the venue clock
+#: bound of a membership boundary of the write they are placed around (a
+#: row's writing, a write changing whether an exit declares the fired field,
+#: a release; :func:`~pynecore_bybit.events._stop_reading`): the committed
+#: plugin's booking with the fire delivered right before that write's step
+#: and right after it.
+__test_helper_BAND_SIDES = {
+    'hedge:both/one:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:-:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:-:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:cX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:cX_cY:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:cX_cY:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:cX_cY:2:lead_in:StopLoss': ('ambiguous', 'Y=0.02'),
+    'hedge:both/one:cX_cY:2:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/one:cX_cY:2:lead_out:StopLoss': ('ambiguous', 'Y=0.02'),
+    'hedge:both/one:cX_cY:2:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/one:cX_cY:3:lead_in:StopLoss': ('Y=0.02', 'external'),
+    'hedge:both/one:cX_cY:3:lead_in:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both/one:cX_cY:3:lead_out:StopLoss': ('Y=0.02', 'external'),
+    'hedge:both/one:cX_cY:3:lead_out:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both/one:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:dX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:dX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:dX:2:flight:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX:2:lead_in:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX:2:post_answer:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX:2:pre_send:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX_sX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:dX_sX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:dX_sX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:dX_sX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:dX_sX:2:flight:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX_sX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX_sX:2:lead_in:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX_sX:2:post_answer:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX_sX:2:pre_send:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/one:dX_sX:3:flight:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/one:dX_sX:3:in_trail:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/one:dX_sX:3:lead_in:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/one:dX_sX:3:post_answer:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/one:dX_sX:3:pre_send:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/one:dY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:dY_cX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:dY_cX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:dY_cX:2:flight:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/one:dY_cX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/one:dY_cX:2:lead_in:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/one:dY_cX:2:post_answer:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/one:dY_cX:2:pre_send:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/one:dY_cX:3:lead_in:StopLoss': ('X=0.02', 'external'),
+    'hedge:both/one:dY_cX:3:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/one:dY_cX:3:lead_out:StopLoss': ('X=0.02', 'external'),
+    'hedge:both/one:dY_cX:3:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/one:mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:mX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:mX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:vX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:vX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:vX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:vX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:vX_mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/one:vX_mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/one:vX_mX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/one:vX_mX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/two:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/two:-:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:-:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:cX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/two:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/two:cX_cY:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:cX_cY:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:cX_cY:2:lead_in:StopLoss': ('ambiguous', 'Y=0.02'),
+    'hedge:both/two:cX_cY:2:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/two:cX_cY:2:lead_out:StopLoss': ('ambiguous', 'Y=0.02'),
+    'hedge:both/two:cX_cY:2:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/two:cX_cY:3:lead_in:StopLoss': ('Y=0.02', 'external'),
+    'hedge:both/two:cX_cY:3:lead_in:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both/two:cX_cY:3:lead_out:StopLoss': ('Y=0.02', 'external'),
+    'hedge:both/two:cX_cY:3:lead_out:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both/two:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/two:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/two:dX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:dX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:dX:2:flight:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX:2:lead_in:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX:2:post_answer:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX:2:pre_send:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX_sX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/two:dX_sX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/two:dX_sX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:dX_sX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:dX_sX:2:flight:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX_sX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX_sX:2:lead_in:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX_sX:2:post_answer:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX_sX:2:pre_send:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04'),
+    'hedge:both/two:dX_sX:3:flight:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/two:dX_sX:3:in_trail:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/two:dX_sX:3:lead_in:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/two:dX_sX:3:post_answer:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/two:dX_sX:3:pre_send:StopLoss': ('Y=0.04', 'X=0.02 Y=0.02'),
+    'hedge:both/two:dY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/two:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/two:dY_cX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:dY_cX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:dY_cX:2:flight:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/two:dY_cX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/two:dY_cX:2:lead_in:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/two:dY_cX:2:post_answer:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/two:dY_cX:2:pre_send:StopLoss': ('X=0.02 Y=0.02', 'X=0.04'),
+    'hedge:both/two:dY_cX:3:lead_in:StopLoss': ('X=0.02', 'external'),
+    'hedge:both/two:dY_cX:3:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/two:dY_cX:3:lead_out:StopLoss': ('X=0.02', 'external'),
+    'hedge:both/two:dY_cX:3:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both/two:mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both/two:mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both/two:mX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:both/two:mX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/one:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/one:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/one:-:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/one:-:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/one:cX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/one:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/one:cX_cY:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/one:cX_cY:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/one:cX_cY:2:lead_in:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/one:cX_cY:2:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/one:cX_cY:2:lead_out:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/one:cX_cY:2:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/one:cX_cY:3:lead_in:StopLoss': ('external', 'external'),
+    'hedge:both_tp/one:cX_cY:3:lead_in:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both_tp/one:cX_cY:3:lead_out:StopLoss': ('external', 'external'),
+    'hedge:both_tp/one:cX_cY:3:lead_out:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both_tp/one:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/one:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/one:dX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/one:dX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/one:dX:2:flight:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX:2:in_trail:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX:2:lead_in:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX:2:post_answer:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX:2:pre_send:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX_sX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/one:dX_sX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/one:dX_sX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/one:dX_sX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/one:dX_sX:2:flight:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX_sX:2:in_trail:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX_sX:2:lead_in:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX_sX:2:post_answer:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX_sX:2:pre_send:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/one:dX_sX:3:flight:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/one:dX_sX:3:in_trail:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/one:dX_sX:3:lead_in:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/one:dX_sX:3:post_answer:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/one:dX_sX:3:pre_send:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/one:dY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/one:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/one:dY_cX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/one:dY_cX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/one:dY_cX:3:lead_in:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/one:dY_cX:3:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/one:dY_cX:3:lead_out:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/one:dY_cX:3:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/one:mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/one:mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/one:mX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/one:mX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/two:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/two:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/two:-:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/two:-:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/two:cX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/two:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/two:cX_cY:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/two:cX_cY:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/two:cX_cY:2:lead_in:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/two:cX_cY:2:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/two:cX_cY:2:lead_out:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/two:cX_cY:2:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/two:cX_cY:3:lead_in:StopLoss': ('external', 'external'),
+    'hedge:both_tp/two:cX_cY:3:lead_in:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both_tp/two:cX_cY:3:lead_out:StopLoss': ('external', 'external'),
+    'hedge:both_tp/two:cX_cY:3:lead_out:TakeProfit': ('Y=0.02', 'external'),
+    'hedge:both_tp/two:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/two:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/two:dX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/two:dX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/two:dX:2:flight:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX:2:in_trail:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX:2:lead_in:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX:2:post_answer:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX:2:pre_send:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX_sX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/two:dX_sX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/two:dX_sX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/two:dX_sX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/two:dX_sX:2:flight:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX_sX:2:in_trail:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX_sX:2:lead_in:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX_sX:2:post_answer:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX_sX:2:pre_send:StopLoss': ('X=0.04', 'external'),
+    'hedge:both_tp/two:dX_sX:3:flight:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/two:dX_sX:3:in_trail:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/two:dX_sX:3:lead_in:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/two:dX_sX:3:post_answer:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/two:dX_sX:3:pre_send:StopLoss': ('external', 'X=0.04'),
+    'hedge:both_tp/two:dY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/two:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/two:dY_cX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/two:dY_cX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:both_tp/two:dY_cX:3:lead_in:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/two:dY_cX:3:lead_in:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/two:dY_cX:3:lead_out:StopLoss': ('X=0.02', 'external'),
+    'hedge:both_tp/two:dY_cX:3:lead_out:TakeProfit': ('ambiguous', 'Y=0.02'),
+    'hedge:both_tp/two:mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:both_tp/two:mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:both_tp/two:mX:1:in_trail:StopLoss': ('X=0.02', 'X=0.02'),
+    'hedge:both_tp/two:mX:1:in_trail:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:three/one:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:three/one:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:three/one:-:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:three/one:-:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:three/one:-:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'ambiguous'),
+    'hedge:three/one:-:2:in_trail:TakeProfit': ('X=0.04', 'ambiguous'),
+    'hedge:three/one:cZ:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:three/one:cZ:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:three/one:cZ:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:three/one:cZ:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:three/one:cZ:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'ambiguous'),
+    'hedge:three/one:cZ:2:in_trail:TakeProfit': ('X=0.04', 'ambiguous'),
+    'hedge:three/one:cZ:3:lead_in:StopLoss': ('ambiguous', 'X=0.02 Y=0.02'),
+    'hedge:three/one:cZ:3:lead_in:TakeProfit': ('X=0.02 Z=0.02', 'X=0.04'),
+    'hedge:three/one:cZ:3:lead_out:StopLoss': ('ambiguous', 'X=0.02 Y=0.02'),
+    'hedge:three/one:cZ:3:lead_out:TakeProfit': ('X=0.02 Z=0.02', 'X=0.04'),
+    'hedge:three/one:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:three/one:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:three/one:dX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:three/one:dX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:three/one:dX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'ambiguous'),
+    'hedge:three/one:dX:2:in_trail:TakeProfit': ('X=0.04', 'ambiguous'),
+    'hedge:three/one:dX:3:flight:StopLoss': ('X=0.02 Y=0.02 Z=0.02', 'Y=0.02 Z=0.04'),
+    'hedge:three/one:dX:3:in_trail:StopLoss': ('X=0.02 Y=0.02 Z=0.02', 'Y=0.02 Z=0.04'),
+    'hedge:three/one:dX:3:lead_in:StopLoss': ('X=0.02 Y=0.02 Z=0.02', 'Y=0.02 Z=0.04'),
+    'hedge:three/one:dX:3:post_answer:StopLoss': ('X=0.02 Y=0.02 Z=0.02', 'Y=0.02 Z=0.04'),
+    'hedge:three/one:dX:3:pre_send:StopLoss': ('X=0.02 Y=0.02 Z=0.02', 'Y=0.02 Z=0.04'),
+    'hedge:three/one:pZ:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:three/one:pZ:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:three/one:pZ:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:three/one:pZ:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:three/one:pZ:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'ambiguous'),
+    'hedge:three/one:pZ:2:in_trail:TakeProfit': ('X=0.04', 'ambiguous'),
+    'hedge:three/one:pZ:3:flight:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ:3:in_trail:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ:3:lead_in:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ:3:post_answer:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ:3:pre_send:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:three/one:pZ_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:three/one:pZ_cX:1:in_trail:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:three/one:pZ_cX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:three/one:pZ_cX:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'ambiguous'),
+    'hedge:three/one:pZ_cX:2:in_trail:TakeProfit': ('X=0.04', 'ambiguous'),
+    'hedge:three/one:pZ_cX:3:flight:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ_cX:3:in_trail:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ_cX:3:lead_in:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ_cX:3:post_answer:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ_cX:3:pre_send:TakeProfit': ('X=0.02 Z=0.04', 'X=0.06'),
+    'hedge:three/one:pZ_cX:4:lead_in:StopLoss': ('ambiguous', 'Y=0.02 Z=0.02'),
+    'hedge:three/one:pZ_cX:4:lead_in:TakeProfit': ('X=0.04', 'external'),
+    'hedge:three/one:pZ_cX:4:lead_out:StopLoss': ('ambiguous', 'Y=0.02 Z=0.02'),
+    'hedge:three/one:pZ_cX:4:lead_out:TakeProfit': ('X=0.04', 'external'),
+    'hedge:tp_sl/one:-:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/one:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:-:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:-:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/one:cX_cY:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/one:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:cX_cY:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:cX_cY:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/one:cX_cY:2:lead_in:StopLoss': ('Y=0.02', 'Y=0.02'),
+    'hedge:tp_sl/one:cX_cY:2:lead_in:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/one:cX_cY:2:lead_out:StopLoss': ('Y=0.02', 'Y=0.02'),
+    'hedge:tp_sl/one:cX_cY:2:lead_out:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/one:cX_cY:3:lead_in:StopLoss': ('Y=0.02', 'external'),
+    'hedge:tp_sl/one:cX_cY:3:lead_in:TakeProfit': ('external', 'external'),
+    'hedge:tp_sl/one:cX_cY:3:lead_out:StopLoss': ('Y=0.02', 'external'),
+    'hedge:tp_sl/one:cX_cY:3:lead_out:TakeProfit': ('external', 'external'),
+    'hedge:tp_sl/one:dX:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/one:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:dX:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:dX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/one:dY_cX:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/one:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:dY_cX:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:dY_cX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/one:dY_cX:2:flight:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/one:dY_cX:2:in_trail:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/one:dY_cX:2:lead_in:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/one:dY_cX:2:post_answer:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/one:dY_cX:2:pre_send:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/one:dY_cX:3:lead_in:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/one:dY_cX:3:lead_in:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/one:dY_cX:3:lead_out:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/one:dY_cX:3:lead_out:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/one:mX:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/one:mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:mX:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/one:mX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/two:-:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/two:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:-:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:-:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/two:cX_cY:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/two:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:cX_cY:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:cX_cY:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/two:cX_cY:2:lead_in:StopLoss': ('Y=0.02', 'Y=0.02'),
+    'hedge:tp_sl/two:cX_cY:2:lead_in:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/two:cX_cY:2:lead_out:StopLoss': ('Y=0.02', 'Y=0.02'),
+    'hedge:tp_sl/two:cX_cY:2:lead_out:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/two:cX_cY:3:lead_in:StopLoss': ('Y=0.02', 'external'),
+    'hedge:tp_sl/two:cX_cY:3:lead_in:TakeProfit': ('external', 'external'),
+    'hedge:tp_sl/two:cX_cY:3:lead_out:StopLoss': ('Y=0.02', 'external'),
+    'hedge:tp_sl/two:cX_cY:3:lead_out:TakeProfit': ('external', 'external'),
+    'hedge:tp_sl/two:dX:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/two:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:dX:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:dX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/two:dY_cX:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/two:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:dY_cX:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:dY_cX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'hedge:tp_sl/two:dY_cX:2:flight:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/two:dY_cX:2:in_trail:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/two:dY_cX:2:lead_in:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/two:dY_cX:2:post_answer:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/two:dY_cX:2:pre_send:StopLoss': ('Y=0.04', 'external'),
+    'hedge:tp_sl/two:dY_cX:3:lead_in:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/two:dY_cX:3:lead_in:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/two:dY_cX:3:lead_out:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/two:dY_cX:3:lead_out:TakeProfit': ('X=0.02', 'external'),
+    'hedge:tp_sl/two:mX:0:in_trail:StopLoss': ('external', 'external'),
+    'hedge:tp_sl/two:mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:mX:1:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:tp_sl/two:mX:1:in_trail:TakeProfit': ('X=0.02', 'X=0.02'),
+    'net:X:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:cX:1:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:cX:1:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:cX:1:lead_out:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:cX:1:lead_out:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:dX:1:flight:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:dX:1:in_trail:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:dX:1:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:dX:1:post_answer:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:dX:1:pre_send:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:fX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:fX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:fX:1:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:fX:1:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:fX:1:lead_out:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:fX:1:lead_out:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:fX_mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:fX_mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:fX_mX:1:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:fX_mX:1:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:fX_mX:2:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:fX_mX:2:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:uX_nX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:uX_nX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:uX_nX:2:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:uX_nX:2:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:uX_nX:2:lead_out:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:uX_nX:2:lead_out:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:vX_mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:vX_mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:wX_mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:wX_mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:-:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:-:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:cX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:cX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:cX:2:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX:2:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX:2:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX:2:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:cX_cY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:cX_cY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:cX_cY:2:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX_cY:2:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX_cY:2:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX_cY:2:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:cX_cY:3:lead_in:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:XY:cX_cY:3:lead_in:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:XY:cX_cY:3:lead_out:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:XY:cX_cY:3:lead_out:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:XY:cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:cY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:cY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:cY:2:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:cY:2:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:cY:2:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:cY:2:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:dX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:dX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:dX:2:flight:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX:2:post_answer:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX:2:pre_send:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:dX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:dX_cY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:dX_cY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:dX_cY:2:flight:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX_cY:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX_cY:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX_cY:2:post_answer:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX_cY:2:pre_send:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:dX_cY:3:lead_in:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:XY:dX_cY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:dX_cY:3:lead_out:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:XY:dX_cY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:dY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:dY_cX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:dY_cX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:dY_cX:2:flight:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:dY_cX:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:dY_cX:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:dY_cX:2:post_answer:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:dY_cX:2:pre_send:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:dY_cX:3:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:XY:dY_cX:3:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:dY_cX:3:lead_out:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:XY:dY_cX:3:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:fX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:fX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:fX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:fX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:fX:2:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:fX:2:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:fX:2:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:fX:2:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:qX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:qX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:qX_cY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:qX_cY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:qX_cY:3:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:qX_cY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:qX_cY:3:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:qX_cY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:rX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:rX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:rX_cY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:rX_cY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:rX_cY:3:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:rX_cY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:rX_cY:3:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:rX_cY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:tX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:tX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:tX_cY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:tX_cY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:tX_cY:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:tX_cY:2:lead_in:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:tX_cY:2:lead_out:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:tX_cY:2:lead_out:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:XY:tX_cY:3:lead_in:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:XY:tX_cY:3:lead_in:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:XY:tX_cY:3:lead_out:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:XY:tX_cY:3:lead_out:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:XY:tY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:tY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:tY_cX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:tY_cX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:tY_cX:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:tY_cX:2:lead_in:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:tY_cX:2:lead_out:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:tY_cX:2:lead_out:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:XY:tY_cX:3:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:XY:tY_cX:3:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:XY:tY_cX:3:lead_out:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:XY:tY_cX:3:lead_out:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:XY:uX_nX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:uX_nX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:uX_nX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:uX_nX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:uX_nX:3:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:uX_nX:3:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:uX_nX:3:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:uX_nX:3:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:XY:uX_nY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:uX_nY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:uX_nY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:uX_nY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:uX_nY:3:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:uX_nY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:uX_nY:3:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:uX_nY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:XY:vX_mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:vX_mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:vX_mX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:vX_mX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:wX_mY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XY:wX_mY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XY:wX_mY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XY:wX_mY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XYZ:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XYZ:-:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:-:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:-:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:-:2:in_trail:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XYZ:cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XYZ:cX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:cX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:cX:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:cX:2:in_trail:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:cX:3:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:XYZ:cX:3:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:XYZ:cX:3:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:XYZ:cX:3:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:XYZ:cZ:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XYZ:cZ:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XYZ:cZ:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:cZ:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:cZ:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:cZ:2:in_trail:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:cZ:3:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:cZ:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:cZ:3:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:cZ:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XYZ:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XYZ:dX:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:dX:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:dX:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:dX:2:in_trail:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:dX:3:flight:StopLoss': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.004'),
+    'net:XYZ:dX:3:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.004'),
+    'net:XYZ:dX:3:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.004'),
+    'net:XYZ:dX:3:post_answer:StopLoss': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.004'),
+    'net:XYZ:dX:3:pre_send:StopLoss': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.004'),
+    'net:XYZ:mX_cZ:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XYZ:mX_cZ:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XYZ:mX_cZ:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:mX_cZ:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:mX_cZ:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:mX_cZ:2:in_trail:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:mX_cZ:4:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:mX_cZ:4:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:mX_cZ:4:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:mX_cZ:4:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002 Trail-Y=0.002'),
+    'net:XYZ:tY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:XYZ:tY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:XYZ:tY:1:in_trail:StopLoss': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:tY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'ambiguous'),
+    'net:XYZ:tY:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:tY:2:in_trail:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'ambiguous'),
+    'net:XYZ:tY:3:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-X=0.002 Trail-Z=0.004'),
+    'net:XYZ:tY:3:lead_in:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-X=0.002 Trail-Z=0.004'),
+    'net:XYZ:tY:3:lead_out:StopLoss': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-X=0.002 Trail-Z=0.004'),
+    'net:XYZ:tY:3:lead_out:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002 Trail-Z=0.002', 'Trail-X=0.002 Trail-Z=0.004'),
+    'net:YX:-:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:-:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:-:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:-:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:cX:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:cX:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:cX:2:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX:2:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX:2:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX:2:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:cX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:cX_cY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:cX_cY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:cX_cY:2:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX_cY:2:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX_cY:2:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX_cY:2:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:cX_cY:3:lead_in:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:YX:cX_cY:3:lead_in:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:YX:cX_cY:3:lead_out:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:YX:cX_cY:3:lead_out:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:YX:cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:cY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:cY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:cY:2:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:cY:2:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:cY:2:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:cY:2:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:dX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:dX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:dX:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:dX:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:dX:2:flight:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX:2:post_answer:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX:2:pre_send:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:dX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:dX_cY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:dX_cY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:dX_cY:2:flight:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX_cY:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX_cY:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX_cY:2:post_answer:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX_cY:2:pre_send:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:dX_cY:3:lead_in:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:YX:dX_cY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:dX_cY:3:lead_out:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:YX:dX_cY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:dY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:dY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:dY_cX:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:dY_cX:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:dY_cX:2:flight:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:dY_cX:2:in_trail:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:dY_cX:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:dY_cX:2:post_answer:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:dY_cX:2:pre_send:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:dY_cX:3:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:YX:dY_cX:3:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:dY_cX:3:lead_out:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:YX:dY_cX:3:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:fX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:fX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:fX:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:fX:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:fX:2:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:fX:2:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:fX:2:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:fX:2:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:qX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:qX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:qX_cY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:qX_cY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:qX_cY:3:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:qX_cY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:qX_cY:3:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:qX_cY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:rX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:rX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:rX_cY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:rX_cY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:rX_cY:3:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:rX_cY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:rX_cY:3:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:rX_cY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:tX_cY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:tX_cY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:tX_cY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:tX_cY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:tX_cY:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:tX_cY:2:lead_in:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:tX_cY:2:lead_out:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:tX_cY:2:lead_out:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-Y=0.004'),
+    'net:YX:tX_cY:3:lead_in:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:YX:tX_cY:3:lead_in:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:YX:tX_cY:3:lead_out:StopLoss': ('Trail-Y=0.002', 'external'),
+    'net:YX:tX_cY:3:lead_out:TakeProfit': ('Trail-Y=0.002', 'external'),
+    'net:YX:tY_cX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:tY_cX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:tY_cX:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:tY_cX:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:tY_cX:2:lead_in:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:tY_cX:2:lead_in:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:tY_cX:2:lead_out:StopLoss': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:tY_cX:2:lead_out:TakeProfit': ('Trail-X=0.002 Trail-Y=0.002', 'Trail-X=0.004'),
+    'net:YX:tY_cX:3:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:YX:tY_cX:3:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:YX:tY_cX:3:lead_out:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:YX:tY_cX:3:lead_out:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:YX:uX_nX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:uX_nX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:uX_nX:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:uX_nX:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:uX_nX:3:lead_in:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:uX_nX:3:lead_in:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:uX_nX:3:lead_out:StopLoss': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:uX_nX:3:lead_out:TakeProfit': ('ambiguous', 'Trail-Y=0.002'),
+    'net:YX:uX_nY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:uX_nY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:uX_nY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:uX_nY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:uX_nY:3:lead_in:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:uX_nY:3:lead_in:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:uX_nY:3:lead_out:StopLoss': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:uX_nY:3:lead_out:TakeProfit': ('ambiguous', 'Trail-X=0.002'),
+    'net:YX:vX_mX:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:vX_mX:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:vX_mX:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:vX_mX:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:wX_mY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:YX:wX_mY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:YX:wX_mY:1:in_trail:StopLoss': ('Trail-Y=0.002', 'ambiguous'),
+    'net:YX:wX_mY:1:in_trail:TakeProfit': ('Trail-Y=0.002', 'ambiguous'),
+}
+
+#: The cells of :data:`__test_helper_BAND_SIDES` with a row's writing among
+#: their boundaries and different bookings on its two sides: a fire within
+#: the venue clock trail bound before a row's writing came from the row's
+#: stop only if the venue clock trailed, and is ambiguous.
+__test_helper_BAND_WRITING = frozenset({
+    'hedge:both/one:-:0:in_trail:StopLoss',
+    'hedge:both/one:-:0:in_trail:TakeProfit',
+    'hedge:both/one:-:1:in_trail:StopLoss',
+    'hedge:both/one:-:1:in_trail:TakeProfit',
+    'hedge:both/one:cX_cY:0:in_trail:StopLoss',
+    'hedge:both/one:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both/one:cX_cY:1:in_trail:StopLoss',
+    'hedge:both/one:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both/one:dX:0:in_trail:StopLoss',
+    'hedge:both/one:dX:0:in_trail:TakeProfit',
+    'hedge:both/one:dX:1:in_trail:StopLoss',
+    'hedge:both/one:dX:1:in_trail:TakeProfit',
+    'hedge:both/one:dX_sX:0:in_trail:StopLoss',
+    'hedge:both/one:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both/one:dX_sX:1:in_trail:StopLoss',
+    'hedge:both/one:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both/one:dY_cX:0:in_trail:StopLoss',
+    'hedge:both/one:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both/one:dY_cX:1:in_trail:StopLoss',
+    'hedge:both/one:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both/one:mX:0:in_trail:StopLoss',
+    'hedge:both/one:mX:0:in_trail:TakeProfit',
+    'hedge:both/one:mX:1:in_trail:StopLoss',
+    'hedge:both/one:mX:1:in_trail:TakeProfit',
+    'hedge:both/one:vX:0:in_trail:StopLoss',
+    'hedge:both/one:vX:0:in_trail:TakeProfit',
+    'hedge:both/one:vX:1:in_trail:StopLoss',
+    'hedge:both/one:vX:1:in_trail:TakeProfit',
+    'hedge:both/one:vX_mX:0:in_trail:StopLoss',
+    'hedge:both/one:vX_mX:0:in_trail:TakeProfit',
+    'hedge:both/one:vX_mX:1:in_trail:StopLoss',
+    'hedge:both/one:vX_mX:1:in_trail:TakeProfit',
+    'hedge:both/two:-:0:in_trail:StopLoss',
+    'hedge:both/two:-:0:in_trail:TakeProfit',
+    'hedge:both/two:-:1:in_trail:StopLoss',
+    'hedge:both/two:-:1:in_trail:TakeProfit',
+    'hedge:both/two:cX_cY:0:in_trail:StopLoss',
+    'hedge:both/two:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both/two:cX_cY:1:in_trail:StopLoss',
+    'hedge:both/two:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both/two:dX:0:in_trail:StopLoss',
+    'hedge:both/two:dX:0:in_trail:TakeProfit',
+    'hedge:both/two:dX:1:in_trail:StopLoss',
+    'hedge:both/two:dX:1:in_trail:TakeProfit',
+    'hedge:both/two:dX_sX:0:in_trail:StopLoss',
+    'hedge:both/two:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both/two:dX_sX:1:in_trail:StopLoss',
+    'hedge:both/two:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both/two:dY_cX:0:in_trail:StopLoss',
+    'hedge:both/two:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both/two:dY_cX:1:in_trail:StopLoss',
+    'hedge:both/two:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both/two:mX:0:in_trail:StopLoss',
+    'hedge:both/two:mX:0:in_trail:TakeProfit',
+    'hedge:both/two:mX:1:in_trail:StopLoss',
+    'hedge:both/two:mX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:-:0:in_trail:StopLoss',
+    'hedge:both_tp/one:-:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:-:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:cX_cY:0:in_trail:StopLoss',
+    'hedge:both_tp/one:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:dX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX_sX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:dY_cX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:mX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:mX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:mX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:-:0:in_trail:StopLoss',
+    'hedge:both_tp/two:-:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:-:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:cX_cY:0:in_trail:StopLoss',
+    'hedge:both_tp/two:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:dX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX_sX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:dY_cX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:mX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:mX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:mX:1:in_trail:TakeProfit',
+    'hedge:three/one:-:0:in_trail:StopLoss',
+    'hedge:three/one:-:0:in_trail:TakeProfit',
+    'hedge:three/one:-:1:in_trail:StopLoss',
+    'hedge:three/one:-:2:in_trail:StopLoss',
+    'hedge:three/one:-:2:in_trail:TakeProfit',
+    'hedge:three/one:cZ:0:in_trail:StopLoss',
+    'hedge:three/one:cZ:0:in_trail:TakeProfit',
+    'hedge:three/one:cZ:1:in_trail:StopLoss',
+    'hedge:three/one:cZ:2:in_trail:StopLoss',
+    'hedge:three/one:cZ:2:in_trail:TakeProfit',
+    'hedge:three/one:dX:0:in_trail:StopLoss',
+    'hedge:three/one:dX:0:in_trail:TakeProfit',
+    'hedge:three/one:dX:1:in_trail:StopLoss',
+    'hedge:three/one:dX:2:in_trail:StopLoss',
+    'hedge:three/one:dX:2:in_trail:TakeProfit',
+    'hedge:three/one:pZ:0:in_trail:StopLoss',
+    'hedge:three/one:pZ:0:in_trail:TakeProfit',
+    'hedge:three/one:pZ:1:in_trail:StopLoss',
+    'hedge:three/one:pZ:2:in_trail:StopLoss',
+    'hedge:three/one:pZ:2:in_trail:TakeProfit',
+    'hedge:three/one:pZ_cX:0:in_trail:StopLoss',
+    'hedge:three/one:pZ_cX:0:in_trail:TakeProfit',
+    'hedge:three/one:pZ_cX:1:in_trail:StopLoss',
+    'hedge:three/one:pZ_cX:2:in_trail:StopLoss',
+    'hedge:three/one:pZ_cX:2:in_trail:TakeProfit',
+    'hedge:tp_sl/one:-:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:-:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:cX_cY:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:cX_cY:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:dX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:dX:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:dY_cX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:dY_cX:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:mX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:mX:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:-:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:-:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:cX_cY:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:cX_cY:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:dX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:dX:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:dY_cX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:dY_cX:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:mX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:mX:1:in_trail:StopLoss',
+    'net:X:-:0:in_trail:StopLoss',
+    'net:X:-:0:in_trail:TakeProfit',
+    'net:X:cX:0:in_trail:StopLoss',
+    'net:X:cX:0:in_trail:TakeProfit',
+    'net:X:dX:0:in_trail:StopLoss',
+    'net:X:dX:0:in_trail:TakeProfit',
+    'net:X:fX:0:in_trail:StopLoss',
+    'net:X:fX:0:in_trail:TakeProfit',
+    'net:X:fX_mX:0:in_trail:StopLoss',
+    'net:X:fX_mX:0:in_trail:TakeProfit',
+    'net:X:fX_mX:2:in_trail:StopLoss',
+    'net:X:fX_mX:2:in_trail:TakeProfit',
+    'net:X:mX:0:in_trail:StopLoss',
+    'net:X:mX:0:in_trail:TakeProfit',
+    'net:X:uX_nX:0:in_trail:StopLoss',
+    'net:X:uX_nX:0:in_trail:TakeProfit',
+    'net:X:vX_mX:0:in_trail:StopLoss',
+    'net:X:vX_mX:0:in_trail:TakeProfit',
+    'net:X:wX_mX:0:in_trail:StopLoss',
+    'net:X:wX_mX:0:in_trail:TakeProfit',
+    'net:XY:-:0:in_trail:StopLoss',
+    'net:XY:-:0:in_trail:TakeProfit',
+    'net:XY:-:1:in_trail:StopLoss',
+    'net:XY:-:1:in_trail:TakeProfit',
+    'net:XY:cX:0:in_trail:StopLoss',
+    'net:XY:cX:0:in_trail:TakeProfit',
+    'net:XY:cX:1:in_trail:StopLoss',
+    'net:XY:cX:1:in_trail:TakeProfit',
+    'net:XY:cX_cY:0:in_trail:StopLoss',
+    'net:XY:cX_cY:0:in_trail:TakeProfit',
+    'net:XY:cX_cY:1:in_trail:StopLoss',
+    'net:XY:cX_cY:1:in_trail:TakeProfit',
+    'net:XY:cY:0:in_trail:StopLoss',
+    'net:XY:cY:0:in_trail:TakeProfit',
+    'net:XY:cY:1:in_trail:StopLoss',
+    'net:XY:cY:1:in_trail:TakeProfit',
+    'net:XY:dX:0:in_trail:StopLoss',
+    'net:XY:dX:0:in_trail:TakeProfit',
+    'net:XY:dX:1:in_trail:StopLoss',
+    'net:XY:dX:1:in_trail:TakeProfit',
+    'net:XY:dX_cY:0:in_trail:StopLoss',
+    'net:XY:dX_cY:0:in_trail:TakeProfit',
+    'net:XY:dX_cY:1:in_trail:StopLoss',
+    'net:XY:dX_cY:1:in_trail:TakeProfit',
+    'net:XY:dY_cX:0:in_trail:StopLoss',
+    'net:XY:dY_cX:0:in_trail:TakeProfit',
+    'net:XY:dY_cX:1:in_trail:StopLoss',
+    'net:XY:dY_cX:1:in_trail:TakeProfit',
+    'net:XY:fX:0:in_trail:StopLoss',
+    'net:XY:fX:0:in_trail:TakeProfit',
+    'net:XY:fX:1:in_trail:StopLoss',
+    'net:XY:fX:1:in_trail:TakeProfit',
+    'net:XY:qX_cY:0:in_trail:StopLoss',
+    'net:XY:qX_cY:0:in_trail:TakeProfit',
+    'net:XY:qX_cY:1:in_trail:StopLoss',
+    'net:XY:qX_cY:1:in_trail:TakeProfit',
+    'net:XY:rX_cY:0:in_trail:StopLoss',
+    'net:XY:rX_cY:0:in_trail:TakeProfit',
+    'net:XY:rX_cY:1:in_trail:StopLoss',
+    'net:XY:rX_cY:1:in_trail:TakeProfit',
+    'net:XY:tX_cY:0:in_trail:StopLoss',
+    'net:XY:tX_cY:0:in_trail:TakeProfit',
+    'net:XY:tX_cY:1:in_trail:StopLoss',
+    'net:XY:tX_cY:1:in_trail:TakeProfit',
+    'net:XY:tY_cX:0:in_trail:StopLoss',
+    'net:XY:tY_cX:0:in_trail:TakeProfit',
+    'net:XY:tY_cX:1:in_trail:StopLoss',
+    'net:XY:tY_cX:1:in_trail:TakeProfit',
+    'net:XY:uX_nX:0:in_trail:StopLoss',
+    'net:XY:uX_nX:0:in_trail:TakeProfit',
+    'net:XY:uX_nX:1:in_trail:StopLoss',
+    'net:XY:uX_nX:1:in_trail:TakeProfit',
+    'net:XY:uX_nY:0:in_trail:StopLoss',
+    'net:XY:uX_nY:0:in_trail:TakeProfit',
+    'net:XY:uX_nY:1:in_trail:StopLoss',
+    'net:XY:uX_nY:1:in_trail:TakeProfit',
+    'net:XY:vX_mX:0:in_trail:StopLoss',
+    'net:XY:vX_mX:0:in_trail:TakeProfit',
+    'net:XY:vX_mX:1:in_trail:StopLoss',
+    'net:XY:vX_mX:1:in_trail:TakeProfit',
+    'net:XY:wX_mY:0:in_trail:StopLoss',
+    'net:XY:wX_mY:0:in_trail:TakeProfit',
+    'net:XY:wX_mY:1:in_trail:StopLoss',
+    'net:XY:wX_mY:1:in_trail:TakeProfit',
+    'net:XYZ:-:0:in_trail:StopLoss',
+    'net:XYZ:-:0:in_trail:TakeProfit',
+    'net:XYZ:-:1:in_trail:StopLoss',
+    'net:XYZ:-:1:in_trail:TakeProfit',
+    'net:XYZ:-:2:in_trail:StopLoss',
+    'net:XYZ:-:2:in_trail:TakeProfit',
+    'net:XYZ:cX:0:in_trail:StopLoss',
+    'net:XYZ:cX:0:in_trail:TakeProfit',
+    'net:XYZ:cX:1:in_trail:StopLoss',
+    'net:XYZ:cX:1:in_trail:TakeProfit',
+    'net:XYZ:cX:2:in_trail:StopLoss',
+    'net:XYZ:cX:2:in_trail:TakeProfit',
+    'net:XYZ:cZ:0:in_trail:StopLoss',
+    'net:XYZ:cZ:0:in_trail:TakeProfit',
+    'net:XYZ:cZ:1:in_trail:StopLoss',
+    'net:XYZ:cZ:1:in_trail:TakeProfit',
+    'net:XYZ:cZ:2:in_trail:StopLoss',
+    'net:XYZ:cZ:2:in_trail:TakeProfit',
+    'net:XYZ:dX:0:in_trail:StopLoss',
+    'net:XYZ:dX:0:in_trail:TakeProfit',
+    'net:XYZ:dX:1:in_trail:StopLoss',
+    'net:XYZ:dX:1:in_trail:TakeProfit',
+    'net:XYZ:dX:2:in_trail:StopLoss',
+    'net:XYZ:dX:2:in_trail:TakeProfit',
+    'net:XYZ:mX_cZ:0:in_trail:StopLoss',
+    'net:XYZ:mX_cZ:0:in_trail:TakeProfit',
+    'net:XYZ:mX_cZ:1:in_trail:StopLoss',
+    'net:XYZ:mX_cZ:1:in_trail:TakeProfit',
+    'net:XYZ:mX_cZ:2:in_trail:StopLoss',
+    'net:XYZ:mX_cZ:2:in_trail:TakeProfit',
+    'net:XYZ:tY:0:in_trail:StopLoss',
+    'net:XYZ:tY:0:in_trail:TakeProfit',
+    'net:XYZ:tY:1:in_trail:StopLoss',
+    'net:XYZ:tY:1:in_trail:TakeProfit',
+    'net:XYZ:tY:2:in_trail:StopLoss',
+    'net:XYZ:tY:2:in_trail:TakeProfit',
+    'net:YX:-:0:in_trail:StopLoss',
+    'net:YX:-:0:in_trail:TakeProfit',
+    'net:YX:-:1:in_trail:StopLoss',
+    'net:YX:-:1:in_trail:TakeProfit',
+    'net:YX:cX:0:in_trail:StopLoss',
+    'net:YX:cX:0:in_trail:TakeProfit',
+    'net:YX:cX:1:in_trail:StopLoss',
+    'net:YX:cX:1:in_trail:TakeProfit',
+    'net:YX:cX_cY:0:in_trail:StopLoss',
+    'net:YX:cX_cY:0:in_trail:TakeProfit',
+    'net:YX:cX_cY:1:in_trail:StopLoss',
+    'net:YX:cX_cY:1:in_trail:TakeProfit',
+    'net:YX:cY:0:in_trail:StopLoss',
+    'net:YX:cY:0:in_trail:TakeProfit',
+    'net:YX:cY:1:in_trail:StopLoss',
+    'net:YX:cY:1:in_trail:TakeProfit',
+    'net:YX:dX:0:in_trail:StopLoss',
+    'net:YX:dX:0:in_trail:TakeProfit',
+    'net:YX:dX:1:in_trail:StopLoss',
+    'net:YX:dX:1:in_trail:TakeProfit',
+    'net:YX:dX_cY:0:in_trail:StopLoss',
+    'net:YX:dX_cY:0:in_trail:TakeProfit',
+    'net:YX:dX_cY:1:in_trail:StopLoss',
+    'net:YX:dX_cY:1:in_trail:TakeProfit',
+    'net:YX:dY_cX:0:in_trail:StopLoss',
+    'net:YX:dY_cX:0:in_trail:TakeProfit',
+    'net:YX:dY_cX:1:in_trail:StopLoss',
+    'net:YX:dY_cX:1:in_trail:TakeProfit',
+    'net:YX:fX:0:in_trail:StopLoss',
+    'net:YX:fX:0:in_trail:TakeProfit',
+    'net:YX:fX:1:in_trail:StopLoss',
+    'net:YX:fX:1:in_trail:TakeProfit',
+    'net:YX:qX_cY:0:in_trail:StopLoss',
+    'net:YX:qX_cY:0:in_trail:TakeProfit',
+    'net:YX:qX_cY:1:in_trail:StopLoss',
+    'net:YX:qX_cY:1:in_trail:TakeProfit',
+    'net:YX:rX_cY:0:in_trail:StopLoss',
+    'net:YX:rX_cY:0:in_trail:TakeProfit',
+    'net:YX:rX_cY:1:in_trail:StopLoss',
+    'net:YX:rX_cY:1:in_trail:TakeProfit',
+    'net:YX:tX_cY:0:in_trail:StopLoss',
+    'net:YX:tX_cY:0:in_trail:TakeProfit',
+    'net:YX:tX_cY:1:in_trail:StopLoss',
+    'net:YX:tX_cY:1:in_trail:TakeProfit',
+    'net:YX:tY_cX:0:in_trail:StopLoss',
+    'net:YX:tY_cX:0:in_trail:TakeProfit',
+    'net:YX:tY_cX:1:in_trail:StopLoss',
+    'net:YX:tY_cX:1:in_trail:TakeProfit',
+    'net:YX:uX_nX:0:in_trail:StopLoss',
+    'net:YX:uX_nX:0:in_trail:TakeProfit',
+    'net:YX:uX_nX:1:in_trail:StopLoss',
+    'net:YX:uX_nX:1:in_trail:TakeProfit',
+    'net:YX:uX_nY:0:in_trail:StopLoss',
+    'net:YX:uX_nY:0:in_trail:TakeProfit',
+    'net:YX:uX_nY:1:in_trail:StopLoss',
+    'net:YX:uX_nY:1:in_trail:TakeProfit',
+    'net:YX:vX_mX:0:in_trail:StopLoss',
+    'net:YX:vX_mX:0:in_trail:TakeProfit',
+    'net:YX:vX_mX:1:in_trail:StopLoss',
+    'net:YX:vX_mX:1:in_trail:TakeProfit',
+    'net:YX:wX_mY:0:in_trail:StopLoss',
+    'net:YX:wX_mY:0:in_trail:TakeProfit',
+    'net:YX:wX_mY:1:in_trail:StopLoss',
+    'net:YX:wX_mY:1:in_trail:TakeProfit',
+})
+
+#: The cells of :data:`__test_helper_BAND_SIDES` with different bookings on the
+#: two sides where the journal shows every boundary's write answered and the
+#: run's writes cannot have carried the fired field on one side: the side the
+#: fire lies on, ``0`` before the write's step, ``1`` after it.
+__test_helper_BAND_POSSIBLE_SIDE = {
+    'hedge:both/one:cX_cY:2:lead_out:StopLoss': 1,
+    'hedge:both/one:cX_cY:2:lead_out:TakeProfit': 1,
+    'hedge:both/one:cX_cY:3:lead_in:StopLoss': 0,
+    'hedge:both/one:cX_cY:3:lead_in:TakeProfit': 0,
+    'hedge:both/one:cX_cY:3:lead_out:StopLoss': 1,
+    'hedge:both/one:cX_cY:3:lead_out:TakeProfit': 1,
+    'hedge:both/one:dY_cX:3:lead_in:StopLoss': 0,
+    'hedge:both/one:dY_cX:3:lead_out:StopLoss': 1,
+    'hedge:both/one:dY_cX:3:lead_out:TakeProfit': 1,
+    'hedge:both/two:cX_cY:2:lead_out:StopLoss': 1,
+    'hedge:both/two:cX_cY:2:lead_out:TakeProfit': 1,
+    'hedge:both/two:cX_cY:3:lead_in:StopLoss': 0,
+    'hedge:both/two:cX_cY:3:lead_in:TakeProfit': 0,
+    'hedge:both/two:cX_cY:3:lead_out:StopLoss': 1,
+    'hedge:both/two:cX_cY:3:lead_out:TakeProfit': 1,
+    'hedge:both/two:dY_cX:3:lead_in:StopLoss': 0,
+    'hedge:both/two:dY_cX:3:lead_out:StopLoss': 1,
+    'hedge:both/two:dY_cX:3:lead_out:TakeProfit': 1,
+    'hedge:both_tp/one:cX_cY:2:lead_in:StopLoss': 0,
+    'hedge:both_tp/one:cX_cY:2:lead_out:StopLoss': 1,
+    'hedge:both_tp/one:cX_cY:2:lead_out:TakeProfit': 1,
+    'hedge:both_tp/one:cX_cY:3:lead_in:TakeProfit': 0,
+    'hedge:both_tp/one:cX_cY:3:lead_out:TakeProfit': 1,
+    'hedge:both_tp/one:dX:2:flight:StopLoss': 0,
+    'hedge:both_tp/one:dX:2:in_trail:StopLoss': 0,
+    'hedge:both_tp/one:dX:2:lead_in:StopLoss': 0,
+    'hedge:both_tp/one:dX:2:post_answer:StopLoss': 0,
+    'hedge:both_tp/one:dX:2:pre_send:StopLoss': 0,
+    'hedge:both_tp/one:dX_sX:2:flight:StopLoss': 0,
+    'hedge:both_tp/one:dX_sX:2:in_trail:StopLoss': 0,
+    'hedge:both_tp/one:dX_sX:2:lead_in:StopLoss': 0,
+    'hedge:both_tp/one:dX_sX:2:post_answer:StopLoss': 0,
+    'hedge:both_tp/one:dX_sX:2:pre_send:StopLoss': 0,
+    'hedge:both_tp/one:dX_sX:3:flight:StopLoss': 1,
+    'hedge:both_tp/one:dX_sX:3:in_trail:StopLoss': 1,
+    'hedge:both_tp/one:dX_sX:3:lead_in:StopLoss': 1,
+    'hedge:both_tp/one:dX_sX:3:post_answer:StopLoss': 1,
+    'hedge:both_tp/one:dX_sX:3:pre_send:StopLoss': 1,
+    'hedge:both_tp/one:dY_cX:3:lead_in:StopLoss': 0,
+    'hedge:both_tp/one:dY_cX:3:lead_out:StopLoss': 1,
+    'hedge:both_tp/one:dY_cX:3:lead_out:TakeProfit': 1,
+    'hedge:both_tp/two:cX_cY:2:lead_in:StopLoss': 0,
+    'hedge:both_tp/two:cX_cY:2:lead_out:StopLoss': 1,
+    'hedge:both_tp/two:cX_cY:2:lead_out:TakeProfit': 1,
+    'hedge:both_tp/two:cX_cY:3:lead_in:TakeProfit': 0,
+    'hedge:both_tp/two:cX_cY:3:lead_out:TakeProfit': 1,
+    'hedge:both_tp/two:dX:2:flight:StopLoss': 0,
+    'hedge:both_tp/two:dX:2:in_trail:StopLoss': 0,
+    'hedge:both_tp/two:dX:2:lead_in:StopLoss': 0,
+    'hedge:both_tp/two:dX:2:post_answer:StopLoss': 0,
+    'hedge:both_tp/two:dX:2:pre_send:StopLoss': 0,
+    'hedge:both_tp/two:dX_sX:2:flight:StopLoss': 0,
+    'hedge:both_tp/two:dX_sX:2:in_trail:StopLoss': 0,
+    'hedge:both_tp/two:dX_sX:2:lead_in:StopLoss': 0,
+    'hedge:both_tp/two:dX_sX:2:post_answer:StopLoss': 0,
+    'hedge:both_tp/two:dX_sX:2:pre_send:StopLoss': 0,
+    'hedge:both_tp/two:dX_sX:3:flight:StopLoss': 1,
+    'hedge:both_tp/two:dX_sX:3:in_trail:StopLoss': 1,
+    'hedge:both_tp/two:dX_sX:3:lead_in:StopLoss': 1,
+    'hedge:both_tp/two:dX_sX:3:post_answer:StopLoss': 1,
+    'hedge:both_tp/two:dX_sX:3:pre_send:StopLoss': 1,
+    'hedge:both_tp/two:dY_cX:3:lead_in:StopLoss': 0,
+    'hedge:both_tp/two:dY_cX:3:lead_out:StopLoss': 1,
+    'hedge:both_tp/two:dY_cX:3:lead_out:TakeProfit': 1,
+    'hedge:three/one:cZ:3:lead_out:StopLoss': 1,
+    'hedge:three/one:cZ:3:lead_out:TakeProfit': 1,
+    'hedge:three/one:pZ_cX:4:lead_in:TakeProfit': 0,
+    'hedge:three/one:pZ_cX:4:lead_out:StopLoss': 1,
+    'hedge:three/one:pZ_cX:4:lead_out:TakeProfit': 1,
+    'hedge:tp_sl/one:cX_cY:2:lead_in:TakeProfit': 0,
+    'hedge:tp_sl/one:cX_cY:2:lead_out:TakeProfit': 1,
+    'hedge:tp_sl/one:cX_cY:3:lead_in:StopLoss': 0,
+    'hedge:tp_sl/one:cX_cY:3:lead_out:StopLoss': 1,
+    'hedge:tp_sl/one:dY_cX:2:flight:StopLoss': 0,
+    'hedge:tp_sl/one:dY_cX:2:in_trail:StopLoss': 0,
+    'hedge:tp_sl/one:dY_cX:2:lead_in:StopLoss': 0,
+    'hedge:tp_sl/one:dY_cX:2:post_answer:StopLoss': 0,
+    'hedge:tp_sl/one:dY_cX:2:pre_send:StopLoss': 0,
+    'hedge:tp_sl/one:dY_cX:3:lead_in:TakeProfit': 0,
+    'hedge:tp_sl/one:dY_cX:3:lead_out:TakeProfit': 1,
+    'hedge:tp_sl/two:cX_cY:2:lead_in:TakeProfit': 0,
+    'hedge:tp_sl/two:cX_cY:2:lead_out:TakeProfit': 1,
+    'hedge:tp_sl/two:cX_cY:3:lead_in:StopLoss': 0,
+    'hedge:tp_sl/two:cX_cY:3:lead_out:StopLoss': 1,
+    'hedge:tp_sl/two:dY_cX:2:flight:StopLoss': 0,
+    'hedge:tp_sl/two:dY_cX:2:in_trail:StopLoss': 0,
+    'hedge:tp_sl/two:dY_cX:2:lead_in:StopLoss': 0,
+    'hedge:tp_sl/two:dY_cX:2:post_answer:StopLoss': 0,
+    'hedge:tp_sl/two:dY_cX:2:pre_send:StopLoss': 0,
+    'hedge:tp_sl/two:dY_cX:3:lead_in:TakeProfit': 0,
+    'hedge:tp_sl/two:dY_cX:3:lead_out:TakeProfit': 1,
+    'net:X:cX:1:lead_in:StopLoss': 0,
+    'net:X:cX:1:lead_in:TakeProfit': 0,
+    'net:X:cX:1:lead_out:StopLoss': 1,
+    'net:X:cX:1:lead_out:TakeProfit': 1,
+    'net:X:dX:1:flight:StopLoss': 0,
+    'net:X:dX:1:in_trail:StopLoss': 0,
+    'net:X:dX:1:lead_in:StopLoss': 0,
+    'net:X:dX:1:post_answer:StopLoss': 0,
+    'net:X:dX:1:pre_send:StopLoss': 0,
+    'net:X:fX:1:lead_in:StopLoss': 0,
+    'net:X:fX:1:lead_in:TakeProfit': 0,
+    'net:X:fX:1:lead_out:StopLoss': 1,
+    'net:X:fX:1:lead_out:TakeProfit': 1,
+    'net:X:fX_mX:1:lead_in:StopLoss': 0,
+    'net:X:fX_mX:1:lead_in:TakeProfit': 0,
+    'net:X:uX_nX:2:lead_in:StopLoss': 0,
+    'net:X:uX_nX:2:lead_in:TakeProfit': 0,
+    'net:X:uX_nX:2:lead_out:StopLoss': 1,
+    'net:X:uX_nX:2:lead_out:TakeProfit': 1,
+    'net:XY:cX_cY:3:lead_in:StopLoss': 1,
+    'net:XY:cX_cY:3:lead_in:TakeProfit': 1,
+    'net:XY:cX_cY:3:lead_out:StopLoss': 1,
+    'net:XY:cX_cY:3:lead_out:TakeProfit': 1,
+    'net:XY:dX:2:flight:StopLoss': 0,
+    'net:XY:dX:2:in_trail:StopLoss': 0,
+    'net:XY:dX:2:lead_in:StopLoss': 0,
+    'net:XY:dX:2:post_answer:StopLoss': 0,
+    'net:XY:dX:2:pre_send:StopLoss': 0,
+    'net:XY:dX_cY:2:flight:StopLoss': 0,
+    'net:XY:dX_cY:2:in_trail:StopLoss': 0,
+    'net:XY:dX_cY:2:lead_in:StopLoss': 0,
+    'net:XY:dX_cY:2:post_answer:StopLoss': 0,
+    'net:XY:dX_cY:2:pre_send:StopLoss': 0,
+    'net:XY:dX_cY:3:lead_in:StopLoss': 1,
+    'net:XY:dX_cY:3:lead_out:StopLoss': 1,
+    'net:XY:dY_cX:2:flight:StopLoss': 0,
+    'net:XY:dY_cX:2:in_trail:StopLoss': 0,
+    'net:XY:dY_cX:2:lead_in:StopLoss': 0,
+    'net:XY:dY_cX:2:post_answer:StopLoss': 0,
+    'net:XY:dY_cX:2:pre_send:StopLoss': 0,
+    'net:XY:dY_cX:3:lead_in:StopLoss': 1,
+    'net:XY:dY_cX:3:lead_out:StopLoss': 1,
+    'net:XY:tX_cY:2:lead_in:StopLoss': 0,
+    'net:XY:tX_cY:2:lead_in:TakeProfit': 0,
+    'net:XY:tX_cY:3:lead_in:StopLoss': 1,
+    'net:XY:tX_cY:3:lead_in:TakeProfit': 1,
+    'net:XY:tX_cY:3:lead_out:StopLoss': 1,
+    'net:XY:tX_cY:3:lead_out:TakeProfit': 1,
+    'net:XY:tY_cX:2:lead_in:StopLoss': 0,
+    'net:XY:tY_cX:2:lead_in:TakeProfit': 0,
+    'net:XY:tY_cX:3:lead_in:StopLoss': 1,
+    'net:XY:tY_cX:3:lead_in:TakeProfit': 1,
+    'net:XY:tY_cX:3:lead_out:StopLoss': 1,
+    'net:XY:tY_cX:3:lead_out:TakeProfit': 1,
+    'net:XYZ:dX:3:flight:StopLoss': 0,
+    'net:XYZ:dX:3:in_trail:StopLoss': 0,
+    'net:XYZ:dX:3:lead_in:StopLoss': 0,
+    'net:XYZ:dX:3:post_answer:StopLoss': 0,
+    'net:XYZ:dX:3:pre_send:StopLoss': 0,
+    'net:XYZ:tY:3:lead_in:StopLoss': 0,
+    'net:XYZ:tY:3:lead_in:TakeProfit': 0,
+    'net:YX:cX_cY:3:lead_in:StopLoss': 1,
+    'net:YX:cX_cY:3:lead_in:TakeProfit': 1,
+    'net:YX:cX_cY:3:lead_out:StopLoss': 1,
+    'net:YX:cX_cY:3:lead_out:TakeProfit': 1,
+    'net:YX:dX:2:flight:StopLoss': 0,
+    'net:YX:dX:2:in_trail:StopLoss': 0,
+    'net:YX:dX:2:lead_in:StopLoss': 0,
+    'net:YX:dX:2:post_answer:StopLoss': 0,
+    'net:YX:dX:2:pre_send:StopLoss': 0,
+    'net:YX:dX_cY:2:flight:StopLoss': 0,
+    'net:YX:dX_cY:2:in_trail:StopLoss': 0,
+    'net:YX:dX_cY:2:lead_in:StopLoss': 0,
+    'net:YX:dX_cY:2:post_answer:StopLoss': 0,
+    'net:YX:dX_cY:2:pre_send:StopLoss': 0,
+    'net:YX:dX_cY:3:lead_in:StopLoss': 1,
+    'net:YX:dX_cY:3:lead_out:StopLoss': 1,
+    'net:YX:dY_cX:2:flight:StopLoss': 0,
+    'net:YX:dY_cX:2:in_trail:StopLoss': 0,
+    'net:YX:dY_cX:2:lead_in:StopLoss': 0,
+    'net:YX:dY_cX:2:post_answer:StopLoss': 0,
+    'net:YX:dY_cX:2:pre_send:StopLoss': 0,
+    'net:YX:dY_cX:3:lead_in:StopLoss': 1,
+    'net:YX:dY_cX:3:lead_out:StopLoss': 1,
+    'net:YX:tX_cY:2:lead_in:StopLoss': 0,
+    'net:YX:tX_cY:2:lead_in:TakeProfit': 0,
+    'net:YX:tX_cY:3:lead_in:StopLoss': 1,
+    'net:YX:tX_cY:3:lead_in:TakeProfit': 1,
+    'net:YX:tX_cY:3:lead_out:StopLoss': 1,
+    'net:YX:tX_cY:3:lead_out:TakeProfit': 1,
+    'net:YX:tY_cX:2:lead_in:StopLoss': 0,
+    'net:YX:tY_cX:2:lead_in:TakeProfit': 0,
+    'net:YX:tY_cX:3:lead_in:StopLoss': 1,
+    'net:YX:tY_cX:3:lead_in:TakeProfit': 1,
+    'net:YX:tY_cX:3:lead_out:StopLoss': 1,
+    'net:YX:tY_cX:3:lead_out:TakeProfit': 1,
+}
+
+#: The cells of the in-band grid where the committed plugin booked an exit
+#: (or left it ambiguous) for a fire of a field the venue carried for none of
+#: the run's writes, whichever side of a boundary it lies on: every write the
+#: venue may have carried at the venue time of the fire, within the venue
+#: clock bounds, took it off (another exit's write without it, a clear, a
+#: flat or flipped position). Such a fire is no exit's (``'external'``).
+__test_helper_BAND_NOT_CARRIED = frozenset({
+    'hedge:both/one:vX:2:lead_in:StopLoss',
+    'hedge:both/one:vX:2:lead_in:TakeProfit',
+    'hedge:both/one:vX:2:lead_out:StopLoss',
+    'hedge:both/one:vX:2:lead_out:TakeProfit',
+    'hedge:both/one:vX_mX:2:lead_in:StopLoss',
+    'hedge:both/one:vX_mX:2:lead_in:TakeProfit',
+    'hedge:both/one:vX_mX:2:lead_out:StopLoss',
+    'hedge:both/one:vX_mX:2:lead_out:TakeProfit',
+    'hedge:both/one:vX_mX:3:flight:StopLoss',
+    'hedge:both/one:vX_mX:3:flight:TakeProfit',
+    'hedge:both/one:vX_mX:3:in_trail:StopLoss',
+    'hedge:both/one:vX_mX:3:in_trail:TakeProfit',
+    'hedge:both/one:vX_mX:3:lead_in:StopLoss',
+    'hedge:both/one:vX_mX:3:lead_in:TakeProfit',
+    'hedge:both/one:vX_mX:3:lead_out:StopLoss',
+    'hedge:both/one:vX_mX:3:lead_out:TakeProfit',
+    'hedge:both/one:vX_mX:3:post_answer:StopLoss',
+    'hedge:both/one:vX_mX:3:post_answer:TakeProfit',
+    'hedge:both/one:vX_mX:3:pre_send:StopLoss',
+    'hedge:both/one:vX_mX:3:pre_send:TakeProfit',
+    'net:X:vX_mX:1:lead_in:StopLoss',
+    'net:X:vX_mX:1:lead_in:TakeProfit',
+    'net:X:vX_mX:1:lead_out:StopLoss',
+    'net:X:vX_mX:1:lead_out:TakeProfit',
+    'net:X:wX_mX:1:lead_in:StopLoss',
+    'net:X:wX_mX:1:lead_in:TakeProfit',
+    'net:X:wX_mX:1:lead_out:StopLoss',
+    'net:X:wX_mX:1:lead_out:TakeProfit',
+    'net:XY:cX:2:lead_out:StopLoss',
+    'net:XY:cX:2:lead_out:TakeProfit',
+    'net:XY:cX_cY:2:lead_out:StopLoss',
+    'net:XY:cX_cY:2:lead_out:TakeProfit',
+    'net:XY:cX_cY:3:flight:StopLoss',
+    'net:XY:cX_cY:3:flight:TakeProfit',
+    'net:XY:cX_cY:3:in_trail:StopLoss',
+    'net:XY:cX_cY:3:in_trail:TakeProfit',
+    'net:XY:cX_cY:3:post_answer:StopLoss',
+    'net:XY:cX_cY:3:post_answer:TakeProfit',
+    'net:XY:cX_cY:3:pre_send:StopLoss',
+    'net:XY:cX_cY:3:pre_send:TakeProfit',
+    'net:XY:cY:2:lead_out:StopLoss',
+    'net:XY:cY:2:lead_out:TakeProfit',
+    'net:XY:dX:2:lead_out:StopLoss',
+    'net:XY:dX_cY:2:lead_out:StopLoss',
+    'net:XY:dX_cY:3:flight:StopLoss',
+    'net:XY:dX_cY:3:in_trail:StopLoss',
+    'net:XY:dX_cY:3:lead_out:TakeProfit',
+    'net:XY:dX_cY:3:post_answer:StopLoss',
+    'net:XY:dX_cY:3:pre_send:StopLoss',
+    'net:XY:dY_cX:2:lead_out:StopLoss',
+    'net:XY:dY_cX:3:flight:StopLoss',
+    'net:XY:dY_cX:3:in_trail:StopLoss',
+    'net:XY:dY_cX:3:lead_out:TakeProfit',
+    'net:XY:dY_cX:3:post_answer:StopLoss',
+    'net:XY:dY_cX:3:pre_send:StopLoss',
+    'net:XY:fX:2:lead_out:StopLoss',
+    'net:XY:fX:2:lead_out:TakeProfit',
+    'net:XY:qX_cY:3:lead_out:StopLoss',
+    'net:XY:qX_cY:3:lead_out:TakeProfit',
+    'net:XY:rX_cY:3:lead_out:StopLoss',
+    'net:XY:rX_cY:3:lead_out:TakeProfit',
+    'net:XY:tX_cY:2:lead_out:StopLoss',
+    'net:XY:tX_cY:2:lead_out:TakeProfit',
+    'net:XY:tX_cY:3:flight:StopLoss',
+    'net:XY:tX_cY:3:flight:TakeProfit',
+    'net:XY:tX_cY:3:in_trail:StopLoss',
+    'net:XY:tX_cY:3:in_trail:TakeProfit',
+    'net:XY:tX_cY:3:post_answer:StopLoss',
+    'net:XY:tX_cY:3:post_answer:TakeProfit',
+    'net:XY:tX_cY:3:pre_send:StopLoss',
+    'net:XY:tX_cY:3:pre_send:TakeProfit',
+    'net:XY:tY_cX:2:lead_out:StopLoss',
+    'net:XY:tY_cX:2:lead_out:TakeProfit',
+    'net:XY:tY_cX:3:flight:StopLoss',
+    'net:XY:tY_cX:3:flight:TakeProfit',
+    'net:XY:tY_cX:3:in_trail:StopLoss',
+    'net:XY:tY_cX:3:in_trail:TakeProfit',
+    'net:XY:tY_cX:3:post_answer:StopLoss',
+    'net:XY:tY_cX:3:post_answer:TakeProfit',
+    'net:XY:tY_cX:3:pre_send:StopLoss',
+    'net:XY:tY_cX:3:pre_send:TakeProfit',
+    'net:XY:uX_nX:3:lead_out:StopLoss',
+    'net:XY:uX_nX:3:lead_out:TakeProfit',
+    'net:XY:uX_nY:3:lead_out:StopLoss',
+    'net:XY:uX_nY:3:lead_out:TakeProfit',
+    'net:XY:vX_mX:2:lead_in:StopLoss',
+    'net:XY:vX_mX:2:lead_in:TakeProfit',
+    'net:XY:vX_mX:2:lead_out:StopLoss',
+    'net:XY:vX_mX:2:lead_out:TakeProfit',
+    'net:XY:wX_mY:2:lead_in:StopLoss',
+    'net:XY:wX_mY:2:lead_in:TakeProfit',
+    'net:XY:wX_mY:2:lead_out:StopLoss',
+    'net:XY:wX_mY:2:lead_out:TakeProfit',
+    'net:XYZ:cX:3:lead_out:StopLoss',
+    'net:XYZ:cX:3:lead_out:TakeProfit',
+    'net:XYZ:cZ:3:lead_out:StopLoss',
+    'net:XYZ:cZ:3:lead_out:TakeProfit',
+    'net:XYZ:dX:3:lead_out:StopLoss',
+    'net:XYZ:mX_cZ:4:lead_out:StopLoss',
+    'net:XYZ:mX_cZ:4:lead_out:TakeProfit',
+    'net:XYZ:tY:3:lead_out:StopLoss',
+    'net:XYZ:tY:3:lead_out:TakeProfit',
+    'net:YX:cX:2:lead_out:StopLoss',
+    'net:YX:cX:2:lead_out:TakeProfit',
+    'net:YX:cX_cY:2:lead_out:StopLoss',
+    'net:YX:cX_cY:2:lead_out:TakeProfit',
+    'net:YX:cX_cY:3:flight:StopLoss',
+    'net:YX:cX_cY:3:flight:TakeProfit',
+    'net:YX:cX_cY:3:in_trail:StopLoss',
+    'net:YX:cX_cY:3:in_trail:TakeProfit',
+    'net:YX:cX_cY:3:post_answer:StopLoss',
+    'net:YX:cX_cY:3:post_answer:TakeProfit',
+    'net:YX:cX_cY:3:pre_send:StopLoss',
+    'net:YX:cX_cY:3:pre_send:TakeProfit',
+    'net:YX:cY:2:lead_out:StopLoss',
+    'net:YX:cY:2:lead_out:TakeProfit',
+    'net:YX:dX:2:lead_out:StopLoss',
+    'net:YX:dX_cY:2:lead_out:StopLoss',
+    'net:YX:dX_cY:3:flight:StopLoss',
+    'net:YX:dX_cY:3:in_trail:StopLoss',
+    'net:YX:dX_cY:3:lead_out:TakeProfit',
+    'net:YX:dX_cY:3:post_answer:StopLoss',
+    'net:YX:dX_cY:3:pre_send:StopLoss',
+    'net:YX:dY_cX:2:lead_out:StopLoss',
+    'net:YX:dY_cX:3:flight:StopLoss',
+    'net:YX:dY_cX:3:in_trail:StopLoss',
+    'net:YX:dY_cX:3:lead_out:TakeProfit',
+    'net:YX:dY_cX:3:post_answer:StopLoss',
+    'net:YX:dY_cX:3:pre_send:StopLoss',
+    'net:YX:fX:2:lead_out:StopLoss',
+    'net:YX:fX:2:lead_out:TakeProfit',
+    'net:YX:qX_cY:3:lead_out:StopLoss',
+    'net:YX:qX_cY:3:lead_out:TakeProfit',
+    'net:YX:rX_cY:3:lead_out:StopLoss',
+    'net:YX:rX_cY:3:lead_out:TakeProfit',
+    'net:YX:tX_cY:2:lead_out:StopLoss',
+    'net:YX:tX_cY:2:lead_out:TakeProfit',
+    'net:YX:tX_cY:3:flight:StopLoss',
+    'net:YX:tX_cY:3:flight:TakeProfit',
+    'net:YX:tX_cY:3:in_trail:StopLoss',
+    'net:YX:tX_cY:3:in_trail:TakeProfit',
+    'net:YX:tX_cY:3:post_answer:StopLoss',
+    'net:YX:tX_cY:3:post_answer:TakeProfit',
+    'net:YX:tX_cY:3:pre_send:StopLoss',
+    'net:YX:tX_cY:3:pre_send:TakeProfit',
+    'net:YX:tY_cX:2:lead_out:StopLoss',
+    'net:YX:tY_cX:2:lead_out:TakeProfit',
+    'net:YX:tY_cX:3:flight:StopLoss',
+    'net:YX:tY_cX:3:flight:TakeProfit',
+    'net:YX:tY_cX:3:in_trail:StopLoss',
+    'net:YX:tY_cX:3:in_trail:TakeProfit',
+    'net:YX:tY_cX:3:post_answer:StopLoss',
+    'net:YX:tY_cX:3:post_answer:TakeProfit',
+    'net:YX:tY_cX:3:pre_send:StopLoss',
+    'net:YX:tY_cX:3:pre_send:TakeProfit',
+    'net:YX:uX_nX:3:lead_out:StopLoss',
+    'net:YX:uX_nX:3:lead_out:TakeProfit',
+    'net:YX:uX_nY:3:lead_out:StopLoss',
+    'net:YX:uX_nY:3:lead_out:TakeProfit',
+    'net:YX:vX_mX:2:lead_in:StopLoss',
+    'net:YX:vX_mX:2:lead_in:TakeProfit',
+    'net:YX:vX_mX:2:lead_out:StopLoss',
+    'net:YX:vX_mX:2:lead_out:TakeProfit',
+    'net:YX:wX_mY:2:lead_in:StopLoss',
+    'net:YX:wX_mY:2:lead_in:TakeProfit',
+    'net:YX:wX_mY:2:lead_out:StopLoss',
+    'net:YX:wX_mY:2:lead_out:TakeProfit',
+})
+
+#: The cells of the in-band grid delivered immediately before the write
+#: their boundary belongs to left (or was journalled): the venue reported the
+#: execution before it can have taken that write, so it lies before the
+#: boundary, and the working tree books what the committed plugin booked
+#: then (:data:`__test_helper_BAND_HEAD`).
+__test_helper_BAND_DELIVERED_BEFORE_THE_WRITE = frozenset({
+    'hedge:both/one:-:0:in_trail:StopLoss',
+    'hedge:both/one:-:0:in_trail:TakeProfit',
+    'hedge:both/one:-:1:in_trail:StopLoss',
+    'hedge:both/one:-:1:in_trail:TakeProfit',
+    'hedge:both/one:cX_cY:0:in_trail:StopLoss',
+    'hedge:both/one:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both/one:cX_cY:1:in_trail:StopLoss',
+    'hedge:both/one:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both/one:dX:0:in_trail:StopLoss',
+    'hedge:both/one:dX:0:in_trail:TakeProfit',
+    'hedge:both/one:dX:1:in_trail:StopLoss',
+    'hedge:both/one:dX:1:in_trail:TakeProfit',
+    'hedge:both/one:dX:2:in_trail:StopLoss',
+    'hedge:both/one:dX_sX:0:in_trail:StopLoss',
+    'hedge:both/one:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both/one:dX_sX:1:in_trail:StopLoss',
+    'hedge:both/one:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both/one:dX_sX:2:in_trail:StopLoss',
+    'hedge:both/one:dX_sX:3:in_trail:StopLoss',
+    'hedge:both/one:dY_cX:0:in_trail:StopLoss',
+    'hedge:both/one:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both/one:dY_cX:1:in_trail:StopLoss',
+    'hedge:both/one:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both/one:dY_cX:2:in_trail:StopLoss',
+    'hedge:both/one:mX:0:in_trail:StopLoss',
+    'hedge:both/one:mX:0:in_trail:TakeProfit',
+    'hedge:both/one:mX:1:in_trail:StopLoss',
+    'hedge:both/one:mX:1:in_trail:TakeProfit',
+    'hedge:both/one:vX:0:in_trail:StopLoss',
+    'hedge:both/one:vX:0:in_trail:TakeProfit',
+    'hedge:both/one:vX:1:in_trail:StopLoss',
+    'hedge:both/one:vX:1:in_trail:TakeProfit',
+    'hedge:both/one:vX_mX:0:in_trail:StopLoss',
+    'hedge:both/one:vX_mX:0:in_trail:TakeProfit',
+    'hedge:both/one:vX_mX:1:in_trail:StopLoss',
+    'hedge:both/one:vX_mX:1:in_trail:TakeProfit',
+    'hedge:both/two:-:0:in_trail:StopLoss',
+    'hedge:both/two:-:0:in_trail:TakeProfit',
+    'hedge:both/two:-:1:in_trail:StopLoss',
+    'hedge:both/two:-:1:in_trail:TakeProfit',
+    'hedge:both/two:cX_cY:0:in_trail:StopLoss',
+    'hedge:both/two:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both/two:cX_cY:1:in_trail:StopLoss',
+    'hedge:both/two:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both/two:dX:0:in_trail:StopLoss',
+    'hedge:both/two:dX:0:in_trail:TakeProfit',
+    'hedge:both/two:dX:1:in_trail:StopLoss',
+    'hedge:both/two:dX:1:in_trail:TakeProfit',
+    'hedge:both/two:dX:2:in_trail:StopLoss',
+    'hedge:both/two:dX_sX:0:in_trail:StopLoss',
+    'hedge:both/two:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both/two:dX_sX:1:in_trail:StopLoss',
+    'hedge:both/two:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both/two:dX_sX:2:in_trail:StopLoss',
+    'hedge:both/two:dX_sX:3:in_trail:StopLoss',
+    'hedge:both/two:dY_cX:0:in_trail:StopLoss',
+    'hedge:both/two:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both/two:dY_cX:1:in_trail:StopLoss',
+    'hedge:both/two:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both/two:dY_cX:2:in_trail:StopLoss',
+    'hedge:both/two:mX:0:in_trail:StopLoss',
+    'hedge:both/two:mX:0:in_trail:TakeProfit',
+    'hedge:both/two:mX:1:in_trail:StopLoss',
+    'hedge:both/two:mX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:-:0:in_trail:StopLoss',
+    'hedge:both_tp/one:-:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:-:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:cX_cY:0:in_trail:StopLoss',
+    'hedge:both_tp/one:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:dX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX_sX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:dX_sX:3:in_trail:StopLoss',
+    'hedge:both_tp/one:dY_cX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both_tp/one:mX:0:in_trail:StopLoss',
+    'hedge:both_tp/one:mX:0:in_trail:TakeProfit',
+    'hedge:both_tp/one:mX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:-:0:in_trail:StopLoss',
+    'hedge:both_tp/two:-:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:-:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:cX_cY:0:in_trail:StopLoss',
+    'hedge:both_tp/two:cX_cY:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:cX_cY:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:dX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX_sX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:dX_sX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX_sX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:dX_sX:3:in_trail:StopLoss',
+    'hedge:both_tp/two:dY_cX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:dY_cX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:dY_cX:1:in_trail:TakeProfit',
+    'hedge:both_tp/two:mX:0:in_trail:StopLoss',
+    'hedge:both_tp/two:mX:0:in_trail:TakeProfit',
+    'hedge:both_tp/two:mX:1:in_trail:TakeProfit',
+    'hedge:three/one:-:0:in_trail:StopLoss',
+    'hedge:three/one:-:0:in_trail:TakeProfit',
+    'hedge:three/one:-:1:in_trail:StopLoss',
+    'hedge:three/one:-:2:in_trail:StopLoss',
+    'hedge:three/one:-:2:in_trail:TakeProfit',
+    'hedge:three/one:cZ:0:in_trail:StopLoss',
+    'hedge:three/one:cZ:0:in_trail:TakeProfit',
+    'hedge:three/one:cZ:1:in_trail:StopLoss',
+    'hedge:three/one:cZ:2:in_trail:StopLoss',
+    'hedge:three/one:cZ:2:in_trail:TakeProfit',
+    'hedge:three/one:dX:0:in_trail:StopLoss',
+    'hedge:three/one:dX:0:in_trail:TakeProfit',
+    'hedge:three/one:dX:1:in_trail:StopLoss',
+    'hedge:three/one:dX:2:in_trail:StopLoss',
+    'hedge:three/one:dX:2:in_trail:TakeProfit',
+    'hedge:three/one:dX:3:in_trail:StopLoss',
+    'hedge:three/one:pZ:0:in_trail:StopLoss',
+    'hedge:three/one:pZ:0:in_trail:TakeProfit',
+    'hedge:three/one:pZ:1:in_trail:StopLoss',
+    'hedge:three/one:pZ:2:in_trail:StopLoss',
+    'hedge:three/one:pZ:2:in_trail:TakeProfit',
+    'hedge:three/one:pZ:3:in_trail:TakeProfit',
+    'hedge:three/one:pZ_cX:0:in_trail:StopLoss',
+    'hedge:three/one:pZ_cX:0:in_trail:TakeProfit',
+    'hedge:three/one:pZ_cX:1:in_trail:StopLoss',
+    'hedge:three/one:pZ_cX:2:in_trail:StopLoss',
+    'hedge:three/one:pZ_cX:2:in_trail:TakeProfit',
+    'hedge:three/one:pZ_cX:3:in_trail:TakeProfit',
+    'hedge:tp_sl/one:-:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:-:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:cX_cY:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:cX_cY:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:dX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:dX:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:dY_cX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:dY_cX:1:in_trail:StopLoss',
+    'hedge:tp_sl/one:mX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/one:mX:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:-:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:-:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:cX_cY:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:cX_cY:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:dX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:dX:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:dY_cX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:dY_cX:1:in_trail:StopLoss',
+    'hedge:tp_sl/two:mX:0:in_trail:TakeProfit',
+    'hedge:tp_sl/two:mX:1:in_trail:StopLoss',
+    'net:X:-:0:in_trail:StopLoss',
+    'net:X:-:0:in_trail:TakeProfit',
+    'net:X:cX:0:in_trail:StopLoss',
+    'net:X:cX:0:in_trail:TakeProfit',
+    'net:X:dX:0:in_trail:StopLoss',
+    'net:X:dX:0:in_trail:TakeProfit',
+    'net:X:fX:0:in_trail:StopLoss',
+    'net:X:fX:0:in_trail:TakeProfit',
+    'net:X:fX_mX:0:in_trail:StopLoss',
+    'net:X:fX_mX:0:in_trail:TakeProfit',
+    'net:X:fX_mX:2:in_trail:StopLoss',
+    'net:X:fX_mX:2:in_trail:TakeProfit',
+    'net:X:mX:0:in_trail:StopLoss',
+    'net:X:mX:0:in_trail:TakeProfit',
+    'net:X:uX_nX:0:in_trail:StopLoss',
+    'net:X:uX_nX:0:in_trail:TakeProfit',
+    'net:X:vX_mX:0:in_trail:StopLoss',
+    'net:X:vX_mX:0:in_trail:TakeProfit',
+    'net:X:wX_mX:0:in_trail:StopLoss',
+    'net:X:wX_mX:0:in_trail:TakeProfit',
+    'net:XY:-:0:in_trail:StopLoss',
+    'net:XY:-:0:in_trail:TakeProfit',
+    'net:XY:-:1:in_trail:StopLoss',
+    'net:XY:-:1:in_trail:TakeProfit',
+    'net:XY:cX:0:in_trail:StopLoss',
+    'net:XY:cX:0:in_trail:TakeProfit',
+    'net:XY:cX:1:in_trail:StopLoss',
+    'net:XY:cX:1:in_trail:TakeProfit',
+    'net:XY:cX_cY:0:in_trail:StopLoss',
+    'net:XY:cX_cY:0:in_trail:TakeProfit',
+    'net:XY:cX_cY:1:in_trail:StopLoss',
+    'net:XY:cX_cY:1:in_trail:TakeProfit',
+    'net:XY:cY:0:in_trail:StopLoss',
+    'net:XY:cY:0:in_trail:TakeProfit',
+    'net:XY:cY:1:in_trail:StopLoss',
+    'net:XY:cY:1:in_trail:TakeProfit',
+    'net:XY:dX:0:in_trail:StopLoss',
+    'net:XY:dX:0:in_trail:TakeProfit',
+    'net:XY:dX:1:in_trail:StopLoss',
+    'net:XY:dX:1:in_trail:TakeProfit',
+    'net:XY:dX_cY:0:in_trail:StopLoss',
+    'net:XY:dX_cY:0:in_trail:TakeProfit',
+    'net:XY:dX_cY:1:in_trail:StopLoss',
+    'net:XY:dX_cY:1:in_trail:TakeProfit',
+    'net:XY:dY_cX:0:in_trail:StopLoss',
+    'net:XY:dY_cX:0:in_trail:TakeProfit',
+    'net:XY:dY_cX:1:in_trail:StopLoss',
+    'net:XY:dY_cX:1:in_trail:TakeProfit',
+    'net:XY:fX:0:in_trail:StopLoss',
+    'net:XY:fX:0:in_trail:TakeProfit',
+    'net:XY:fX:1:in_trail:StopLoss',
+    'net:XY:fX:1:in_trail:TakeProfit',
+    'net:XY:qX_cY:0:in_trail:StopLoss',
+    'net:XY:qX_cY:0:in_trail:TakeProfit',
+    'net:XY:qX_cY:1:in_trail:StopLoss',
+    'net:XY:qX_cY:1:in_trail:TakeProfit',
+    'net:XY:rX_cY:0:in_trail:StopLoss',
+    'net:XY:rX_cY:0:in_trail:TakeProfit',
+    'net:XY:rX_cY:1:in_trail:StopLoss',
+    'net:XY:rX_cY:1:in_trail:TakeProfit',
+    'net:XY:tX_cY:0:in_trail:StopLoss',
+    'net:XY:tX_cY:0:in_trail:TakeProfit',
+    'net:XY:tX_cY:1:in_trail:StopLoss',
+    'net:XY:tX_cY:1:in_trail:TakeProfit',
+    'net:XY:tY_cX:0:in_trail:StopLoss',
+    'net:XY:tY_cX:0:in_trail:TakeProfit',
+    'net:XY:tY_cX:1:in_trail:StopLoss',
+    'net:XY:tY_cX:1:in_trail:TakeProfit',
+    'net:XY:uX_nX:0:in_trail:StopLoss',
+    'net:XY:uX_nX:0:in_trail:TakeProfit',
+    'net:XY:uX_nX:1:in_trail:StopLoss',
+    'net:XY:uX_nX:1:in_trail:TakeProfit',
+    'net:XY:uX_nY:0:in_trail:StopLoss',
+    'net:XY:uX_nY:0:in_trail:TakeProfit',
+    'net:XY:uX_nY:1:in_trail:StopLoss',
+    'net:XY:uX_nY:1:in_trail:TakeProfit',
+    'net:XY:vX_mX:0:in_trail:StopLoss',
+    'net:XY:vX_mX:0:in_trail:TakeProfit',
+    'net:XY:vX_mX:1:in_trail:StopLoss',
+    'net:XY:vX_mX:1:in_trail:TakeProfit',
+    'net:XY:wX_mY:0:in_trail:StopLoss',
+    'net:XY:wX_mY:0:in_trail:TakeProfit',
+    'net:XY:wX_mY:1:in_trail:StopLoss',
+    'net:XY:wX_mY:1:in_trail:TakeProfit',
+    'net:XYZ:-:0:in_trail:StopLoss',
+    'net:XYZ:-:0:in_trail:TakeProfit',
+    'net:XYZ:-:1:in_trail:StopLoss',
+    'net:XYZ:-:1:in_trail:TakeProfit',
+    'net:XYZ:-:2:in_trail:StopLoss',
+    'net:XYZ:-:2:in_trail:TakeProfit',
+    'net:XYZ:cX:0:in_trail:StopLoss',
+    'net:XYZ:cX:0:in_trail:TakeProfit',
+    'net:XYZ:cX:1:in_trail:StopLoss',
+    'net:XYZ:cX:1:in_trail:TakeProfit',
+    'net:XYZ:cX:2:in_trail:StopLoss',
+    'net:XYZ:cX:2:in_trail:TakeProfit',
+    'net:XYZ:cZ:0:in_trail:StopLoss',
+    'net:XYZ:cZ:0:in_trail:TakeProfit',
+    'net:XYZ:cZ:1:in_trail:StopLoss',
+    'net:XYZ:cZ:1:in_trail:TakeProfit',
+    'net:XYZ:cZ:2:in_trail:StopLoss',
+    'net:XYZ:cZ:2:in_trail:TakeProfit',
+    'net:XYZ:dX:0:in_trail:StopLoss',
+    'net:XYZ:dX:0:in_trail:TakeProfit',
+    'net:XYZ:dX:1:in_trail:StopLoss',
+    'net:XYZ:dX:1:in_trail:TakeProfit',
+    'net:XYZ:dX:2:in_trail:StopLoss',
+    'net:XYZ:dX:2:in_trail:TakeProfit',
+    'net:XYZ:mX_cZ:0:in_trail:StopLoss',
+    'net:XYZ:mX_cZ:0:in_trail:TakeProfit',
+    'net:XYZ:mX_cZ:1:in_trail:StopLoss',
+    'net:XYZ:mX_cZ:1:in_trail:TakeProfit',
+    'net:XYZ:mX_cZ:2:in_trail:StopLoss',
+    'net:XYZ:mX_cZ:2:in_trail:TakeProfit',
+    'net:XYZ:tY:0:in_trail:StopLoss',
+    'net:XYZ:tY:0:in_trail:TakeProfit',
+    'net:XYZ:tY:1:in_trail:StopLoss',
+    'net:XYZ:tY:1:in_trail:TakeProfit',
+    'net:XYZ:tY:2:in_trail:StopLoss',
+    'net:XYZ:tY:2:in_trail:TakeProfit',
+    'net:YX:-:0:in_trail:StopLoss',
+    'net:YX:-:0:in_trail:TakeProfit',
+    'net:YX:-:1:in_trail:StopLoss',
+    'net:YX:-:1:in_trail:TakeProfit',
+    'net:YX:cX:0:in_trail:StopLoss',
+    'net:YX:cX:0:in_trail:TakeProfit',
+    'net:YX:cX:1:in_trail:StopLoss',
+    'net:YX:cX:1:in_trail:TakeProfit',
+    'net:YX:cX_cY:0:in_trail:StopLoss',
+    'net:YX:cX_cY:0:in_trail:TakeProfit',
+    'net:YX:cX_cY:1:in_trail:StopLoss',
+    'net:YX:cX_cY:1:in_trail:TakeProfit',
+    'net:YX:cY:0:in_trail:StopLoss',
+    'net:YX:cY:0:in_trail:TakeProfit',
+    'net:YX:cY:1:in_trail:StopLoss',
+    'net:YX:cY:1:in_trail:TakeProfit',
+    'net:YX:dX:0:in_trail:StopLoss',
+    'net:YX:dX:0:in_trail:TakeProfit',
+    'net:YX:dX:1:in_trail:StopLoss',
+    'net:YX:dX:1:in_trail:TakeProfit',
+    'net:YX:dX_cY:0:in_trail:StopLoss',
+    'net:YX:dX_cY:0:in_trail:TakeProfit',
+    'net:YX:dX_cY:1:in_trail:StopLoss',
+    'net:YX:dX_cY:1:in_trail:TakeProfit',
+    'net:YX:dY_cX:0:in_trail:StopLoss',
+    'net:YX:dY_cX:0:in_trail:TakeProfit',
+    'net:YX:dY_cX:1:in_trail:StopLoss',
+    'net:YX:dY_cX:1:in_trail:TakeProfit',
+    'net:YX:fX:0:in_trail:StopLoss',
+    'net:YX:fX:0:in_trail:TakeProfit',
+    'net:YX:fX:1:in_trail:StopLoss',
+    'net:YX:fX:1:in_trail:TakeProfit',
+    'net:YX:qX_cY:0:in_trail:StopLoss',
+    'net:YX:qX_cY:0:in_trail:TakeProfit',
+    'net:YX:qX_cY:1:in_trail:StopLoss',
+    'net:YX:qX_cY:1:in_trail:TakeProfit',
+    'net:YX:rX_cY:0:in_trail:StopLoss',
+    'net:YX:rX_cY:0:in_trail:TakeProfit',
+    'net:YX:rX_cY:1:in_trail:StopLoss',
+    'net:YX:rX_cY:1:in_trail:TakeProfit',
+    'net:YX:tX_cY:0:in_trail:StopLoss',
+    'net:YX:tX_cY:0:in_trail:TakeProfit',
+    'net:YX:tX_cY:1:in_trail:StopLoss',
+    'net:YX:tX_cY:1:in_trail:TakeProfit',
+    'net:YX:tY_cX:0:in_trail:StopLoss',
+    'net:YX:tY_cX:0:in_trail:TakeProfit',
+    'net:YX:tY_cX:1:in_trail:StopLoss',
+    'net:YX:tY_cX:1:in_trail:TakeProfit',
+    'net:YX:uX_nX:0:in_trail:StopLoss',
+    'net:YX:uX_nX:0:in_trail:TakeProfit',
+    'net:YX:uX_nX:1:in_trail:StopLoss',
+    'net:YX:uX_nX:1:in_trail:TakeProfit',
+    'net:YX:uX_nY:0:in_trail:StopLoss',
+    'net:YX:uX_nY:0:in_trail:TakeProfit',
+    'net:YX:uX_nY:1:in_trail:StopLoss',
+    'net:YX:uX_nY:1:in_trail:TakeProfit',
+    'net:YX:vX_mX:0:in_trail:StopLoss',
+    'net:YX:vX_mX:0:in_trail:TakeProfit',
+    'net:YX:vX_mX:1:in_trail:StopLoss',
+    'net:YX:vX_mX:1:in_trail:TakeProfit',
+    'net:YX:wX_mY:0:in_trail:StopLoss',
+    'net:YX:wX_mY:0:in_trail:TakeProfit',
+    'net:YX:wX_mY:1:in_trail:StopLoss',
+    'net:YX:wX_mY:1:in_trail:TakeProfit',
+})
+
+#: The cells of the in-band grid delivered immediately while the write
+#: changing the fired field's declaration was in flight: its outcome is not
+#: known yet, so neither side is impossible, and the fire is ambiguous.
+__test_helper_BAND_DELIVERED_IN_FLIGHT = frozenset({
+    'hedge:both_tp/one:dX:2:flight:StopLoss',
+    'hedge:both_tp/one:dX:2:pre_send:StopLoss',
+    'hedge:both_tp/one:dX_sX:2:flight:StopLoss',
+    'hedge:both_tp/one:dX_sX:2:pre_send:StopLoss',
+    'hedge:both_tp/one:dX_sX:3:flight:StopLoss',
+    'hedge:both_tp/one:dX_sX:3:pre_send:StopLoss',
+    'hedge:both_tp/two:dX:2:flight:StopLoss',
+    'hedge:both_tp/two:dX:2:pre_send:StopLoss',
+    'hedge:both_tp/two:dX_sX:2:flight:StopLoss',
+    'hedge:both_tp/two:dX_sX:2:pre_send:StopLoss',
+    'hedge:both_tp/two:dX_sX:3:flight:StopLoss',
+    'hedge:both_tp/two:dX_sX:3:pre_send:StopLoss',
+    'hedge:tp_sl/one:dY_cX:2:flight:StopLoss',
+    'hedge:tp_sl/one:dY_cX:2:pre_send:StopLoss',
+    'hedge:tp_sl/two:dY_cX:2:flight:StopLoss',
+    'hedge:tp_sl/two:dY_cX:2:pre_send:StopLoss',
+    'net:X:dX:1:flight:StopLoss',
+    'net:X:dX:1:pre_send:StopLoss',
+    'net:XY:dX:2:flight:StopLoss',
+    'net:XY:dX:2:pre_send:StopLoss',
+    'net:XY:dX_cY:2:flight:StopLoss',
+    'net:XY:dX_cY:2:pre_send:StopLoss',
+    'net:XY:dY_cX:2:flight:StopLoss',
+    'net:XY:dY_cX:2:pre_send:StopLoss',
+    'net:XYZ:dX:3:flight:StopLoss',
+    'net:XYZ:dX:3:pre_send:StopLoss',
+    'net:YX:dX:2:flight:StopLoss',
+    'net:YX:dX:2:pre_send:StopLoss',
+    'net:YX:dX_cY:2:flight:StopLoss',
+    'net:YX:dX_cY:2:pre_send:StopLoss',
+    'net:YX:dY_cX:2:flight:StopLoss',
+    'net:YX:dY_cX:2:pre_send:StopLoss',
+})
+
+#: The cells of the in-band grid delivered immediately before the run's
+#: write that re-attached an exit after the venue proved the position bare (a
+#: flat or flipped view): the venue reported the execution before that write
+#: left, and carried none of the run's fields by then. No exit's
+#: (``'external'``), where the committed plugin booked the rows the view did
+#: not release.
+__test_helper_BAND_DELIVERED_BEFORE_THE_REATTACH = frozenset({
+    'net:X:vX_mX:2:in_trail:StopLoss',
+    'net:X:vX_mX:2:in_trail:TakeProfit',
+    'net:X:wX_mX:2:in_trail:StopLoss',
+    'net:X:wX_mX:2:in_trail:TakeProfit',
+    'net:XY:vX_mX:3:in_trail:StopLoss',
+    'net:XY:vX_mX:3:in_trail:TakeProfit',
+    'net:XY:wX_mY:3:in_trail:StopLoss',
+    'net:XY:wX_mY:3:in_trail:TakeProfit',
+    'net:YX:vX_mX:3:in_trail:StopLoss',
+    'net:YX:vX_mX:3:in_trail:TakeProfit',
+    'net:YX:wX_mY:3:in_trail:StopLoss',
+    'net:YX:wX_mY:3:in_trail:TakeProfit',
+})
+
+
+@pytest.mark.parametrize('delivery', ['immediate', 'late', 'adoption'])
+@pytest.mark.parametrize('sequence', __test_helper_band_sequences())
+def __test_bybit_stop_fires_around_each_write_are_booked_as_the_committed_plugin_did_on_execution__(
+        tmp_path, monkeypatch, sequence, delivery):
+    """Around every write, a fire is booked as the committed plugin booked it when it executed.
+
+    The in-band grid of :func:`__test_helper_band_run`: two and three
+    netting trail exits, one alone, hedge exits of fixed and of changing
+    fields, of one entry and of two, and three hedge exits, with fires
+    stamped within the venue clock bounds of every write, delivered
+    immediately, late or by restart adoption. Outside the venue clock bound
+    of every membership boundary the verdict is the committed plugin's when
+    it judged the fire the moment it executed (:data:`__test_helper_BAND_HEAD`).
+    Within one (:data:`__test_helper_BAND_SIDES`) it is the committed
+    plugin's booking on both sides when they agree; otherwise ambiguous
+    before a row's writing (:data:`__test_helper_BAND_WRITING`), the booking
+    of the one side the run's writes can have carried the field on
+    (:data:`__test_helper_BAND_POSSIBLE_SIDE`), else ambiguous. A fire of a
+    field the run carried on no side is no exit's
+    (:data:`__test_helper_BAND_NOT_CARRIED`). Delivered immediately, a fire
+    reported before the boundary's write left lies before it
+    (:data:`__test_helper_BAND_DELIVERED_BEFORE_THE_WRITE`,
+    :data:`__test_helper_BAND_DELIVERED_BEFORE_THE_REATTACH`), and one
+    reported while that write is in flight is ambiguous
+    (:data:`__test_helper_BAND_DELIVERED_IN_FLIGHT`).
+    """
+    with monkeypatch.context() as dry:
+        timings = __test_helper_band_run(tmp_path, dry, sequence, 'dry')
+    verdicts = __test_helper_band_run(tmp_path, monkeypatch, sequence, delivery, timings)
+    mode, config, ops = sequence.split(':')
+    prefix = f"{mode}:{config}:{ops or '-'}:"
+    expected = {}
+    for cell, booked in __test_helper_BAND_HEAD.items():
+        if not cell.startswith(prefix):
+            continue
+        before, after = __test_helper_BAND_SIDES.get(cell, (booked, booked))
+        if delivery == 'immediate' and cell in __test_helper_BAND_DELIVERED_BEFORE_THE_WRITE:
+            pass
+        elif delivery == 'immediate' and cell in __test_helper_BAND_DELIVERED_IN_FLIGHT:
+            booked = 'ambiguous'
+        elif delivery == 'immediate' and cell in __test_helper_BAND_DELIVERED_BEFORE_THE_REATTACH:
+            booked = 'external'
+        elif cell in __test_helper_BAND_NOT_CARRIED:
+            booked = 'external'
+        elif before == after:
+            booked = before
+        elif cell in __test_helper_BAND_POSSIBLE_SIDE and cell not in __test_helper_BAND_WRITING:
+            booked = (before, after)[__test_helper_BAND_POSSIBLE_SIDE[cell]]
+        else:
+            booked = 'ambiguous'
+        expected[cell] = booked
+
+    assert verdicts == expected
+
+
+#: The committed plugin's booking of every cell of the quick in-band grid
+#: (:func:`__test_helper_quick_band_sequences`) in each state of the venue the
+#: fire's clock window spans, in order: from the state after the newest write
+#: the venue surely took by the execution (answered no later than the
+#: execution minus :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`;
+#: ``'external'`` before any) to the state after the newest one it may have
+#: taken (sent no later than the execution plus
+#: :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`), each judged by
+#: the committed plugin with the fire delivered right after that state's step
+#: (taken from runs of it on the same grid).
+__test_helper_QUICK_BAND_STATES = {
+    'hedge:apart/one:AY_cX_AZ_CY:0:flight:StopLoss': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:flight:TakeProfit': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:lead_in:StopLoss': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:lead_in:TakeProfit': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:lead_out:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:lead_out:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:post_answer:StopLoss': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:post_answer:TakeProfit': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:pre_send:StopLoss': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:0:pre_send:TakeProfit': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:flight:StopLoss': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:flight:TakeProfit': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:in_trail:StopLoss': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:in_trail:TakeProfit': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:lead_in:StopLoss': ('X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:lead_in:TakeProfit': ('X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:lead_out:StopLoss': ('X=0.02 Y=0.02',),
+    'hedge:apart/one:AY_cX_AZ_CY:1:lead_out:TakeProfit': ('X=0.02 Y=0.02',),
+    'hedge:apart/one:AY_cX_AZ_CY:1:post_answer:StopLoss': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:post_answer:TakeProfit':
+        ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:pre_send:StopLoss': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:1:pre_send:TakeProfit': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:flight:StopLoss': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:flight:TakeProfit': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:in_trail:TakeProfit': ('X=0.02 Y=0.02', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:lead_in:StopLoss':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:lead_in:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:lead_out:StopLoss': ('Y=0.02', 'ambiguous', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:lead_out:TakeProfit': ('Y=0.02', 'ambiguous', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:post_answer:StopLoss': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:post_answer:TakeProfit': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:pre_send:StopLoss': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:2:pre_send:TakeProfit': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:flight:StopLoss': ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:flight:TakeProfit':
+        ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:in_trail:StopLoss': ('ambiguous', 'Y=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:in_trail:TakeProfit': ('ambiguous', 'Y=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:lead_in:StopLoss': ('Y=0.04', 'Y=0.02 Z=0.02', 'Z=0.04'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:lead_in:TakeProfit': ('Y=0.04', 'Y=0.02 Z=0.02', 'Z=0.04'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:lead_out:StopLoss': ('Y=0.02 Z=0.02', 'Z=0.04'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:lead_out:TakeProfit': ('Y=0.02 Z=0.02', 'Z=0.04'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:post_answer:StopLoss':
+        ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:post_answer:TakeProfit':
+        ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:pre_send:StopLoss':
+        ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:3:pre_send:TakeProfit':
+        ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:flight:StopLoss':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:flight:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:in_trail:StopLoss':
+        ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:in_trail:TakeProfit':
+        ('X=0.02 Y=0.02', 'Y=0.04', 'Y=0.02 Z=0.02', 'Y=0.02 Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:lead_in:StopLoss': ('ambiguous', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:lead_in:TakeProfit': ('ambiguous', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:lead_out:StopLoss': ('Z=0.02',),
+    'hedge:apart/one:AY_cX_AZ_CY:4:lead_out:TakeProfit': ('Z=0.02',),
+    'hedge:apart/one:AY_cX_AZ_CY:4:post_answer:StopLoss':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:post_answer:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:pre_send:StopLoss':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_AZ_CY:4:pre_send:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:flight:StopLoss': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:flight:TakeProfit': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:lead_in:StopLoss': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:lead_in:TakeProfit': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:lead_out:StopLoss': ('X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:lead_out:TakeProfit': ('X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:post_answer:StopLoss': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:post_answer:TakeProfit': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:pre_send:StopLoss': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:0:pre_send:TakeProfit': ('external', 'X=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:flight:StopLoss': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:flight:TakeProfit': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:in_trail:StopLoss': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:in_trail:TakeProfit': ('external', 'X=0.02', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:lead_in:StopLoss': ('X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:lead_in:TakeProfit': ('X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:lead_out:StopLoss': ('X=0.02 Y=0.02',),
+    'hedge:apart/one:AY_cX_CY_AZ:1:lead_out:TakeProfit': ('X=0.02 Y=0.02',),
+    'hedge:apart/one:AY_cX_CY_AZ:1:post_answer:StopLoss': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:post_answer:TakeProfit':
+        ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:pre_send:StopLoss': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:1:pre_send:TakeProfit': ('external', 'X=0.04', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:flight:StopLoss': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:flight:TakeProfit': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:in_trail:StopLoss': ('X=0.02 Y=0.02', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:in_trail:TakeProfit': ('X=0.02 Y=0.02', 'X=0.02 Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:lead_in:StopLoss':
+        ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:lead_in:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:lead_out:StopLoss': ('Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:lead_out:TakeProfit': ('Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:post_answer:StopLoss': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:post_answer:TakeProfit': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:pre_send:StopLoss': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:2:pre_send:TakeProfit': ('ambiguous', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:flight:StopLoss': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:flight:TakeProfit': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:in_trail:StopLoss': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:in_trail:TakeProfit': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:lead_in:StopLoss': ('Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:lead_in:TakeProfit': ('Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:lead_out:StopLoss': ('external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:lead_out:TakeProfit': ('external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:post_answer:StopLoss': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:post_answer:TakeProfit': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:pre_send:StopLoss': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:3:pre_send:TakeProfit': ('ambiguous', 'Y=0.02', 'Y=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:flight:StopLoss': ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:flight:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:in_trail:StopLoss':
+        ('ambiguous', 'Y=0.02', 'external', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:in_trail:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'external', 'ambiguous'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:lead_in:StopLoss': ('external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:lead_in:TakeProfit': ('external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:lead_out:StopLoss': ('Z=0.02',),
+    'hedge:apart/one:AY_cX_CY_AZ:4:lead_out:TakeProfit': ('Z=0.02',),
+    'hedge:apart/one:AY_cX_CY_AZ:4:post_answer:StopLoss':
+        ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:post_answer:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:pre_send:StopLoss':
+        ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'hedge:apart/one:AY_cX_CY_AZ:4:pre_send:TakeProfit':
+        ('ambiguous', 'Y=0.02', 'external', 'Z=0.02'),
+    'net:X:cX_aY_AZ_CY:0:flight:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:0:flight:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:0:lead_in:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:0:lead_in:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:0:lead_out:StopLoss': ('Trail-X=0.002',),
+    'net:X:cX_aY_AZ_CY:0:lead_out:TakeProfit': ('Trail-X=0.002',),
+    'net:X:cX_aY_AZ_CY:0:post_answer:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:0:post_answer:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:0:pre_send:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:0:pre_send:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:flight:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:flight:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:in_trail:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:in_trail:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:cX_aY_AZ_CY:1:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:cX_aY_AZ_CY:1:lead_out:StopLoss': ('external',),
+    'net:X:cX_aY_AZ_CY:1:lead_out:TakeProfit': ('external',),
+    'net:X:cX_aY_AZ_CY:1:post_answer:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:post_answer:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:pre_send:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:1:pre_send:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_AZ_CY:2:flight:StopLoss': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_AZ_CY:2:flight:TakeProfit': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_AZ_CY:2:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:2:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:2:lead_in:StopLoss':
+        ('external', 'Trail-Y=0.002', 'ambiguous', 'Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:2:lead_in:TakeProfit':
+        ('external', 'Trail-Y=0.002', 'ambiguous', 'Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:2:lead_out:StopLoss': ('Trail-Y=0.002', 'ambiguous', 'Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:2:lead_out:TakeProfit': ('Trail-Y=0.002', 'ambiguous', 'Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:2:post_answer:StopLoss': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_AZ_CY:2:post_answer:TakeProfit': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_AZ_CY:2:pre_send:StopLoss': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_AZ_CY:2:pre_send:TakeProfit': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_AZ_CY:3:flight:StopLoss': ('external', 'Trail-Y=0.002', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:3:flight:TakeProfit': ('external', 'Trail-Y=0.002', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:3:in_trail:StopLoss': ('external', 'Trail-Y=0.002', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:3:in_trail:TakeProfit': ('external', 'Trail-Y=0.002', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:3:lead_in:StopLoss':
+        ('Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Z=0.004'),
+    'net:X:cX_aY_AZ_CY:3:lead_in:TakeProfit':
+        ('Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Z=0.004'),
+    'net:X:cX_aY_AZ_CY:3:lead_out:StopLoss': ('Trail-Y=0.002 Trail-Z=0.002', 'Trail-Z=0.004'),
+    'net:X:cX_aY_AZ_CY:3:lead_out:TakeProfit': ('Trail-Y=0.002 Trail-Z=0.002', 'Trail-Z=0.004'),
+    'net:X:cX_aY_AZ_CY:3:post_answer:StopLoss':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:3:post_answer:TakeProfit':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:3:pre_send:StopLoss': ('external', 'Trail-Y=0.002', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:3:pre_send:TakeProfit': ('external', 'Trail-Y=0.002', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:4:flight:StopLoss':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:4:flight:TakeProfit':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:4:in_trail:StopLoss':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:4:in_trail:TakeProfit':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:4:lead_in:StopLoss': ('ambiguous', 'Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:4:lead_in:TakeProfit': ('ambiguous', 'Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:4:lead_out:StopLoss': ('Trail-Z=0.002',),
+    'net:X:cX_aY_AZ_CY:4:lead_out:TakeProfit': ('Trail-Z=0.002',),
+    'net:X:cX_aY_AZ_CY:4:post_answer:StopLoss':
+        ('external', 'Trail-Y=0.002', 'ambiguous', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:4:post_answer:TakeProfit':
+        ('external', 'Trail-Y=0.002', 'ambiguous', 'ambiguous'),
+    'net:X:cX_aY_AZ_CY:4:pre_send:StopLoss':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_AZ_CY:4:pre_send:TakeProfit':
+        ('external', 'Trail-Y=0.004', 'Trail-Y=0.002 Trail-Z=0.002', 'Trail-Y=0.002 Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:0:flight:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:0:flight:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:0:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:cX_aY_cY_AZ:0:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:cX_aY_cY_AZ:0:lead_in:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:0:lead_in:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:0:lead_out:StopLoss': ('Trail-X=0.002',),
+    'net:X:cX_aY_cY_AZ:0:lead_out:TakeProfit': ('Trail-X=0.002',),
+    'net:X:cX_aY_cY_AZ:0:post_answer:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:0:post_answer:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:0:pre_send:StopLoss': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:0:pre_send:TakeProfit': ('external', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:flight:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:flight:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:in_trail:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:in_trail:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:lead_in:StopLoss': ('Trail-X=0.002', 'external'),
+    'net:X:cX_aY_cY_AZ:1:lead_in:TakeProfit': ('Trail-X=0.002', 'external'),
+    'net:X:cX_aY_cY_AZ:1:lead_out:StopLoss': ('external',),
+    'net:X:cX_aY_cY_AZ:1:lead_out:TakeProfit': ('external',),
+    'net:X:cX_aY_cY_AZ:1:post_answer:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:post_answer:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:pre_send:StopLoss': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:1:pre_send:TakeProfit': ('Trail-X=0.002', 'Trail-X=0.002'),
+    'net:X:cX_aY_cY_AZ:2:flight:StopLoss': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:2:flight:TakeProfit': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:2:in_trail:StopLoss': ('external', 'ambiguous'),
+    'net:X:cX_aY_cY_AZ:2:in_trail:TakeProfit': ('external', 'ambiguous'),
+    'net:X:cX_aY_cY_AZ:2:lead_in:StopLoss': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:2:lead_in:TakeProfit': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:2:lead_out:StopLoss': ('Trail-Y=0.002',),
+    'net:X:cX_aY_cY_AZ:2:lead_out:TakeProfit': ('Trail-Y=0.002',),
+    'net:X:cX_aY_cY_AZ:2:post_answer:StopLoss': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:2:post_answer:TakeProfit': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:2:pre_send:StopLoss': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:2:pre_send:TakeProfit': ('external', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:flight:StopLoss': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:flight:TakeProfit': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:in_trail:StopLoss': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:in_trail:TakeProfit': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:lead_in:StopLoss': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:3:lead_in:TakeProfit': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:3:lead_out:StopLoss': ('external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:3:lead_out:TakeProfit': ('external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:3:post_answer:StopLoss': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:post_answer:TakeProfit': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:pre_send:StopLoss': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:3:pre_send:TakeProfit': ('Trail-Y=0.002', 'Trail-Y=0.002'),
+    'net:X:cX_aY_cY_AZ:4:flight:StopLoss': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:4:flight:TakeProfit': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:4:in_trail:StopLoss': ('Trail-Y=0.002', 'external', 'ambiguous'),
+    'net:X:cX_aY_cY_AZ:4:in_trail:TakeProfit': ('Trail-Y=0.002', 'external', 'ambiguous'),
+    'net:X:cX_aY_cY_AZ:4:lead_in:StopLoss': ('external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:4:lead_in:TakeProfit': ('external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:4:lead_out:StopLoss': ('Trail-Z=0.002',),
+    'net:X:cX_aY_cY_AZ:4:lead_out:TakeProfit': ('Trail-Z=0.002',),
+    'net:X:cX_aY_cY_AZ:4:post_answer:StopLoss': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:4:post_answer:TakeProfit': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:4:pre_send:StopLoss': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+    'net:X:cX_aY_cY_AZ:4:pre_send:TakeProfit': ('Trail-Y=0.002', 'external', 'Trail-Z=0.002'),
+}
+
+#: The cells of :data:`__test_helper_QUICK_BAND_STATES` whose states book
+#: differently where one consistent reading of the venue is left: the index of
+#: the state whose booking stands. The readings the run's writes cannot have
+#: carried the fired field in are impossible, and a row written by the
+#: execution holds from its writing on, so the states before it are no
+#: reading's.
+__test_helper_QUICK_BAND_READING = {
+    'hedge:apart/one:AY_cX_AZ_CY:0:flight:StopLoss': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:0:flight:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:0:post_answer:StopLoss': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:0:post_answer:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:0:pre_send:StopLoss': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:0:pre_send:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:1:flight:StopLoss': 2,
+    'hedge:apart/one:AY_cX_AZ_CY:1:flight:TakeProfit': 2,
+    'hedge:apart/one:AY_cX_AZ_CY:1:lead_in:StopLoss': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:1:lead_in:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_AZ_CY:1:post_answer:StopLoss': 2,
+    'hedge:apart/one:AY_cX_AZ_CY:1:post_answer:TakeProfit': 2,
+    'hedge:apart/one:AY_cX_AZ_CY:1:pre_send:StopLoss': 2,
+    'hedge:apart/one:AY_cX_AZ_CY:1:pre_send:TakeProfit': 2,
+    'hedge:apart/one:AY_cX_CY_AZ:0:flight:StopLoss': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:0:flight:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:0:post_answer:StopLoss': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:0:post_answer:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:0:pre_send:StopLoss': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:0:pre_send:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:1:flight:StopLoss': 2,
+    'hedge:apart/one:AY_cX_CY_AZ:1:flight:TakeProfit': 2,
+    'hedge:apart/one:AY_cX_CY_AZ:1:lead_in:StopLoss': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:1:lead_in:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:1:post_answer:StopLoss': 2,
+    'hedge:apart/one:AY_cX_CY_AZ:1:post_answer:TakeProfit': 2,
+    'hedge:apart/one:AY_cX_CY_AZ:1:pre_send:StopLoss': 2,
+    'hedge:apart/one:AY_cX_CY_AZ:1:pre_send:TakeProfit': 2,
+    'hedge:apart/one:AY_cX_CY_AZ:3:lead_out:StopLoss': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:3:lead_out:TakeProfit': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:4:lead_in:StopLoss': 1,
+    'hedge:apart/one:AY_cX_CY_AZ:4:lead_in:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:0:flight:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:0:flight:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:0:lead_in:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:0:lead_in:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:0:post_answer:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:0:post_answer:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:0:pre_send:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:0:pre_send:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:1:lead_in:StopLoss': 0,
+    'net:X:cX_aY_AZ_CY:1:lead_in:TakeProfit': 0,
+    'net:X:cX_aY_AZ_CY:2:flight:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:2:flight:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:2:post_answer:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:2:post_answer:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:2:pre_send:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:2:pre_send:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:3:lead_in:StopLoss': 1,
+    'net:X:cX_aY_AZ_CY:3:lead_in:TakeProfit': 1,
+    'net:X:cX_aY_AZ_CY:3:lead_out:StopLoss': 0,
+    'net:X:cX_aY_AZ_CY:3:lead_out:TakeProfit': 0,
+    'net:X:cX_aY_AZ_CY:3:post_answer:StopLoss': 2,
+    'net:X:cX_aY_AZ_CY:3:post_answer:TakeProfit': 2,
+    'net:X:cX_aY_AZ_CY:4:flight:StopLoss': 2,
+    'net:X:cX_aY_AZ_CY:4:flight:TakeProfit': 2,
+    'net:X:cX_aY_AZ_CY:4:in_trail:StopLoss': 2,
+    'net:X:cX_aY_AZ_CY:4:in_trail:TakeProfit': 2,
+    'net:X:cX_aY_AZ_CY:4:pre_send:StopLoss': 2,
+    'net:X:cX_aY_AZ_CY:4:pre_send:TakeProfit': 2,
+    'net:X:cX_aY_cY_AZ:0:flight:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:0:flight:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:0:lead_in:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:0:lead_in:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:0:post_answer:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:0:post_answer:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:0:pre_send:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:0:pre_send:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:1:lead_in:StopLoss': 0,
+    'net:X:cX_aY_cY_AZ:1:lead_in:TakeProfit': 0,
+    'net:X:cX_aY_cY_AZ:2:flight:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:2:flight:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:2:lead_in:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:2:lead_in:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:2:post_answer:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:2:post_answer:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:2:pre_send:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:2:pre_send:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:3:lead_out:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:3:lead_out:TakeProfit': 1,
+    'net:X:cX_aY_cY_AZ:4:lead_in:StopLoss': 1,
+    'net:X:cX_aY_cY_AZ:4:lead_in:TakeProfit': 1,
+}
+
+#: The cells of :data:`__test_helper_QUICK_BAND_STATES` where the committed
+#: plugin booked an exit although the clear the venue surely took had left
+#: the one-way position bare: no exit's (``'external'``).
+__test_helper_QUICK_BAND_NOT_CARRIED = frozenset({
+    'net:X:cX_aY_AZ_CY:4:lead_out:StopLoss',
+    'net:X:cX_aY_AZ_CY:4:lead_out:TakeProfit',
+})
+
+
+@pytest.mark.parametrize('delivery', ['late', 'adoption'])
+@pytest.mark.parametrize('sequence', __test_helper_quick_band_sequences())
+def __test_bybit_stop_fires_around_quick_successive_writes_are_booked_as_one_reading__(
+        tmp_path, monkeypatch, sequence, delivery):
+    """Around writes a few seconds apart, a fire is booked by one consistent reading of the venue.
+
+    The quick in-band grid (:func:`__test_helper_quick_band_sequences`): a
+    release, a bare position and a later attach within one fire's venue
+    clock window, on a hedge leg and on the one-way position. Where every
+    state of the venue the window spans booked the same with the committed
+    plugin, that booking (:data:`__test_helper_QUICK_BAND_STATES`); where they
+    differ, the one consistent reading left
+    (:data:`__test_helper_QUICK_BAND_READING`), else ambiguous; never the
+    members of two different states together. A fire on a position the
+    venue surely held bare is no exit's
+    (:data:`__test_helper_QUICK_BAND_NOT_CARRIED`).
+    """
+    with monkeypatch.context() as dry:
+        timings = __test_helper_band_run(tmp_path, dry, sequence, 'dry')
+    verdicts = __test_helper_band_run(tmp_path, monkeypatch, sequence, delivery, timings)
+    mode, config, ops = sequence.split(':')
+    prefix = f"{mode}:{config}:{ops or '-'}:"
+    expected = {}
+    for cell, states in __test_helper_QUICK_BAND_STATES.items():
+        if not cell.startswith(prefix):
+            continue
+        if cell in __test_helper_QUICK_BAND_NOT_CARRIED:
+            expected[cell] = 'external'
+        elif len(set(states)) == 1:
+            expected[cell] = states[0]
+        elif cell in __test_helper_QUICK_BAND_READING:
+            expected[cell] = states[__test_helper_QUICK_BAND_READING[cell]]
+        else:
+            expected[cell] = 'ambiguous'
+
+    assert verdicts == expected
+
+
+def __test_bybit_attach_and_modify_are_sent_when_the_handover_journal_cannot_be_written__(
+        tmp_path, monkeypatch):
+    """A plain attach and the core's modify hand nothing over, and never touch the handover journal.
+
+    With only the journal of trading-stop handovers failing, both are sent
+    exactly as the plugin sent them before that journal existed.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, "handover-journal-fails")
+    store = plugin.store_ctx
+    replace = store.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == BRACKET_HANDOVERS_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    monkeypatch.setattr(store, 'replace_keyed_events', failing_replace)
+
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(), _trail_exit_envelope(sl_price=93000.0)))
+
+    assert __test_helper_trading_stop_writes(plugin) == [
+        ('110000', '90000', '5'), ('110000', '93000', '5')]
+
+
+#: The venue answers of the trading-stop writes that never take effect, by case.
+__test_helper_NON_LANDING_ANSWERS = {
+    'refused': lambda: BybitAPIError("params error: tp/sl/ts invalid", ret_code=10001),
+    'quarantined': lambda: VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
+    'crossed': lambda: BybitAPIError(
+        "StopLoss:1100000000 set for Buy position should lower than "
+        "base_price:1000000000??LastPrice", ret_code=10001),
+    'zero_modify': lambda: BybitAPIError(
+        "can not set tp/sl/ts for zero position", ret_code=10001),
+    'zero_attach': lambda: BybitAPIError(
+        "can not set tp/sl/ts for zero position", ret_code=10001),
+}
+
+
+@pytest.mark.parametrize('case', list(__test_helper_NON_LANDING_ANSWERS))
+def __test_bybit_attach_and_modify_that_never_land_are_put_back_when_the_handover_journal_fails__(
+        tmp_path, monkeypatch, case):
+    """An attach or the core's modify that never took effect hands nothing over to take back.
+
+    With only the journal of trading-stop handovers failing, a modify the
+    venue refused, the quarantine kept back, rejected for a crossed level or
+    answered with a zero position, and an attach answered with a zero
+    position, raise the error, leave the ownership row and send the writes
+    afterwards exactly as the plugin did before that journal existed (pinned
+    from a run of the committed plugin): the row of a refused modify keeps
+    its old levels, the zero-position answer releases it.
+    """
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, f"handover-journal-fails-{case}")
+    store = plugin.store_ctx
+    replace = store.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == BRACKET_HANDOVERS_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    monkeypatch.setattr(store, 'replace_keyed_events', failing_replace)
+    coid = None
+    if case != 'zero_attach':
+        plugin._responses.append({})
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+        coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    plugin._responses.append(__test_helper_NON_LANDING_ANSWERS[case]())
+    expected_error = {
+        'refused': (BracketAttachAfterFillRejectedError, 0.002, False),
+        'quarantined': (VenueWritesQuarantinedError, None, None),
+        'crossed': (BracketAttachAfterFillRejectedError, 0.002, True),
+        'zero_modify': (BracketAttachAfterFillRejectedError, 0.0, False),
+        'zero_attach': (BracketAttachAfterFillRejectedError, 0.0, False),
+    }[case]
+
+    with pytest.raises(expected_error[0]) as raised:
+        if case == 'zero_attach':
+            asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+        else:
+            asyncio.run(plugin.modify_exit(_trail_exit_envelope(),
+                                           _trail_exit_envelope(sl_price=93000.0)))
+
+    assert (getattr(raised.value, 'qty', None),
+            getattr(raised.value, 'level_crossed', None)) == expected_error[1:]
+    if coid is None:
+        assert _active_netting_ownership_rows(plugin) == []
+    else:
+        row = store.get_order(coid)
+        assert row is not None
+        assert ((row.closed_ts_ms is not None),
+                (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_SL)) == (
+            case == 'zero_modify', 90000.0)
+    plugin._responses.append({})
+    assert __test_helper_cancel_trail_exit(plugin) is True
+    assert __test_helper_trading_stop_writes(plugin) == {
+        'refused': [('110000', '90000', '5'), ('110000', '93000', '5'), ('0', '0', '0')],
+        'quarantined': [('110000', '90000', '5'), ('110000', '93000', '5'), ('0', '0', '0')],
+        'crossed': [('110000', '90000', '5'), ('110000', '93000', '5'), ('0', '0', '0')],
+        'zero_modify': [('110000', '90000', '5'), ('110000', '93000', '5')],
+        'zero_attach': [('110000', '90000', '5')],
+    }[case]
+
+
+@pytest.mark.parametrize('write', ['netting_attach', 'netting_clear', 'hedge_amend'])
+def __test_bybit_trading_stop_write_is_sent_when_it_cannot_be_journalled__(
+        tmp_path, monkeypatch, caplog, write):
+    """A failing write of the position's write history never keeps a trading-stop write back.
+
+    The writes were sent before the journal held them; a failure to journal
+    one is logged and it leaves all the same. The history then misses it: a
+    row it attaches counts as written before the journal held its writes.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    if write == 'hedge_amend':
+        plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, f"write-unjournalled-{write}")
+    if write == 'netting_clear':
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    store = plugin.store_ctx
+    replace = store.replace_keyed_events
+
+    def failing_replace(kind, values, *, removed=()):
+        if kind == TRADING_STOP_WRITES_EVENT:
+            raise sqlite3.OperationalError("disk I/O error")
+        return replace(kind, values, removed=removed)
+
+    monkeypatch.setattr(store, 'replace_keyed_events', failing_replace)
+    sent = len(__test_helper_trading_stop_writes(plugin))
+    with caplog.at_level(logging.ERROR, logger='pynecore_bybit.execution'):
+        if write == 'netting_attach':
+            asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+        elif write == 'netting_clear':
+            assert __test_helper_cancel_trail_exit(plugin) is True
+        else:
+            __test_helper_hedge_attach(plugin)
+
+    assert len(__test_helper_trading_stop_writes(plugin)) == sent + 1
+    assert 'could not be journalled' in caplog.text
+
+
+def __test_helper_hedge_cancel_raced(plugin, attach_coid: str = 'attach-s', *,
+                                     landed: bool = False) -> None:
+    """Retire a hedge exit's bracket the way the core does, the venue finding the leg flat.
+
+    ``landed``: the venue takes the clear instead.
+    """
+    from pynecore.core.broker.store_helpers import (
+        BRACKET_OWN_STATE_CLEARING, EXTRAS_KEY_BRACKET_OWN_CLEAR_COID,
+    )
+    coid = f"{attach_coid}:2"
+    update_bracket_ownership_state(
+        plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_CLEARING,
+        extras_patch={EXTRAS_KEY_BRACKET_OWN_CLEAR_COID: f"clear-{attach_coid}"})
+    plugin._responses.append({} if landed else BybitAPIError(
+        "can not set tp/sl/ts for zero position", ret_code=10001))
+    asyncio.run(plugin.amend_bracket('BTCUSDT', '2', side='buy', tp_price=None, sl_price=None,
+                                     trail_offset=None, qty=0.02, coid=f"clear-{attach_coid}"))
+    update_bracket_ownership_state(
+        plugin.store_ctx, coid=coid, new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+
+
+def __test_helper_ordinary_fire(tmp_path, monkeypatch, mode: str, case: str, path: str):
+    """Build one ordinary stop fire of the guard matrix.
+
+    Returns ``(plugin, store, identity, fire, expected)``: the plugin as the
+    run left it, the fired execution and the bookings it is the exits' own
+    as ``(exit id, quantity)``.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(
+        tmp_path, f"ordinary-{mode}-{case}-{path}")
+    hedge = mode == 'hedge'
+    if hedge:
+        plugin._position_mode = POSITION_MODE_HEDGE
+    unit = 0.02 if hedge else 0.002
+
+    def entry(target, pine_id: str = 'L', qty: float = unit) -> None:
+        target.store_ctx.upsert_order(
+            f"entry-{pine_id}", symbol='BTCUSDT', side='sell' if hedge else 'buy', qty=qty,
+            filled_qty=qty, state='confirmed', intent_key=f"entry-{pine_id}",
+            pine_entry_id=pine_id, extras={'kind': ENTRY_KIND_POSITION})
+
+    def attach(target, pine_id: str = 'X', from_entry: str = 'L', qty: float = unit,
+               sl_price: float | None = None) -> None:
+        # The core modifies an exit under its pinned dispatch anchor: the
+        # same row, re-attached in place.
+        if hedge:
+            __test_helper_hedge_attach(target, exit_id=pine_id, from_entry=from_entry,
+                                       attach_coid=f"attach-{pine_id.lower()}", qty=qty,
+                                       sl_price=1887.0 if sl_price is None else sl_price or None)
+        else:
+            target._responses.append({})
+            asyncio.run(target.execute_exit(_trail_exit_envelope(
+                pine_id=pine_id, from_entry=from_entry, qty=qty,
+                sl_price=90000.0 if sl_price is None else sl_price or None)))
+
+    def dropped(target) -> None:
+        # The exit's stop-loss taken off by a modify.
+        if hedge:
+            attach(target, sl_price=0.0)
+        else:
+            target._responses.append({})
+            asyncio.run(target.modify_exit(
+                _trail_exit_envelope(pine_id='X', from_entry='L', qty=unit),
+                _trail_exit_envelope(pine_id='X', from_entry='L', qty=unit, sl_price=None)))
+
+    def fire(exec_ms: int, qty: float = unit, stop_type: str = 'StopLoss') -> dict:
+        return _venue_stop_execution(
+            execId=f"fire-{case}", orderId=f"venue-{case}", stopOrderType=stop_type,
+            side='Buy' if hedge else 'Sell', execQty=repr(qty), closedSize=repr(qty),
+            execTime=str(exec_ms))
+
+    def attach_own(pine_id: str, from_entry: str, tp: float | None, sl: float | None,
+                   merged: tuple[float | None, float | None]) -> None:
+        # A hedge exit of its own fields; the leg's write carries the levels
+        # merged over every exit owning the leg, as the core sends them.
+        attach_coid = f"attach-{pine_id.lower()}"
+        create_bracket_ownership_row(
+            plugin.store_ctx, coid=f"{attach_coid}:2", symbol=f"{plugin._market.symbol}.P",
+            side='buy', qty=unit, intent_key=f"{pine_id}\x00{from_entry}",
+            pine_entry_id=pine_id, from_entry=from_entry, leg_id='2',
+            attach_coid=attach_coid, tp_price=tp, sl_price=sl, trail_price=None,
+            trail_offset=None)
+        plugin._responses.append({})
+        asyncio.run(plugin.amend_bracket('BTCUSDT', '2', side='buy', tp_price=merged[0],
+                                         sl_price=merged[1], trail_offset=None, qty=unit,
+                                         coid=attach_coid))
+
+    expected = [('X', unit)]
+    entry(plugin, qty=(0.03 if hedge else 0.003) if case == 'qty_modify' else unit)
+    if case in ('pyramid', 'split_sl', 'split_tp'):
+        entry(plugin, 'M')
+    if case in ('split_sl', 'split_tp'):
+        tp_level, sl_level = 1879.0, 1887.0
+        own = ((tp_level, None), (None, sl_level))
+        if case == 'split_tp':
+            own = own[::-1]
+        attach_own('X', 'L', *own[0], merged=own[0])
+        attach_own('Y', 'M', *own[1], merged=(tp_level, sl_level))
+        expected = [('Y', 2 * unit)]
+        now[0] += 3_600_000
+        fired = fire(now[0], 2 * unit, 'StopLoss' if case == 'split_sl' else 'TakeProfit')
+        now[0] += 600_000
+        return plugin, store, identity, fired, expected
+    attach(plugin)
+    if case == 'late':
+        now[0] += 3_600_000
+        fired = fire(now[0])
+    elif case == 'fast':
+        row = _active_netting_ownership_rows(plugin)[0]
+        fired = fire(bracket_stood_since_ms(row) + 1)
+    elif case == 'restart_reused':
+        if hedge:
+            update_bracket_ownership_state(
+                plugin.store_ctx, coid='attach-x:2',
+                new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+        else:
+            plugin._responses.append({})
+            assert __test_helper_cancel_trail_exit(plugin, pine_id='X', from_entry='L') is True
+        now[0] += 3_600_000
+        plugin = __test_helper_restart(plugin, store, identity)
+        if hedge:
+            plugin._position_mode = POSITION_MODE_HEDGE
+        attach(plugin)
+        now[0] += 3_600_000
+        fired = fire(now[0])
+    elif case == 'qty_modify':
+        now[0] += 60_000
+        if hedge:
+            attach(plugin, qty=0.03)
+        else:
+            plugin._responses.append({})
+            asyncio.run(plugin.modify_exit(
+                _trail_exit_envelope(pine_id='X', from_entry='L', qty=unit),
+                _trail_exit_envelope(pine_id='X', from_entry='L', qty=0.003)))
+        expected = [('X', 0.03 if hedge else 0.003)]
+        now[0] += 3_600_000
+        fired = fire(now[0], expected[0][1])
+    elif case == 'drop_sl_modify':
+        now[0] += 600_000
+        fired = fire(now[0] - VENUE_CLOCK_TRAIL_MAX_MS - 1)
+        dropped(plugin)
+    elif case in ('drop_sl_band', 'add_sl_band'):
+        now[0] += 600_000
+        if case == 'add_sl_band':
+            dropped(plugin)
+            now[0] += 600_000
+        __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+        if case == 'drop_sl_band':
+            dropped(plugin)
+        elif hedge:
+            attach(plugin)
+        else:
+            plugin._responses.append({})
+            asyncio.run(plugin.modify_exit(
+                _trail_exit_envelope(pine_id='X', from_entry='L', qty=unit, sl_price=None),
+                _trail_exit_envelope(pine_id='X', from_entry='L', qty=unit)))
+        row = _active_netting_ownership_rows(plugin)[0]
+        fired = fire(__test_helper_attach_writes(plugin, row)[-1].sent_ms + 1)
+    elif case == 'cancel_band':
+        now[0] += 600_000
+        __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+        coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+        if hedge:
+            __test_helper_hedge_cancel_raced(plugin, 'attach-x', landed=True)
+        else:
+            plugin._responses.append({})
+            assert __test_helper_cancel_trail_exit(plugin, pine_id='X', from_entry='L') is True
+        released = plugin.store_ctx.get_order(coid)
+        assert released is not None and released.closed_ts_ms is not None
+        fired = fire(__test_helper_position_writes(plugin, 2 if hedge else 0)[-1].sent_ms + 1)
+    elif case == 'cancel_raced':
+        now[0] += 600_000
+        fired = fire(now[0])
+        now[0] += 300
+        if hedge:
+            __test_helper_hedge_cancel_raced(plugin, 'attach-x')
+        else:
+            plugin._responses.append(BybitAPIError(
+                "can not set tp/sl/ts for zero position", ret_code=10001))
+            assert __test_helper_cancel_trail_exit(plugin, pine_id='X', from_entry='L') is True
+    else:
+        attach(plugin, pine_id='Y', from_entry='M')
+        expected = [('X', unit), ('Y', unit)]
+        now[0] += 3_600_000
+        fired = fire(now[0], 2 * unit)
+    now[0] += 600_000
+    return plugin, store, identity, fired, expected
+
+
+@pytest.mark.parametrize('path', ['live', 'adoption'])
+@pytest.mark.parametrize('case,mode', [
+    (case, mode) for mode in ('hedge', 'netting') for case in (
+        'late', 'fast', 'restart_reused', 'qty_modify', 'drop_sl_modify', 'drop_sl_band',
+        'add_sl_band', 'cancel_band', 'cancel_raced', 'pyramid')
+] + [('split_sl', 'hedge'), ('split_tp', 'hedge')])
+def __test_bybit_ordinary_stop_fires_are_the_exits_own__(tmp_path, monkeypatch, case, mode, path):
+    """Every ordinary fire of an exit's own trading stop is booked as the exit's.
+
+    A plain fire long after the attach, one right after it with nothing else
+    on the position, one after a restart that reused the exit's ownership
+    id, one after a modify that only changed the quantity, one of a stop-loss
+    stamped before a modify dropped it, one inside the venue clock band of a
+    modify dropping the stop-loss or putting it back, one inside the band of
+    the exit's cancel, one that raced the exit's cancel (the clear found the
+    position flat), and a pyramid's shared stop closing two exits, each with
+    nothing else on the position that may carry a stop-loss: on a hedge leg
+    and on the netting position, and on a hedge leg the stop-loss or
+    take-profit fire of two exits declaring different fields (``split_sl``:
+    ``X`` a take-profit only, ``Y`` a stop-loss only; ``split_tp`` the
+    mirror), the fired field ``Y``'s alone however the leg's merged writes
+    carried both (a netting exit without a trail is not a trading stop), the
+    live attribution
+    books each as the exits' own, and the restart adoption reads the same
+    fire as the run's own and books it the same way. Every modify is the
+    core's: the exit's pinned dispatch anchor, so the same row re-attached.
+    """
+    plugin, store, identity, fired, expected = __test_helper_ordinary_fire(
+        tmp_path, monkeypatch, mode, case, path)
+    if path == 'live':
+        entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+        events = plugin._backfill_one_execution(fired, plugin._market)
+
+        assert [(event.pine_id, event.fill_qty) for event in events] == [
+            (pine_id, pytest.approx(qty)) for pine_id, qty in expected]
+        assert entered == []
+        return
+    fresh = __test_helper_restart(plugin, store, identity)
+    fresh._position_mode = plugin._position_mode
+
+    monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fired]))
+
+    assert asyncio.run(fresh._unbooked_venue_stop_executions(
+        fresh._market, int(fired['execTime']) + 60_000)) == [fired]
+    claims, ambiguous = fresh._attribute_venue_bracket_execution(fired, fresh._market)
+    assert not ambiguous
+    assert [(pine_id, qty) for pine_id, _entry, _leg, qty in claims] == [
+        (pine_id, pytest.approx(qty)) for pine_id, qty in expected]
+
+
+def __test_helper_two_exit_writes(tmp_path, monkeypatch, name: str, order: str):
+    """Two netting trail exits with stop-losses, then a write of each, ten minutes apart.
+
+    ``Trail-X`` and ``Trail-Y`` both put a stop-loss on the long position.
+    ``order`` names the two writes, ``'dX_cY'`` for instance: ``d`` a modify
+    the core sends dropping the exit's stop-loss, ``c`` its cancel, ``t`` a
+    modify dropping its trail (a clear, then order legs). Every trading-stop
+    write is answered 300 ms after it left. Returns ``(plugin, store,
+    identity, first, second)``: the journalled trading-stop writes of the two.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(tmp_path, name)
+    shapes = {'X': {}, 'Y': dict(pine_id='Trail-Y', tp_price=120000.0, sl_price=95000.0,
+                                 trail_offset=80.0, bar_ts_ms=1_752_600_060_000)}
+    for shape in shapes.values():
+        plugin._responses.append({})
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope(**shape)))
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    written = []
+    for step in order.split('_'):
+        now[0] += 600_000
+        kind, shape = step[0], shapes[step[1]]
+        if kind == 'c':
+            plugin._responses.append({})
+            assert __test_helper_cancel_trail_exit(plugin, pine_id=f"Trail-{step[1]}") is True
+        else:
+            changed = {'sl_price': None} if kind == 'd' else {'trail_price': None,
+                                                              'trail_offset': None}
+            plugin._responses.extend([{}] if kind == 'd' else [{}, {'orderId': '701'},
+                                                               {'orderId': '702'}])
+            asyncio.run(plugin.modify_exit(_trail_exit_envelope(**shape),
+                                           _trail_exit_envelope(**{**shape, **changed})))
+        written.append(__test_helper_position_writes(plugin)[-1])
+    first, second = written
+    assert first.answered_ms is not None and second.answered_ms is not None
+    assert not first.fields[1] and not second.fields[1]
+    return plugin, store, identity, first, second
+
+
+#: The writes of :func:`__test_helper_two_exit_writes`: each exit's
+#: stop-loss taken off by the first, the other exit's by the second.
+__test_helper_TWO_EXIT_ORDERS = ('dX_dY', 'dX_cY', 'dX_tY', 'dY_dX', 'dY_cX', 'dY_tX')
+
+#: Where a stop-loss fire lands between the two writes: once the venue surely
+#: took the first, halfway, right before the venue can have taken the second,
+#: and in the second's band.
+__test_helper_BETWEEN_OFFSETS = ('first_landed', 'halfway', 'before_second', 'second_band')
+
+
+@pytest.mark.parametrize('delivery', ['live', 'late', 'adoption'])
+@pytest.mark.parametrize('at', __test_helper_BETWEEN_OFFSETS)
+@pytest.mark.parametrize('order', __test_helper_TWO_EXIT_ORDERS)
+def __test_bybit_stop_loss_fire_after_another_exits_write_took_it_off_is_no_exits__(
+        tmp_path, monkeypatch, order, at, delivery):
+    """A stop-loss fire after a write that left no stop-loss on the position is no exit's.
+
+    Every trading-stop write replaces the position's whole stop, whichever
+    exit sent it: once the venue took the first write, no exit's stop-loss
+    stood on the position, the other exit's included, although its row
+    still declares one until its own write. Pushed right after the second
+    write, backfilled an hour later, or read by the restart adoption, the
+    fire is the run's in none of them.
+    """
+    plugin, store, identity, first, second = __test_helper_two_exit_writes(
+        tmp_path, monkeypatch, f"two-exit-{order}-{at}-{delivery}", order)
+    assert first.answered_ms is not None
+    exec_ms = {
+        'first_landed': first.answered_ms + VENUE_CLOCK_LEAD_MAX_MS,
+        'halfway': (first.answered_ms + second.sent_ms) // 2,
+        'before_second': second.sent_ms - VENUE_CLOCK_TRAIL_MAX_MS - 1,
+        'second_band': second.sent_ms + 1,
+    }[at]
+    fire = __test_helper_netting_stop_fire('fire', exec_ms)
+    if delivery == 'adoption':
+        fresh = __test_helper_restart(plugin, store, identity)
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fire]))
+
+        assert asyncio.run(fresh._unbooked_venue_stop_executions(
+            fresh._market, second.sent_ms + 3_600_000)) == []
+        assert fresh._attribute_venue_bracket_execution(fire, fresh._market) == ([], False)
+        return
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    if delivery == 'live':
+        events = plugin._translate_executions(
+            {'topic': 'execution', 'data': [fire]}, plugin._market)
+    else:
+        events = plugin._backfill_one_execution(fire, plugin._market)
+
+    assert events == []
+    assert entered == [False]
+
+
+@pytest.mark.parametrize('delivery', ['late', 'adoption'])
+@pytest.mark.parametrize('at', ['post_release', 'lead_in'])
+def __test_bybit_stop_loss_fire_in_a_cancels_band_is_split_as_before_the_cancel__(
+        tmp_path, monkeypatch, at, delivery):
+    """A fire the venue may have executed before it took a cancel's clear closes both exits.
+
+    ``Trail-X`` and ``Trail-Y`` both put a stop-loss on the long position,
+    ``Trail-Y``'s write last. ``Trail-Y``'s cancel clears the trading stop,
+    then a modify of ``Trail-X`` puts its levels back without the stop-loss.
+    A stop-loss fire stamped after the clear was answered and ``Trail-Y``'s
+    row released, but within the venue clock bound of the answer, may have
+    executed while ``Trail-Y``'s write
+    still stood: the run's stop closing the whole position, split between
+    both exits oldest first as it would have been before the cancel, never
+    all of it booked as ``Trail-X``'s.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin, store, identity = __test_helper_open_probe_run(
+        tmp_path, f"cancel-band-split-{at}-{delivery}")
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    shapes = {'X': {}, 'Y': dict(pine_id='Trail-Y', tp_price=120000.0, sl_price=95000.0,
+                                 trail_offset=80.0, bar_ts_ms=1_752_600_060_000)}
+    for shape in shapes.values():
+        plugin._responses.append({})
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope(**shape)))
+    y_coid = next(row.client_order_id for row in _active_netting_ownership_rows(plugin)
+                  if row.pine_entry_id == 'Trail-Y')
+    now[0] += 600_000
+    plugin._responses.append({})
+    assert __test_helper_cancel_trail_exit(plugin, pine_id='Trail-Y') is True
+    clear = __test_helper_position_writes(plugin)[-1]
+    assert clear.answered_ms is not None and clear.fields == (False, False, False)
+    released = plugin.store_ctx.get_order(y_coid)
+    assert released is not None
+    until = bracket_stood_until_ms(released)
+    assert until is not None and clear.answered_ms <= until
+    now[0] += 600_000
+    plugin._responses.append({})
+    asyncio.run(plugin.modify_exit(_trail_exit_envelope(),
+                                   _trail_exit_envelope(sl_price=None)))
+    exec_ms = {'post_release': until + 1,
+               'lead_in': clear.answered_ms + VENUE_CLOCK_LEAD_MAX_MS - 1}[at]
+    fire = _venue_stop_execution(
+        execId='fire', orderId='venue-fire', stopOrderType='StopLoss', side='Sell',
+        execQty='0.004', closedSize='0.004', execTime=str(exec_ms))
+    now[0] += 600_000
+    expected = [('Trail-X', pytest.approx(0.002)), ('Trail-Y', pytest.approx(0.002))]
+    if delivery == 'adoption':
+        fresh = __test_helper_restart(plugin, store, identity)
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window', __test_helper_window_drain([fire]))
+
+        assert asyncio.run(fresh._unbooked_venue_stop_executions(
+            fresh._market, now[0])) == [fire]
+        claims, ambiguous = fresh._attribute_venue_bracket_execution(fire, fresh._market)
+        assert not ambiguous
+        assert [(pine_id, qty) for pine_id, _entry, _leg, qty in claims] == expected
+        return
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(fire, plugin._market)
+
+    assert [(event.pine_id, event.fill_qty) for event in events] == expected
+    assert entered == []
+
+
+@pytest.mark.parametrize('order', __test_helper_TWO_EXIT_ORDERS)
+def __test_bybit_stop_loss_fire_after_another_exits_write_took_it_off_is_the_failsafes__(
+        tmp_path, monkeypatch, order):
+    """With a native fail-safe stop standing, that stop-loss fire is the fail-safe's.
+
+    Once the venue took the first write no exit's stop-loss stood on the
+    position, while the fail-safe stop of the ``Long`` entry's partial
+    bracket did (the merge keeps it): the fire is booked as the parent's
+    stop-loss, never as the exit whose row still declares one.
+    """
+    plugin, _store, _identity, first, second = __test_helper_two_exit_writes(
+        tmp_path, monkeypatch, f"two-exit-failsafe-{order}", order)
+    __test_helper_other_stop(plugin, monkeypatch, 'failsafe_journalled', 1_752_600_000_000)
+    assert first.answered_ms is not None
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', (first.answered_ms + second.sent_ms) // 2), plugin._market)
+
+    assert [(event.pine_id, event.from_entry, event.leg_type) for event in events] == [
+        ('SL-part', 'Long', LegType.STOP_LOSS)]
+    assert entered == []
+
+
+@pytest.mark.parametrize('carrier', ['none', 'failsafe_journalled', 'unproven_journalled'])
+@pytest.mark.parametrize('at', ['start_band', 'attach_band'])
+def __test_bybit_stop_fire_in_a_second_exits_attach_band_is_split_between_both__(
+        tmp_path, monkeypatch, at, carrier):
+    """A fire around a second netting exit's attach is the run's: both stops carried the field.
+
+    ``Trail-X`` stood long before ``Trail-Y`` attached. Before the venue took
+    ``Trail-Y``'s write the position carried ``Trail-X``'s stop-loss, after
+    it ``Trail-Y``'s: whichever it was, the run's stop fired, and nothing else
+    on the position can have been what fired, whatever else stood there.
+    The fire covering both exits while ``Trail-Y``'s write was in flight is
+    split between them oldest first. One stamped before ``Trail-Y``'s row
+    was written (within the venue clock trail bound) is ``Trail-X``'s alone
+    or split, by which side of the writing it executed on: ambiguous.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}, {}])
+    _attach_store(plugin, tmp_path, f"second-attach-band-{at}-{carrier}")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    asyncio.run(plugin.execute_exit(__test_helper_trail_y()))
+    second = next(row for row in _active_netting_ownership_rows(plugin)
+                  if row.pine_entry_id == 'Trail-Y')
+    attach = __test_helper_attach_writes(plugin, second)[-1]
+    __test_helper_other_stop(plugin, monkeypatch, carrier, attach.sent_ms - 1)
+    now[0] += 600_000
+    exec_ms = (bracket_stood_since_ms(second) - 500 if at == 'start_band'
+               else attach.sent_ms + 100)
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', exec_ms) | {'execQty': '0.004', 'closedSize': '0.004'}, plugin._market)
+
+    if at == 'start_band':
+        assert events == []
+        assert entered == [True]
+        return
+    assert [(event.pine_id, event.fill_qty) for event in events] == [
+        ('Trail-X', pytest.approx(0.002)), ('Trail-Y', pytest.approx(0.002))]
+    assert entered == []
+
+
+@pytest.mark.parametrize('retirement', ['landed', 'unknown_then_retried'])
+@pytest.mark.parametrize('at', ['retirement_band', 'before_release', 'after_release'])
+def __test_bybit_hedge_co_owner_retirement_keeps_the_legs_stop_and_splits_by_what_stood__(
+        tmp_path, monkeypatch, retirement, at):
+    """A hedge leg's stop fire while one of two exits owning it is retired.
+
+    The core sends the retirement as the leg's whole protection merged over
+    the exits still owning it: ``Y``'s stop-loss stays on the leg, so the
+    field never left the venue and the fire is the leg's. Up to the retired
+    row's release both exits stood and the fire covering both is split
+    between them. Within the venue clock bound after the release it may have
+    executed before or after it, and the two book differently: ambiguous. An
+    unknown-outcome retirement retried minutes later changes none of that.
+    """
+    from pynecore.core.broker.store_helpers import (
+        BRACKET_OWN_STATE_CLEARING, EXTRAS_KEY_BRACKET_OWN_CLEAR_COID,
+    )
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, f"hedge-retire-{retirement}-{at}")
+    __test_helper_hedge_attach(plugin, exit_id='X', from_entry='S', attach_coid='attach-x')
+    __test_helper_hedge_attach(plugin, exit_id='Y', from_entry='S2', attach_coid='attach-y')
+    now[0] += 600_000
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now)
+    update_bracket_ownership_state(
+        plugin.store_ctx, coid='attach-x:2', new_state=BRACKET_OWN_STATE_CLEARING,
+        extras_patch={EXTRAS_KEY_BRACKET_OWN_CLEAR_COID: 'clear-attach-x'})
+
+    def retire() -> None:
+        asyncio.run(plugin.amend_bracket('BTCUSDT', '2', side='buy', tp_price=1879.0,
+                                         sl_price=1887.0, trail_offset=None, qty=0.02,
+                                         coid='clear-attach-x'))
+
+    retired_ms = now[0]
+    if retirement == 'unknown_then_retried':
+        plugin._responses.append(BybitAPIError("server timeout", ret_code=10016))
+        with pytest.raises(OrderDispositionUnknownError):
+            retire()
+        now[0] += 180_000
+    plugin._responses.append({})
+    retire()
+    update_bracket_ownership_state(
+        plugin.store_ctx, coid='attach-x:2', new_state=BRACKET_OWN_STATE_RELEASED,
+        close_row=True)
+    released = plugin.store_ctx.get_order('attach-x:2')
+    assert released is not None and released.closed_ts_ms is not None
+    exec_ms = {'retirement_band': retired_ms + 100, 'before_release': released.closed_ts_ms - 1,
+               'after_release': released.closed_ts_ms + 5_000}[at]
+    now[0] += 600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(_venue_stop_execution(
+        execId='fire', orderId='venue-fire', stopOrderType='StopLoss', side='Buy',
+        execQty='0.04', closedSize='0.04', execTime=str(exec_ms)), plugin._market)
+
+    if at == 'after_release':
+        assert events == []
+        assert entered == [True]
+        return
+    assert [(event.pine_id, event.fill_qty) for event in events] == [
+        ('X', pytest.approx(0.02)), ('Y', pytest.approx(0.02))]
+    assert entered == []
+
+
+@pytest.mark.parametrize('guard_record', [False, True])
+def __test_bybit_fire_soon_after_a_legacy_attach_its_guard_record_shows_landed__(
+        tmp_path, monkeypatch, guard_record):
+    """A row written before the journal held its writes, its attach shown landed by its guard record.
+
+    Its write's answer is known only from facts: the protection guard's
+    record on the row holds a landed write, last written right after the
+    attach. A fire two minutes later, with a native fail-safe stop standing,
+    is then the exit's own; without that record the attach may still have
+    been in flight (up to the bound on an attach's answer), and the fire may
+    be the fail-safe's: ambiguous.
+    """
+    from pynecore.core.broker.store_helpers import create_bracket_ownership_row
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, f"legacy-attach-{guard_record}")
+    coid = 'legacy-attach:0'
+    create_bracket_ownership_row(
+        plugin.store_ctx, coid=coid, symbol='BTCUSDT.P', side='sell', qty=0.002,
+        intent_key='Trail-X\x00Long', pine_entry_id='Trail-X', from_entry='Long', leg_id='0',
+        attach_coid='legacy-attach', tp_price=110000.0, sl_price=90000.0, trail_price=None,
+        trail_offset=50.0)
+    row = plugin.store_ctx.get_order(coid)
+    assert row is not None
+    if guard_record:
+        now[0] += 300
+        levels = trading_stop_levels(110000.0, 90000.0, 5.0)
+        write = plugin._expect_protection(trading_stop_key(0), levels, row_coid=coid)
+        plugin._settle_protection(trading_stop_key(0), levels, write=write)
+    __test_helper_other_stop(plugin, monkeypatch, 'failsafe_journalled', row.created_ts_ms - 60_000)
+    now[0] += 3_600_000
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(__test_helper_netting_stop_fire(
+        'fire', bracket_stood_since_ms(row) + 120_000), plugin._market)
+
+    assert [event.pine_id for event in events] == (['Trail-X'] if guard_record else [])
+    assert entered == ([] if guard_record else [True])
+
+
+@pytest.mark.parametrize('case', ['before_cancel', 'after_cancel_bound', 'pending_old_stop'])
+def __test_bybit_restart_adoption_keeps_what_the_live_attribution_books__(
+        tmp_path, monkeypatch, case):
+    """The restart adoption keeps a fire exactly when the live attribution books it.
+
+    Read from the same rows, handovers and writes: a fire of an exit's stop
+    before its cancel released the row, one past the venue clock bound after
+    that release, and one of a stop whose re-attach's write was in flight,
+    all while the run holds the entry the exit protects.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    verdicts = []
+    for path in ('live', 'adoption'):
+        plugin, store, identity = __test_helper_open_probe_run(
+            tmp_path, f"equivalence-{case}-{path}")
+        plugin.store_ctx.upsert_order(
+            'entry-1', symbol='BTCUSDT', side='buy', qty=0.002, filled_qty=0.002,
+            state='confirmed', intent_key='entry-1', pine_entry_id='Long',
+            extras={'kind': ENTRY_KIND_POSITION})
+        plugin._responses.extend([{}, {}])
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+        coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+        now[0] += 600_000
+        if case == 'pending_old_stop':
+            fired_ms = now[0] - 60_000
+            plugin._responses[:] = [BybitAPIError("Server Timeout", ret_code=10000),
+                                    BybitConnectionError("down"), BybitConnectionError("down")]
+            with pytest.raises(BracketAttachAfterFillRejectedError):
+                asyncio.run(plugin.modify_exit(_trail_exit_envelope(),
+                                               _trail_exit_envelope(sl_price=None)))
+        else:
+            fired_ms = now[0]
+            now[0] += 60_000
+            assert __test_helper_cancel_trail_exit(plugin) is True
+            released = plugin.store_ctx.get_order(coid)
+            assert released is not None and released.closed_ts_ms is not None
+            if case == 'after_cancel_bound':
+                fired_ms = released.closed_ts_ms + VENUE_CLOCK_LEAD_MAX_MS + 1
+        now[0] += 600_000
+        fired = __test_helper_netting_stop_fire(f"fire-{path}", fired_ms)
+        if path == 'live':
+            verdicts.append(bool(plugin._backfill_one_execution(fired, plugin._market)))
+            continue
+        fresh = __test_helper_restart(plugin, store, identity)
+
+        monkeypatch.setattr(fresh, '_drain_deriv_exec_window',
+                            __test_helper_window_drain([fired]))
+        verdicts.append(bool(asyncio.run(fresh._unbooked_venue_stop_executions(
+            fresh._market, now[0]))))
+
+    assert verdicts == {'before_cancel': [True, True], 'after_cancel_bound': [False, False],
+                        'pending_old_stop': [True, True]}[case]
 
 
 def __test_bybit_netting_venue_trailing_fill_attributes__(tmp_path, monkeypatch):

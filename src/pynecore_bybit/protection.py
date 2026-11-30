@@ -104,6 +104,7 @@ from pynecore.core.broker.protection_guard import (
     ProtectionLevels,
 )
 from pynecore.core.broker.store_helpers import (
+    BRACKET_OWN_STATE_ACTIVE,
     BRACKET_OWN_STATE_CLEARING,
     ENTRY_KIND_POSITION,
     ENTRY_KIND_WORKING,
@@ -630,6 +631,17 @@ class _ProtectionMixin(_BybitBase, ABC):
         if retiring is not None:
             return home or newest_active or retiring, True
         return home or attached or newest, False
+
+    def _attached_bracket_rows(self, leg_id: str, coid: str) -> list['OrderRow']:
+        """The ``active`` ownership rows of ``leg_id`` whose attach a write under ``coid`` is."""
+        if self.store_ctx is None:
+            return []
+        return [
+            row for row in iter_active_bracket_ownerships(self.store_ctx)
+            if str((row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_LEG_ID)) == leg_id
+            and (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_STATE) == BRACKET_OWN_STATE_ACTIVE
+            and (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_ATTACH_COID) == coid
+        ]
 
     def _trading_stop_side(self, key: str, position_idx: int) -> str | None:
         """The position side the trading stop on ``position_idx`` protects.
@@ -1487,7 +1499,11 @@ class _ProtectionMixin(_BybitBase, ABC):
         to before that view arrived shows the venue before the attach
         (:meth:`_precede_own_trading_stop`). A push is not specific to one
         change (the venue pushes on every order event), so a mismatch needs
-        a second observation.
+        a second observation. A view postdating the bot's own writes settles
+        the trading-stop handovers it proves ended
+        (:meth:`~_ExecutionMixin._settle_bracket_handovers_by_view`), and one
+        showing the leg flat (or the one-way position flipped) records that it
+        carries no trading stop (:meth:`~_ExecutionMixin._venue_proved_bare`).
 
         :param rows: The symbol's position rows.
         :param read_started_at: Wall-clock start of a REST snapshot read;
@@ -1511,6 +1527,15 @@ class _ProtectionMixin(_BybitBase, ABC):
             self._note_leg_view(idx, row, read_started_at)
             if self._view_predates_share(idx, row):
                 continue
+            if idx == _ONE_WAY_IDX and self._view_postdates_own_writes(key, read_started_at):
+                # The venue takes a trading stop off with a position that
+                # closes or flips.
+                protected = self._trading_stop_side(key, idx)
+                gone = size <= 0.0 or (protected is not None
+                                       and str(row.get('side') or '').lower() != protected)
+                self._settle_bracket_handovers_by_view(idx, row, gone, market)
+            elif size <= 0.0 and self._view_postdates_own_writes(key, read_started_at):
+                self._venue_proved_bare(idx)
             first_view = idx in self._share_unviewed
             self._share_unviewed.discard(idx)
             if guard.known(key):

@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Callable
 from pynecore.core.broker.exceptions import (
     ExchangeOrderRejectedError,
     OrderDispositionUnknownError,
+    VenueWritesQuarantinedError,
 )
 from pynecore.core.broker.models import (
     DispatchEnvelope,
@@ -1803,6 +1804,15 @@ class _PositionsMixin(_BybitBase, ABC):
         :meth:`bracket_matches` tells it what the leg holds, and repeats the
         write when the leg does not show it.
 
+        Before the write leaves it is journalled as one of the leg's writes,
+        with the ``active`` rows it attaches and what the leg carried for the
+        run's exits before it (:meth:`~_ExecutionMixin._trading_stop_prior_state`,
+        read before the owner layer takes the new levels;
+        :meth:`~_ExecutionMixin._open_trading_stop_write`). The venue taking
+        it, or finding the leg already carrying it, answers it; one that did
+        not land (refused, flat, or kept from leaving by the quarantine) is
+        taken out again.
+
         The leg's trading stop also carries the native fail-safe stop of a
         parent whose partial bracket protects the same leg: the write sends
         the merge of these levels with it
@@ -1825,9 +1835,13 @@ class _PositionsMixin(_BybitBase, ABC):
                     else 'sell' if idx == HEDGE_IDX_SELL else None)
         key = trading_stop_key(idx)
         await self._await_failsafe_writes(idx)
+        attached = self._attached_bracket_rows(leg_id, coid)
+        prior = self._trading_stop_prior_state(idx, attached)
         row_coid, _retiring = self._trading_stop_write_owner(leg_id, coid)
         update = self._owner_trading_stop(idx, market, owner, protects=protects,
                                           row_coid=row_coid)
+        attach = self._open_trading_stop_write(
+            idx, (tp is not None, sl is not None, trail is not None), attached, prior)
         merged = update.merged
         levels = trading_stop_levels(*merged)
         write = self._expect_protection(key, levels, row_coid=update.row_coid)
@@ -1846,11 +1860,16 @@ class _PositionsMixin(_BybitBase, ABC):
                 self._owner_trading_stop_refused(idx, update)
             if is_benign_trading_stop_reject(e):
                 if e.ret_code != 34040:
-                    # The leg is flat: nothing left to guard.
+                    # The leg is flat: nothing left to guard, and nothing on it.
                     self._forget_protection(key)
+                    self._drop_trading_stop_write(attach)
+                    self._venue_proved_bare(idx)
                 else:
-                    self._trading_stop_landed(idx, merged, key)
+                    self._trading_stop_landed(idx, merged, key, owner)
+                    self._answer_trading_stop_write(attach)
                 return
+            if e.ret_code not in AMBIGUOUS_DISPOSITION_CODES:
+                self._drop_trading_stop_write(attach)
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 raise OrderDispositionUnknownError(
                     f"Bybit trading-stop write on leg {leg_id}: server-side "
@@ -1861,6 +1880,12 @@ class _PositionsMixin(_BybitBase, ABC):
             if mapped is not None:
                 raise mapped from e
             raise reject_error(e) from e
+        except VenueWritesQuarantinedError:
+            # Nothing left the client.
+            self._settle_protection(key, None, write=write)
+            self._trading_stop_outcome_unknown(idx)
+            self._drop_trading_stop_write(attach)
+            raise
         except BaseException as e:
             self._settle_protection(key, None, write=write)
             self._trading_stop_outcome_unknown(idx)
@@ -1872,7 +1897,8 @@ class _PositionsMixin(_BybitBase, ABC):
                 ) from e
             raise
         self._settle_protection(key, levels, write=write)
-        self._trading_stop_landed(idx, merged, key)
+        self._trading_stop_landed(idx, merged, key, owner)
+        self._answer_trading_stop_write(attach)
 
     async def bracket_matches(
             self, symbol: str, leg_id: str, *,

@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from .hosts import BybitHosts
     from .inventory import _BybitSpotPort
     from .failsafe import OwnerWrite, TradingStopLayers, Triple
+    from .helpers import TradingStopPrior
     from .ledger import LedgerSnapshot, LegLedger
     from .models import InstrumentInfo
     from .ws import BybitWebSocket
@@ -773,6 +774,48 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     @abstractmethod
     def _close_entry_rows_when_flat(self, market: 'InstrumentInfo') -> None: ...
 
+    @abstractmethod
+    def _bracket_handover_records(self) -> dict[str, dict]: ...
+
+    @abstractmethod
+    def _settle_bracket_handovers(
+            self, idx: int, carried: 'Triple | None', *, until_ms: int | None = None,
+            replacement: 'OrderRow | None' = None,
+    ) -> None: ...
+
+    @abstractmethod
+    def _settle_bracket_handovers_logged(
+            self, idx: int, carried: 'Triple | None', *, replacement_coid: str | None = None,
+    ) -> None: ...
+
+    @abstractmethod
+    def _venue_proved_bare(self, idx: int) -> None: ...
+
+    @abstractmethod
+    def _trading_stop_write_records(self) -> dict[str, dict]: ...
+
+    @abstractmethod
+    def _open_trading_stop_write(
+            self, idx: int, fields: tuple[bool, bool, bool], owners: 'Sequence[OrderRow]',
+            prior: 'TradingStopPrior | None' = None,
+    ) -> tuple[int, int] | None: ...
+
+    @abstractmethod
+    def _trading_stop_prior_state(
+            self, idx: int, rewritten: 'Sequence[OrderRow]' = (),
+    ) -> 'TradingStopPrior | None': ...
+
+    @abstractmethod
+    def _answer_trading_stop_write(self, opened: tuple[int, int] | None) -> None: ...
+
+    @abstractmethod
+    def _drop_trading_stop_write(self, opened: tuple[int, int] | None) -> None: ...
+
+    @abstractmethod
+    def _settle_bracket_handovers_by_view(
+            self, idx: int, row: dict, gone: bool, market: 'InstrumentInfo',
+    ) -> None: ...
+
     # --- Order-history read (history.py) ---
     @abstractmethod
     def _queue_inherited_hold_closes(self, market: 'InstrumentInfo') -> None: ...
@@ -942,6 +985,12 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     @abstractmethod
     def _trading_stop_write_owner(self, leg_id: str, coid: str) -> tuple[str | None, bool]: ...
 
+    @abstractmethod
+    def _attached_bracket_rows(self, leg_id: str, coid: str) -> list['OrderRow']: ...
+
+    @abstractmethod
+    def _trading_stop_origin_unproven(self, idx: int) -> bool: ...
+
     # --- Native fail-safe stop (failsafe.py) ---
     @abstractmethod
     async def _await_failsafe_writes(self, idx: int) -> None: ...
@@ -956,12 +1005,17 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     def _owner_trading_stop_refused(self, idx: int, write: 'OwnerWrite') -> None: ...
 
     @abstractmethod
+    def _owner_layer_levels(self, idx: int) -> 'Triple | None': ...
+
+    @abstractmethod
     def _trading_stop_merged_with(
             self, idx: int, market: 'InstrumentInfo', owner: 'Triple',
     ) -> 'Triple': ...
 
     @abstractmethod
-    def _trading_stop_landed(self, idx: int, merged: 'Triple', key: str) -> None: ...
+    def _trading_stop_landed(
+            self, idx: int, merged: 'Triple', key: str, owner: 'Triple',
+    ) -> None: ...
 
     @abstractmethod
     def _trading_stop_outcome_unknown(self, idx: int) -> None: ...
@@ -987,6 +1041,9 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
 
     @abstractmethod
     def _failsafe_stop_records(self) -> dict[str, dict]: ...
+
+    @abstractmethod
+    def _failsafe_stop_may_stand(self, entry: dict, exec_side: str, leg: LegType) -> bool: ...
 
     @abstractmethod
     def _held_entry_exposure(self) -> dict[str, float]: ...

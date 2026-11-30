@@ -71,6 +71,7 @@ are the robustness milestone, mirroring the cTrader plugin's phasing.
 """
 import asyncio
 import logging
+import sqlite3
 from abc import ABC
 from collections.abc import Sequence
 from decimal import ROUND_UP, Decimal, InvalidOperation
@@ -104,13 +105,20 @@ from pynecore.core.broker.models import (
     OrderStatus,
     OrderType,
 )
-from pynecore.core.broker.protection_guard import ProtectionLevels
+from pynecore.core.broker.protection_guard import (
+    POSITION_PROTECTION_LEVELS_EXTRA,
+    ProtectionLevels,
+)
 from pynecore.core.broker.store_helpers import (
     BRACKET_OWN_STATE_RELEASED,
     ENTRY_KIND_POSITION,
     ENTRY_KIND_WORKING,
     EXTRAS_KEY_BRACKET_OWN_LEG_ID,
+    EXTRAS_KEY_BRACKET_OWN_SL,
+    EXTRAS_KEY_BRACKET_OWN_TP,
+    EXTRAS_KEY_BRACKET_OWN_TRAIL_OFFSET,
     EXTRAS_KEY_REJECTED_ON_ABSENCE,
+    STATE_BRACKET_OWN,
     STATE_REJECTED,
     create_bracket_ownership_row,
     create_entry_order_row,
@@ -139,6 +147,8 @@ from .exceptions import (
     reject_error,
 )
 from .helpers import (
+    BRACKET_HANDOVERS_EVENT,
+    TRADING_STOP_WRITES_EVENT,
     BRACKET_OWN_STOOD_SINCE_EXTRA,
     BRACKET_OWN_STOOD_UNTIL_EXTRA,
     BRACKET_OWN_WIRE_QTY_EXTRA,
@@ -149,10 +159,15 @@ from .helpers import (
     EXECUTION_SINCE_SKEW_MS,
     TRIGGER_DIRECTION_FALL,
     TRIGGER_DIRECTION_RISE,
+    VENUE_CLOCK_LEAD_MAX_MS,
+    TradingStopPrior,
+    TradingStopWrite,
     base_to_contracts,
     base_to_contracts_reduce,
+    bracket_lifetime_key,
     bracket_stood_since_ms,
     bracket_stood_until_ms,
+    bracket_wire_qty,
     contracts_to_base,
     exit_leg_levels,
     format_decimal,
@@ -160,6 +175,7 @@ from .helpers import (
     round_price,
     trading_stop_key,
     trading_stop_levels,
+    trading_stop_writes,
     venue_filled_qty,
     wire_link_id,
 )
@@ -170,6 +186,8 @@ from .state import _cum_exec_qty, _ended_cum_exec_qty
 if TYPE_CHECKING:
     from pynecore.core.broker.storage import OrderRow
 
+    from .failsafe import Triple
+
 logger = logging.getLogger(__name__)
 
 _SIDE_WIRE = {'buy': 'Buy', 'sell': 'Sell'}
@@ -179,6 +197,13 @@ _SIDE_WIRE = {'buy': 'Buy', 'sell': 'Sell'}
 #: the venue leg indexes '1'/'2', so this doubles as the netting-vs-hedge
 #: discriminator on the cancel/modify clear paths.
 _NETTING_LEG_ID = '0'
+
+#: How long a settled trading-stop handover
+#: (:data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`), and a write of a
+#: position its later writes surely replaced
+#: (:data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`), is kept: a
+#: fired stop's execution can be delivered late (the backfill after an outage).
+_HANDOVER_RECORD_RETENTION_MS = 7 * 86_400_000
 
 #: Terminal ``orderStatus`` values with nothing live and no fill behind
 #: them: the order died without becoming a position. A duplicate
@@ -217,6 +242,46 @@ _PRIOR_INSTANCE_ORDER_EXTRA = 'prior_instance_order'
 #: Slack when comparing an executed quantity with zero: the quantities are
 #: exact decimal strings, the slack only absorbs the float round-trip.
 _FILL_EPS = 1e-9
+
+
+def _writes_still_needed(
+        writes: list[TradingStopWrite], now_ms: int,
+) -> list[TradingStopWrite]:
+    """The journalled writes of a position a fire the run can still be asked about may have stood on.
+
+    A fired stop's execution can be delivered late, by up to
+    :data:`_HANDOVER_RECORD_RETENTION_MS` (the backfill after an outage). The
+    venue carried the newest write it surely took (answered no later than
+    :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS` before the
+    execution) or one sent after it: the writes before the newest one surely
+    taken by the start of that reach stood on no execution inside it. Every
+    later write stays, answered or not.
+    """
+    reach = now_ms - _HANDOVER_RECORD_RETENTION_MS
+    surely = [position for position, write in enumerate(writes)
+              if write.answered_ms is not None
+              and write.answered_ms + VENUE_CLOCK_LEAD_MAX_MS <= reach]
+    return writes[surely[-1]:] if surely else list(writes)
+
+
+def _handover_levels(record: dict, name: str) -> 'Triple | None':
+    """The owner levels a handover journals under ``name``; ``None`` when unreadable.
+
+    ``'superseded'``: the levels the superseded row's writer sent;
+    ``'levels'``: the levels the replacement's write sends.
+    """
+    levels = record.get(name)
+    if not isinstance(levels, list) or len(levels) != 3:
+        return None
+    parsed: list[float | None] = []
+    for level in levels:
+        if level is None:
+            parsed.append(None)
+        elif isinstance(level, (int, float)) and not isinstance(level, bool):
+            parsed.append(float(level))
+        else:
+            return None
+    return parsed[0], parsed[1], parsed[2]
 
 
 class _ExecutionMixin(_BybitBase, ABC):
@@ -1525,8 +1590,26 @@ class _ExecutionMixin(_BybitBase, ABC):
         every row of it still live is released, as the position is flat and
         the stop it carried until then is the one a late fire belongs to.
 
+        The rows of the stop a modify replaces are released before the write
+        leaves, while the venue carries that stop until it takes the write:
+        their handover to the new row is journalled in the same transaction
+        (:meth:`_open_bracket_handovers`) and keeps a fire of the old stop
+        theirs, or ambiguous where the venue may have taken the write already,
+        until the venue is known to no longer carry their levels (a landed
+        write of other owner levels or of the replacement itself, a flat
+        position, or a venue view, :meth:`_settle_bracket_handovers`). A write
+        that never took effect takes the handover back with the rows it
+        restores; one whose outcome stays unknown leaves it pending.
+
+        The write is journalled as one of the position's before it leaves,
+        and answered once the venue took it (:meth:`_open_trading_stop_write`):
+        the position carries the stop that stood before until then. A write
+        that never took effect is taken out again.
+
         :param supersedes: Active ownership rows of the trading stop this
-            attach replaces (a modify). They are released in the same store
+            attach replaces under another dispatch id than its own (a modify
+            re-attaches its own row in place, which is not among them). They
+            are released in the same store
             transaction that persists the new row, so neither a protective
             fill nor a persistence failure / crash ever leaves zero or two
             active owners of this exit.
@@ -1540,8 +1623,17 @@ class _ExecutionMixin(_BybitBase, ABC):
         sl_price = (round_price(intent.sl_price, market.tick_size_str)
                     if intent.sl_price is not None else None)
         trail_distance = self._trail_distance(market, intent.trail_offset)
+        owner_levels: Triple = (
+            float(tp_price) if tp_price is not None else None,
+            float(sl_price) if sl_price is not None else None,
+            float(trail_distance) if trail_distance is not None else None,
+        )
         prior_owner: OrderRow | None = None
+        own_row: OrderRow | None = None
         own_extras: dict[str, float | int] = {BRACKET_OWN_WIRE_QTY_EXTRA: float(qty)}
+        # Read before the rows below are released or written again: a row
+        # written again loses the guard's record persisted on it.
+        prior = self._trading_stop_prior_state(int(_NETTING_LEG_ID))
         if self.store_ctx is not None:
             with self._journal_transaction():
                 prior_owner = self.store_ctx.get_order(own_coid)
@@ -1573,6 +1665,13 @@ class _ExecutionMixin(_BybitBase, ABC):
                     oca_type=intent.oca_type,
                     extra_payload=own_extras,
                 )
+                own_row = self.store_ctx.get_order(own_coid)
+                assert own_row is not None
+                self._open_bracket_handovers(superseded, own_row, owner_levels, market)
+        attach = self._open_trading_stop_write(
+            int(_NETTING_LEG_ID), (tp_price is not None, sl_price is not None,
+                                   trail_distance is not None),
+            () if own_row is None else (own_row,), prior)
 
         def attach_reject(
                 msg: str, *, moot: bool, level_crossed: bool = False,
@@ -1598,6 +1697,8 @@ class _ExecutionMixin(_BybitBase, ABC):
                 for superseded_row in superseded:
                     self._restore_netting_ownership(
                         superseded_row.client_order_id, superseded_row)
+                self._restore_bracket_handovers(superseded)
+            self._drop_trading_stop_write(attach)
 
         def release_ownership_on_flat() -> None:
             if self.store_ctx is None:
@@ -1608,6 +1709,8 @@ class _ExecutionMixin(_BybitBase, ABC):
                     row = self.store_ctx.get_order(coid)
                     if row is not None and row.closed_ts_ms is None:
                         self._release_netting_ownership(coid)
+            # A flat position carries no trading stop.
+            self._venue_proved_bare(int(_NETTING_LEG_ID))
 
         protects = 'buy' if intent.side == 'sell' else 'sell'
         try:
@@ -1660,6 +1763,11 @@ class _ExecutionMixin(_BybitBase, ABC):
                 raise attach_reject(
                     f"stayed unresolved after a transport failure: {e}",
                     moot=False) from e
+        # The venue carries this write: no stop of other owner levels stands,
+        # and none this row took over.
+        self._settle_bracket_handovers_logged(
+            int(_NETTING_LEG_ID), owner_levels, replacement_coid=own_coid)
+        self._answer_trading_stop_write(attach)
         if self.store_ctx is not None:
             self.store_ctx.log_event(
                 'trading_stop_attached', client_order_id=own_coid,
@@ -1786,10 +1894,13 @@ class _ExecutionMixin(_BybitBase, ABC):
         except BybitAPIError as e:
             self._settle_trading_stop_write(key, levels, e, write=write)
             if e.ret_code == 34040:
-                self._trading_stop_landed(idx, merged, key)
+                self._trading_stop_landed(idx, merged, key, owner)
             elif e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 self._trading_stop_outcome_unknown(idx)
-            elif not is_trading_stop_zero_position_reject(e):
+            elif is_trading_stop_zero_position_reject(e):
+                # A flat position carries no trading stop, a handed-over one neither.
+                self._venue_proved_bare(idx)
+            else:
                 self._owner_trading_stop_refused(idx, update)
             raise
         except VenueWritesQuarantinedError:
@@ -1801,7 +1912,7 @@ class _ExecutionMixin(_BybitBase, ABC):
             self._trading_stop_outcome_unknown(idx)
             raise
         self._settle_trading_stop_write(key, levels, None, write=write)
-        self._trading_stop_landed(idx, merged, key)
+        self._trading_stop_landed(idx, merged, key, owner)
 
     def _settle_trading_stop_write(
             self, key: str, levels: ProtectionLevels,
@@ -1874,14 +1985,10 @@ class _ExecutionMixin(_BybitBase, ABC):
         on the position (:meth:`~_FailsafeMixin._trading_stop_merged_with`).
         """
         idx = int(_NETTING_LEG_ID)
-        merged = self._trading_stop_merged_with(idx, market, (
+        owner: Triple = (
             float(tp_price) if tp_price is not None else None,
             float(sl_price) if sl_price is not None else None,
             float(trail_distance) if trail_distance is not None else None,
-        ))
-        tp_want, sl_want, trail_want = (
-            round_price(level, market.tick_size_str) if level is not None else None
-            for level in merged
         )
         try:
             rows = await self._fetch_position_rows(market)
@@ -1893,10 +2000,25 @@ class _ExecutionMixin(_BybitBase, ABC):
                     continue
             except (TypeError, ValueError):
                 continue
-            return (self._bracket_field_matches(row, 'takeProfit', tp_want)
-                    and self._bracket_field_matches(row, 'stopLoss', sl_want)
-                    and self._bracket_field_matches(row, 'trailingStop', trail_want))
+            return self._position_row_carries(row, idx, market, owner)
         return False
+
+    def _position_row_carries(
+            self, row: dict, idx: int, market: InstrumentInfo, owner: 'Triple',
+    ) -> bool:
+        """Whether position ``row`` shows the trading stop a write of ``owner`` sends.
+
+        The levels compared are the write's merge with a native fail-safe stop
+        on the position (:meth:`~_FailsafeMixin._trading_stop_merged_with`),
+        on the tick grid.
+        """
+        tp_want, sl_want, trail_want = (
+            round_price(level, market.tick_size_str) if level is not None else None
+            for level in self._trading_stop_merged_with(idx, market, owner)
+        )
+        return (self._bracket_field_matches(row, 'takeProfit', tp_want)
+                and self._bracket_field_matches(row, 'stopLoss', sl_want)
+                and self._bracket_field_matches(row, 'trailingStop', trail_want))
 
     @staticmethod
     def _bracket_field_matches(
@@ -1968,6 +2090,452 @@ class _ExecutionMixin(_BybitBase, ABC):
         if snapshot.closed_ts_ms is not None:
             self.store_ctx.close_order(coid)
 
+    def _bracket_handover_records(self) -> dict[str, dict]:
+        """Every journalled trading-stop handover of the run, by superseded row lifetime.
+
+        See :data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`; empty
+        without a journal.
+        """
+        if self.store_ctx is None:
+            return {}
+        return self.store_ctx.keyed_events_for_run_id(BRACKET_HANDOVERS_EVENT)
+
+    def _open_bracket_handovers(
+            self, superseded: 'Sequence[OrderRow]', replacement: 'OrderRow', owner: 'Triple',
+            market: InstrumentInfo,
+    ) -> None:
+        """Journal, before the replacement's write leaves, that the superseded stops may stand.
+
+        One pending handover per superseded row lifetime
+        (:func:`~pynecore_bybit.helpers.bracket_lifetime_key`), naming the
+        replacement row's lifetime, the owner levels the superseded row's
+        writer sent (:meth:`_sent_owner_levels`) and the ones the
+        replacement's write sends, in the transaction that releases the rows
+        and persists the replacement (:meth:`_stale_bracket_handovers` purged
+        with them). Without a superseded row the handover journal is not
+        touched.
+        """
+        if self.store_ctx is None or not superseded:
+            return
+        stale = self._stale_bracket_handovers(self._bracket_handover_records())
+        self.store_ctx.replace_keyed_events(
+            BRACKET_HANDOVERS_EVENT,
+            {bracket_lifetime_key(row): {
+                'idx': int(_NETTING_LEG_ID), 'replacement': replacement.client_order_id,
+                'replacement_since': bracket_stood_since_ms(replacement),
+                'superseded': list(self._sent_owner_levels(row, market)),
+                'levels': list(owner), 'until_ms': None,
+            } for row in superseded},
+            removed=stale,
+        )
+
+    @staticmethod
+    def _stale_bracket_handovers(records: dict[str, dict]) -> list[str]:
+        """The keys of the handovers settled longer ago than :data:`_HANDOVER_RECORD_RETENTION_MS`."""
+        now_ms = int(epoch_time() * 1000)
+        return [
+            key for key, record in records.items()
+            if isinstance(until := record.get('until_ms'), int)
+            and until < now_ms - _HANDOVER_RECORD_RETENTION_MS
+        ]
+
+    def _sent_owner_levels(self, row: 'OrderRow', market: InstrumentInfo) -> 'Triple':
+        """The owner levels the writer of netting ownership ``row`` sent (:meth:`_row_trading_stop`)."""
+        tp, sl, trail = self._row_trading_stop(row, market)
+        return (float(tp) if tp is not None else None, float(sl) if sl is not None else None,
+                float(trail) if trail is not None else None)
+
+    def _row_trading_stop(
+            self, row: 'OrderRow', market: InstrumentInfo,
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+        """The take-profit, stop-loss and trailing distance the writer of netting ownership ``row`` sent.
+
+        Converted the way :meth:`_execute_exit_trading_stop` sends them: the
+        take-profit and stop-loss on the tick grid, the trailing offset as a
+        venue distance (:meth:`_trail_distance`).
+        """
+        extras = row.extras or {}
+
+        def level(name: str) -> Decimal | None:
+            value = extras.get(name)
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return None
+            return round_price(float(value), market.tick_size_str)
+
+        offset = extras.get(EXTRAS_KEY_BRACKET_OWN_TRAIL_OFFSET)
+        trail = (self._trail_distance(market, float(offset))
+                 if isinstance(offset, (int, float)) and not isinstance(offset, bool) else None)
+        return level(EXTRAS_KEY_BRACKET_OWN_TP), level(EXTRAS_KEY_BRACKET_OWN_SL), trail
+
+    def _restore_bracket_handovers(self, superseded: 'Sequence[OrderRow]') -> None:
+        """Take back the handovers :meth:`_open_bracket_handovers` journalled: the write never took effect.
+
+        The superseded rows are live again, each in the lifetime it had.
+        Without a superseded row the handover journal is not touched.
+        """
+        if self.store_ctx is None or not superseded:
+            return
+        self.store_ctx.replace_keyed_events(
+            BRACKET_HANDOVERS_EVENT, {},
+            removed=[bracket_lifetime_key(row) for row in superseded],
+        )
+
+    def _settle_bracket_handovers(
+            self, idx: int, carried: 'Triple | None', *, until_ms: int | None = None,
+            replacement: 'OrderRow | None' = None,
+    ) -> None:
+        """End the pending handovers of position ``idx`` whose superseded levels the venue no longer carries.
+
+        A trading-stop write the venue took replaces the position's whole
+        trading stop, the owner levels it was merged with (``carried``)
+        winning their fields: a handover ends unless those are the levels the
+        superseded row's writer sent, which the venue then still carries (a
+        fail-safe write merged before the replacement took over the owner
+        layer, or an older write of the superseded stop landing late). A
+        handover to the row whose own write it was (``replacement``) ends
+        whatever its levels: what stands is that write. A flat position
+        (``carried`` ``None``) carries no trading stop at all, and ends every
+        handover. The venue may have taken the write at any time up to its
+        answer, so a handover ends now (local clock) by default.
+
+        :param until_ms: When the venue was known to no longer carry the
+            levels, if earlier than now.
+        :param replacement: The row whose write ``carried`` was.
+        """
+        if self.store_ctx is None:
+            return
+        end_ms = int(epoch_time() * 1000) if until_ms is None else until_ms
+        own = (None if replacement is None
+               else (replacement.client_order_id, bracket_stood_since_ms(replacement)))
+        records = self._bracket_handover_records()
+        settled = {
+            key: {**record, 'until_ms': end_ms}
+            for key, record in records.items()
+            if record.get('idx') == idx and record.get('until_ms') is None
+            and (carried is None
+                 or (record.get('replacement'), record.get('replacement_since')) == own
+                 or ((superseded := _handover_levels(record, 'superseded')) is not None
+                     and superseded != carried))
+        }
+        if not settled:
+            return
+        with self._journal_transaction():
+            self.store_ctx.replace_keyed_events(BRACKET_HANDOVERS_EVENT, settled,
+                                                removed=self._stale_bracket_handovers(records))
+
+    def _settle_bracket_handovers_logged(
+            self, idx: int, carried: 'Triple | None', *, replacement_coid: str | None = None,
+    ) -> None:
+        """:meth:`_settle_bracket_handovers` for a venue outcome that stands whatever the journal does.
+
+        A write the venue took, or a position the venue proved flat, is the
+        outcome the caller acts on: a failed journal read or write is logged
+        and leaves the handovers pending, which a later landed write, a flat
+        position or a venue view settles.
+
+        :param replacement_coid: The live ownership row whose write ``carried`` was.
+        """
+        try:
+            replacement = (self.store_ctx.get_order(replacement_coid)
+                           if self.store_ctx is not None and replacement_coid is not None
+                           else None)
+            self._settle_bracket_handovers(idx, carried, replacement=replacement)
+        except sqlite3.Error as exc:
+            logger.error(
+                "Bybit trading-stop handovers of position %s could not be settled (%s); "
+                "they stay pending until a later write or view settles them", idx, exc,
+            )
+
+    def _venue_proved_bare(self, idx: int) -> None:
+        """Record that the venue proved position ``idx`` carries no trading stop now.
+
+        A flat position (a zero-position reject, a flat view, the flat sweep),
+        a one-way position that flipped side, and a "not modified" answer to a
+        clear each prove it: the venue takes a position's trading stop off
+        with the position. That ends every pending handover of the position
+        (:meth:`_settle_bracket_handovers_logged`), and the position's write
+        history (:data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`)
+        gets an answered entry putting no field on it, sent and answered now:
+        the venue carried none of the run's fields by now plus
+        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS` (venue clock),
+        whatever an earlier write of unknown outcome did. A position without
+        a history gets none, and neither does one whose newest entry already
+        put no field on it and was answered: nothing new is proven. A failed
+        journal read or write is logged.
+        """
+        self._settle_bracket_handovers_logged(idx, None)
+        if self.store_ctx is None:
+            return
+        key = str(idx)
+        try:
+            writes = trading_stop_writes(self._trading_stop_write_records().get(key))
+            if not writes or (writes[-1].answered_ms is not None
+                              and not any(writes[-1].fields) and not writes[-1].owners):
+                return
+            now_ms = int(epoch_time() * 1000)
+            write_id = max(write.write_id for write in writes) + 1
+            writes = _writes_still_needed(writes, now_ms)
+            writes.append(TradingStopWrite(write_id, now_ms, now_ms, (False, False, False),
+                                           now_ms, ()))
+            with self._journal_transaction():
+                self.store_ctx.replace_keyed_events(TRADING_STOP_WRITES_EVENT, {key: {
+                    'idx': idx, 'writes': [write.as_list() for write in writes]}})
+        except sqlite3.Error as exc:
+            logger.error(
+                "Bybit trading-stop history of position %s could not record the bare "
+                "position (%s)", idx, exc,
+            )
+
+    def _trading_stop_write_records(self) -> dict[str, dict]:
+        """Every position's journalled record of trading-stop writes, by ``positionIdx`` as text.
+
+        See :data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`; empty
+        without a journal.
+        """
+        if self.store_ctx is None:
+            return {}
+        return self.store_ctx.keyed_events_for_run_id(TRADING_STOP_WRITES_EVENT)
+
+    def _open_trading_stop_write(
+            self, idx: int, fields: tuple[bool, bool, bool], owners: 'Sequence[OrderRow]',
+            prior: TradingStopPrior | None = None,
+    ) -> tuple[int, int] | None:
+        """Journal, before a trading-stop write of position ``idx`` leaves, that it left.
+
+        The position's record (see
+        :data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`) gets an
+        entry with the fields the write puts on the position, the lifetimes
+        of the ownership rows whose bracket it attaches (``owners``) and what
+        the position carried for the run's exits right before it (``prior``,
+        :meth:`_trading_stop_prior_state`), its answer unknown, under an id
+        no other write of the record has. On a hedge leg the core sends the
+        leg's levels merged over every exit owning it, so the entry also
+        keeps the fields each owner's own row declares. Every owner's
+        quantity is kept as its row holds it now. The
+        entries no fire the run can still be asked about may have stood on
+        are left out (:func:`_writes_still_needed`).
+
+        A failed journal read or write is logged and the write leaves all
+        the same, as it did before the journal held writes: the history then
+        misses it, and the rows it attaches count as written before the
+        journal (:func:`~pynecore_bybit.events._legacy_write`).
+
+        :return: ``(idx, write id)``, for :meth:`_answer_trading_stop_write`
+            and :meth:`_drop_trading_stop_write`; ``None`` without a journal
+            entry.
+        """
+        if self.store_ctx is None:
+            return None
+        now_ms = int(epoch_time() * 1000)
+        key = str(idx)
+        try:
+            writes = trading_stop_writes(self._trading_stop_write_records().get(key))
+            write_id = max((write.write_id for write in writes), default=0) + 1
+            writes = _writes_still_needed(writes, now_ms)
+            writes.append(TradingStopWrite(
+                write_id, now_ms, None, fields, now_ms,
+                tuple(bracket_lifetime_key(row) for row in owners), prior,
+                () if idx == int(_NETTING_LEG_ID)
+                else tuple((bracket_lifetime_key(row), self._row_declared_fields(row))
+                           for row in owners),
+                tuple((bracket_lifetime_key(row), float(row.qty), bracket_wire_qty(row))
+                      for row in owners)))
+            with self._journal_transaction():
+                self.store_ctx.replace_keyed_events(TRADING_STOP_WRITES_EVENT, {key: {
+                    'idx': idx, 'writes': [write.as_list() for write in writes]}})
+        except sqlite3.Error as exc:
+            logger.error(
+                "Bybit trading-stop write of position %s could not be journalled (%s); "
+                "it is sent all the same", idx, exc,
+            )
+            return None
+        return idx, write_id
+
+    def _row_declared_fields(self, row: 'OrderRow') -> tuple[bool, bool, bool]:
+        """Whether an ownership row's own levels declare the take profit, stop loss and trailing stop."""
+        return (self._row_owns_fired_field(row, LegType.TAKE_PROFIT),
+                self._row_owns_fired_field(row, LegType.STOP_LOSS),
+                self._row_owns_fired_field(row, LegType.TRAILING_STOP))
+
+    def _trading_stop_prior_state(
+            self, idx: int, rewritten: 'Sequence[OrderRow]' = (),
+    ) -> TradingStopPrior | None:
+        """What position ``idx`` carries for the run's exits before the write about to leave.
+
+        Read from the protection guard's record of the position's trading
+        stop (:data:`~pynecore.core.broker.protection_guard.POSITION_PROTECTION_LEVELS_EXTRA`
+        on the live row it persists on), before the guard records the new
+        write (:meth:`_post_trading_stop`, :meth:`~_PositionsMixin.amend_bracket`
+        record it after this call): every trading-stop write of the position
+        moves the record onto the row it persists its levels on (on the
+        one-way position the writing exit's ownership row, or one of the
+        run's entry rows when it leaves no exit levels; on a hedge leg one of
+        the run's entry rows, :meth:`~_ProtectionMixin._trading_stop_write_owner`),
+        and the venue answering it marks the write landed.
+        Known only while the newest write of the record landed (its
+        ``confirmed`` one, with no write of unknown outcome after it): that
+        write is what the position carries. Its exits' own levels are the
+        owner layer's (:meth:`~_FailsafeMixin._owner_layer_levels`), read
+        before the new write records its own. The venue answered it no later
+        than the record's last change (``written_at``).
+
+        Each holder is credited with the fields its own levels declared, never
+        with a field of the merged write only another exit asked for. A hedge
+        leg's exit the write about to leave writes again (``rewritten``: the
+        core persisted its new levels before this call) declared what its
+        last journalled write of the leg recorded; without one, the fields of
+        the merged write no other holder declares.
+
+        :return: ``None`` without a journal, without such a record (a flat or
+            flipped position the guard forgot), while its newest write's
+            outcome is unknown, or when the run's trading stops predate the
+            owner layer.
+        """
+        if self.store_ctx is None:
+            return None
+        owner = self._owner_layer_levels(idx)
+        if owner is None:
+            return None
+        key = trading_stop_key(idx)
+        for row in self.store_ctx.iter_live_orders():
+            record = (row.extras or {}).get(POSITION_PROTECTION_LEVELS_EXTRA)
+            if isinstance(record, dict) and record.get('key') == key:
+                break
+        else:
+            return None
+        gens = [item[0] for item in record.get('writes') or ()
+                if isinstance(item, list) and item and isinstance(item[0], int)]
+        confirmed = record.get('confirmed')
+        if record.get('unresolved') or not gens or confirmed != max(gens):
+            return None
+        written_at = record.get('written_at')
+        at_ms = (int(written_at * 1000) + 1
+                 if isinstance(written_at, (int, float)) and not isinstance(written_at, bool)
+                 and written_at > 0 else 0)
+        fields = (owner[0] is not None, owner[1] is not None, owner[2] is not None)
+        if idx == int(_NETTING_LEG_ID):
+            holders = (((bracket_lifetime_key(row), fields),) if row.state == STATE_BRACKET_OWN
+                       and str((row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_LEG_ID)) == str(idx)
+                       else ())
+            return TradingStopPrior(holders, fields, at_ms)
+        again = {row.client_order_id for row in rewritten}
+        standing = [live for live in iter_active_bracket_ownerships(self.store_ctx)
+                    if str((live.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_LEG_ID)) == str(idx)
+                    and bracket_stood_since_ms(live) < at_ms]
+        kept = {bracket_lifetime_key(live): self._row_declared_fields(live)
+                for live in standing if live.client_order_id not in again}
+        last: dict[str, tuple[bool, bool, bool]] = {}
+        for write in trading_stop_writes(self._trading_stop_write_records().get(str(idx))):
+            for holder in write.owners:
+                last[holder] = write.owner_fields(holder)
+        exclusive = tuple(fields[position] and not any(declared[position]
+                                                       for declared in kept.values())
+                          for position in range(3))
+        holders = tuple(
+            (key, kept[key] if key in kept else last.get(key, exclusive))
+            for key in (bracket_lifetime_key(live) for live in standing))
+        return TradingStopPrior(
+            tuple((key, (declared[0] and fields[0], declared[1] and fields[1],
+                         declared[2] and fields[2])) for key, declared in holders),
+            fields, at_ms)
+
+    def _answer_trading_stop_write(self, opened: tuple[int, int] | None) -> None:
+        """Journal that the venue answered the write :meth:`_open_trading_stop_write` journalled as taken.
+
+        An answered write putting the same fields on for the same rows as the
+        answered write right before it joins that one's entry. The write
+        stands whatever the journal does: a failed journal write is logged
+        and leaves the answer unknown, so fires are judged as if the venue
+        may not have taken it yet.
+        """
+        self._rewrite_trading_stop_write(opened, answered_ms=int(epoch_time() * 1000))
+
+    def _drop_trading_stop_write(self, opened: tuple[int, int] | None) -> None:
+        """Take the write :meth:`_open_trading_stop_write` journalled out again: it never took effect."""
+        self._rewrite_trading_stop_write(opened, answered_ms=None)
+
+    def _rewrite_trading_stop_write(
+            self, opened: tuple[int, int] | None, *, answered_ms: int | None,
+    ) -> None:
+        """Answer (``answered_ms``) or drop (``None``) the write ``opened`` names.
+
+        A failed journal read or write is logged: the venue outcome stands,
+        an entry left unanswered keeps the fires of its write's band
+        ambiguous where it changed the fired field, and one left after a
+        write that never took effect only widens that band.
+        """
+        if self.store_ctx is None or opened is None:
+            return
+        idx, write_id = opened
+        try:
+            key = str(idx)
+            record = self._trading_stop_write_records().get(key)
+            writes = trading_stop_writes(record)
+            if record is None or all(write.write_id != write_id for write in writes):
+                return
+            kept: list[TradingStopWrite] = []
+            for write in writes:
+                if write.write_id != write_id:
+                    kept.append(write)
+                    continue
+                if answered_ms is None:
+                    continue
+                write = write._replace(answered_ms=answered_ms)
+                before = kept[-1] if kept else None
+                if (before is not None and before.answered_ms is not None
+                        and (before.fields, before.owners, before.declared, before.sizes)
+                        == (write.fields, write.owners, write.declared, write.sizes)):
+                    kept[-1] = before._replace(
+                        answered_ms=min(before.answered_ms, answered_ms),
+                        last_sent_ms=max(before.last_sent_ms, write.last_sent_ms))
+                else:
+                    kept.append(write)
+            with self._journal_transaction():
+                self.store_ctx.replace_keyed_events(TRADING_STOP_WRITES_EVENT, {key: {
+                    **record, 'writes': [write.as_list() for write in kept]}})
+        except sqlite3.Error as exc:
+            logger.error(
+                "Bybit trading-stop write %s of position %s could not be %s in the journal (%s)",
+                write_id, idx, 'answered' if answered_ms is not None else 'withdrawn', exc,
+            )
+
+    def _settle_bracket_handovers_by_view(
+            self, idx: int, row: dict, gone: bool, market: InstrumentInfo,
+    ) -> None:
+        """Settle the pending handovers of position ``idx`` a venue view proves ended.
+
+        A position that closed or flipped carries no trading stop (``gone``,
+        :meth:`_venue_proved_bare`), and a view showing the levels a pending replacement's write sends
+        (:meth:`_position_row_carries`), not those of the row it superseded,
+        shows that write landed: either
+        way none of the superseded stops stands
+        (:meth:`_settle_bracket_handovers`). A view showing anything else
+        proves nothing: the write may not have landed, and the old stop may
+        still stand. The caller passes only views that postdate the bot's own
+        writes of the position. A failed journal write is logged
+        (:meth:`_settle_bracket_handovers_logged`).
+
+        :param gone: Whether the view shows the position flat, or on the other
+            side than the stop protects.
+        """
+        pending = [
+            record for record in self._bracket_handover_records().values()
+            if record.get('idx') == idx and record.get('until_ms') is None
+        ]
+        if gone:
+            self._venue_proved_bare(idx)
+            return
+        if not pending:
+            return
+        for record in pending:
+            levels = _handover_levels(record, 'levels')
+            superseded = _handover_levels(record, 'superseded')
+            if (levels is not None and superseded is not None
+                    and self._position_row_carries(row, idx, market, levels)
+                    and not self._position_row_carries(row, idx, market, superseded)):
+                self._settle_bracket_handovers_logged(idx, levels)
+                return
+
     def _owned_netting_stop_rows(self, pine_id: str, from_entry: str | None) -> list:
         """Active netting (leg id '0') ownership rows of one exit intent."""
         if self.store_ctx is None:
@@ -1983,13 +2551,16 @@ class _ExecutionMixin(_BybitBase, ABC):
     async def _clear_position_trading_stop(
             self, market: InstrumentInfo, *, context_coid: str,
             row_coid: str | None,
-    ) -> None:
+    ) -> bool:
         """Clear the one-way position's trading stop (benign-tolerant).
 
         An already-clear bracket ("not modified") and a vanished position
         are both no-ops; a server-side / transport ambiguity parks as
         disposition-unknown keyed on the ownership row's coid so the
         cancel-tentative machine retries the clear.
+
+        :return: Whether the venue took the clear; ``False`` on a benign
+            no-op, which changed nothing on the position.
         """
         try:
             await self._post_trading_stop(
@@ -1998,7 +2569,7 @@ class _ExecutionMixin(_BybitBase, ABC):
             )
         except BybitAPIError as e:
             if is_benign_trading_stop_reject(e):
-                return
+                return False
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 raise OrderDispositionUnknownError(
                     f"Bybit trading-stop clear server-side failure for "
@@ -2016,6 +2587,39 @@ class _ExecutionMixin(_BybitBase, ABC):
                 f"{context_coid}; disposition unknown",
                 client_order_id=context_coid, cause=e,
             ) from e
+        return True
+
+    async def _remove_owned_trading_stop(
+            self, market: InstrumentInfo, rows: 'Sequence[OrderRow]', *, context_coid: str,
+    ) -> None:
+        """Clear the one-way position's trading stop to take the brackets of netting ownership ``rows`` off.
+
+        The position has one trading stop: the clear takes every live
+        exit's levels off it, the other live netting exits' included. It is
+        journalled as one of the position's writes, putting no field on it
+        (:meth:`_open_trading_stop_write`). A benign no-op answers it all the
+        same: "not modified" proves the position already carried nothing, and
+        a zero-position reject that it is flat (:meth:`_venue_proved_bare`), so
+        an earlier clear of unknown outcome is settled too. A write that cannot
+        have taken anything off (a refusal, or one the quarantine kept from
+        leaving) is taken out again, one of unknown outcome stays unanswered.
+        """
+        cleared = self._open_trading_stop_write(
+            int(_NETTING_LEG_ID), (False, False, False), (),
+            self._trading_stop_prior_state(int(_NETTING_LEG_ID)))
+        try:
+            taken = await self._clear_position_trading_stop(
+                market, context_coid=context_coid,
+                row_coid=rows[0].client_order_id if rows else None,
+            )
+        except OrderDispositionUnknownError:
+            raise
+        except BaseException:
+            self._drop_trading_stop_write(cleared)
+            raise
+        self._answer_trading_stop_write(cleared)
+        if not taken:
+            self._venue_proved_bare(int(_NETTING_LEG_ID))
 
     def _entry_coid_for(self, from_entry: str) -> str | None:
         """Resolve the live entry row's coid for a Pine entry id."""
@@ -2397,11 +3001,8 @@ class _ExecutionMixin(_BybitBase, ABC):
     async def _clear_owned_trading_stop(
             self, market: InstrumentInfo, row,
     ) -> None:
-        """Clear one owned netting trading stop + release its row."""
-        await self._clear_position_trading_stop(
-            market, context_coid=row.client_order_id,
-            row_coid=row.client_order_id,
-        )
+        """Clear one owned netting trading stop + release its row (:meth:`_remove_owned_trading_stop`)."""
+        await self._remove_owned_trading_stop(market, [row], context_coid=row.client_order_id)
         self._release_netting_ownership(row.client_order_id)
         if self.store_ctx is not None:
             self.store_ctx.log_event(
@@ -3184,13 +3785,20 @@ class _ExecutionMixin(_BybitBase, ABC):
         The trading stop is a position attribute with full-replacement
         write semantics: while the new intent still trails, the fresh
         attach simply overwrites the old values — no cancel window ever
-        leaves the position unprotected. The old attach's ownership rows
-        (their coid derives from the OLD envelope, so the new attach cannot
-        upsert them) are handed to the attach as ``supersedes``: released
-        in the same store transaction that persists the new row, and
-        restored when the new write never took effect, since the venue then
-        still carries the old stop. When the new shape dropped the trail,
-        the attribute is explicitly cleared — even with no ownership row on
+        leaves the position unprotected. The core builds ``old`` and ``new``
+        from the exit's pinned dispatch anchor
+        (:meth:`~pynecore.core.broker.sync_engine.OrderSyncEngine._build_envelope`),
+        so their attach ids are the same: the attach re-attaches the exit's
+        own live row in place, and the venue carries the old levels until it
+        takes the write (the position's journalled writes,
+        :data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`, keep that
+        apart). An ownership row of the exit under another dispatch id (an
+        earlier dispatch whose row is still live) is handed to the attach as
+        ``supersedes``: released in the same store transaction that persists
+        the new row, and restored when the new write never took effect,
+        since the venue then still carries the old stop. When the new shape
+        dropped the trail, the attribute is explicitly cleared
+        (:meth:`_remove_owned_trading_stop`) — even with no ownership row on
         the books, a crash window may have left the venue attribute set —
         before the order-leg path takes over through the same
         :meth:`execute_exit` dispatch.
@@ -3200,10 +3808,8 @@ class _ExecutionMixin(_BybitBase, ABC):
         rows = self._owned_netting_stop_rows(old_intent.pine_id, old_intent.from_entry)
         if trail_new:
             return await self._execute_exit(new, supersedes=tuple(rows))
-        await self._clear_position_trading_stop(
-            market, context_coid=old.client_order_id(KIND_EXIT_SL),
-            row_coid=rows[0].client_order_id if rows else None,
-        )
+        await self._remove_owned_trading_stop(
+            market, rows, context_coid=old.client_order_id(KIND_EXIT_SL))
         for row in rows:
             self._release_netting_ownership(row.client_order_id)
         return await self.execute_exit(new)

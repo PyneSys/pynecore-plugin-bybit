@@ -197,6 +197,19 @@ _OWNED_FIELDS = {
 }
 
 
+def _row_owns_field(row: 'OrderRow', leg: LegType) -> bool:
+    """Whether a bracket-ownership row puts the field of a fired ``leg`` on the venue.
+
+    A fired stop-loss is the ``stopLoss`` field, a fired trailing stop the
+    ``trailingStop`` field: a trailing-only row sends no static stop. A row
+    the core guards in software carries no venue bracket.
+    """
+    extras = row.extras or {}
+    name = _OWNED_FIELDS.get(leg)
+    return (name is not None and extras.get(name) is not None
+            and not extras.get(EXTRAS_KEY_BRACKET_OWN_SOFTWARE))
+
+
 def _float_or_none(raw: object) -> float | None:
     """A journalled level, ``None`` when absent or unreadable."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -643,6 +656,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         layers.take_off(removed)
         layers.note_ref(ref)
         merged = self._merged_trading_stop(layers, market)
+        owner = layers.owner
         unchanged = merged == layers.landed
         written = (snapshot, *folded)
         stands: dict[str, dict] = {}
@@ -696,7 +710,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             if e.ret_code == 34040:
                 # "Not modified": the venue already carries the merge.
                 self._settle_protection(key, levels, write=write)
-                self._trading_stop_landed(idx, merged, key)
+                self._trading_stop_landed(idx, merged, key, owner)
                 log_puts(sent=True)
                 return
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
@@ -711,6 +725,8 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             refused()
             if is_trading_stop_zero_position_reject(e):
                 self._forget_protection(key)
+                # A flat position carries no trading stop, a handed-over one neither.
+                self._venue_proved_bare(idx)
                 raise BybitError(
                     f"native fail-safe stop refused for parent {ref!r}: position {idx} "
                     f"is flat on the venue ({e})") from e
@@ -729,7 +745,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                 ) from e
             raise
         self._settle_protection(key, levels, write=write)
-        self._trading_stop_landed(idx, merged, key)
+        self._trading_stop_landed(idx, merged, key, owner)
         log_puts(sent=True)
 
     @staticmethod
@@ -1339,6 +1355,18 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         layers.drop_sent(write.merged, write.components)
         self._persist_trading_stop_layers(idx)
 
+    def _owner_layer_levels(self, idx: int) -> Triple | None:
+        """The owner levels the exits' writers asked position ``idx`` for last, as sent.
+
+        ``(None, None, None)`` when no exit wrote the position; ``None`` when
+        the run's trading stops predate the layers, which then hold no record
+        of them (:meth:`_trading_stop_layers_map`).
+        """
+        layers = self._trading_stop_layers_map().get(idx)
+        if self._trading_stop_layers_legacy:
+            return None
+        return _NONE3 if layers is None else layers.owner
+
     def _trading_stop_merged_with(
             self, idx: int, market: 'InstrumentInfo', owner: Triple,
     ) -> Triple:
@@ -1348,11 +1376,17 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             return owner
         return self._merged_trading_stop(layers, market, owner=owner)
 
-    def _trading_stop_landed(self, idx: int, merged: Triple, key: str) -> None:
+    def _trading_stop_landed(self, idx: int, merged: Triple, key: str, owner: Triple) -> None:
         """The venue confirmed a write of ``merged`` on position ``idx``.
 
         A position left without any trading stop stays guarded bare while the
         run holds it (:meth:`~_ProtectionMixin._guard_cleared_trading_stop`).
+        The write replaced the position's whole trading stop, its owner levels
+        winning their fields: a stop a modify handed over no longer stands
+        unless these are its own levels
+        (:meth:`~_ExecutionMixin._settle_bracket_handovers_logged`).
+
+        :param owner: The owner levels ``merged`` was merged with.
         """
         layers = self._trading_stop_layers_map().get(idx)
         if layers is not None:
@@ -1363,6 +1397,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                 self._note_failsafe_cover(idx, self._market)
         if merged == _NONE3:
             self._guard_cleared_trading_stop(key, idx)
+        self._settle_bracket_handovers_logged(idx, owner)
 
     def _trading_stop_outcome_unknown(self, idx: int) -> None:
         """A write of position ``idx`` may or may not have landed."""
@@ -1761,18 +1796,73 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                                             -o.looseness, -o.since))
         return best.labels, False
 
+    def _failsafe_stop_may_stand(self, entry: dict, exec_side: str, leg: LegType) -> bool:
+        """Whether a native fail-safe stop may have carried the field a fired stop executed on.
+
+        A fired stop-loss or trailing stop is the fail-safe's possibly when a
+        journalled stand interval of a parent protecting the closed side, with
+        a level for that field, reaches any local time the execution's
+        ``execTime`` can stand for (from ``execTime`` minus
+        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS` to ``execTime``
+        plus :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`, as
+        :meth:`_failsafe_stop_label_at` reads it), a pending interval of a
+        write that may never have landed included; without an ``execTime``,
+        any journalled interval. The stand records hold no take-profit level,
+        and the layers only what the position is made of now: a fired
+        take-profit is the fail-safe's possibly whenever a parent wrote a
+        component on the position for the side it protects since the layers
+        last started over (:attr:`TradingStopLayers.refs`, every component
+        with a profit level among them, a suspended or cleared one included),
+        or a stand record of a parent protecting that side reaches the
+        execution's time.
+        """
+        idx = self._closed_leg(exec_side)
+        protected = 'buy' if exec_side == 'sell' else 'sell'
+        try:
+            exec_ms = int(entry.get('execTime') or 0)
+        except (TypeError, ValueError):
+            exec_ms = 0
+        if leg is LegType.TAKE_PROFIT:
+            layers = self._trading_stop_layers_map().get(idx)
+            if layers is not None and layers.side in (None, protected) and (
+                    layers.refs or any(
+                        levels[1] is not None for levels in (
+                            *layers.failsafes.values(), *layers.clearing.values(),
+                            *layers.suspended.values()))):
+                return True
+            profit_spans = [
+                (since, until)
+                for record in self._failsafe_stop_records().values()
+                if record.get('idx') == idx and record.get('side') == protected
+                for since, until, _stop, _trailing, _exit_id, _effective
+                in _stand_intervals(record)
+            ]
+            if not profit_spans:
+                return False
+            if exec_ms <= 0:
+                return True
+            return _stand_reach(profit_spans, exec_ms - VENUE_CLOCK_LEAD_MAX_MS,
+                                exec_ms + VENUE_CLOCK_TRAIL_MAX_MS) != 'apart'
+        trailing_fire = leg is LegType.TRAILING_STOP
+        spans: list[tuple[int, int | None]] = []
+        for record in self._failsafe_stop_records().values():
+            if record.get('idx') != idx or record.get('side') != protected:
+                continue
+            spans.extend((since, until)
+                         for since, until, stop, trailing, _exit_id, _effective
+                         in _stand_intervals(record)
+                         if (trailing if trailing_fire else stop) is not None)
+        if not spans:
+            return False
+        if exec_ms <= 0:
+            return True
+        return _stand_reach(spans, exec_ms - VENUE_CLOCK_LEAD_MAX_MS,
+                            exec_ms + VENUE_CLOCK_TRAIL_MAX_MS) != 'apart'
+
     @staticmethod
     def _row_owns_fired_field(row: 'OrderRow', leg: LegType) -> bool:
-        """Whether a bracket-ownership row puts the fired field on the venue.
-
-        A fired stop-loss is the ``stopLoss`` field, a fired trailing stop
-        the ``trailingStop`` field: a trailing-only row sends no static stop.
-        A row the core guards in software carries no venue bracket.
-        """
-        extras = row.extras or {}
-        name = _OWNED_FIELDS.get(leg)
-        return (name is not None and extras.get(name) is not None
-                and not extras.get(EXTRAS_KEY_BRACKET_OWN_SOFTWARE))
+        """Whether a bracket-ownership row puts the fired field on the venue (:func:`_row_owns_field`)."""
+        return _row_owns_field(row, leg)
 
     def _failsafe_ever_on_leg(self, idx: int) -> bool:
         """Whether the run journalled a fail-safe stop on position ``idx``."""
@@ -2045,6 +2135,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             layers.take_off(removed)
             layers.suspend(removed)
             merged = self._merged_trading_stop(layers, market)
+            owner = layers.owner
             components = layers.note_sent(merged)
             self._persist_trading_stop_layers(idx)
         if merged == layers.landed:
@@ -2063,7 +2154,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         except BybitAPIError as e:
             if e.ret_code == 34040:
                 self._settle_protection(key, levels, write=write)
-                self._trading_stop_landed(idx, merged, key)
+                self._trading_stop_landed(idx, merged, key, owner)
                 return
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 # The components stay clearing: the next pass sends again.
@@ -2075,6 +2166,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                                          suspended)
             if is_trading_stop_zero_position_reject(e):
                 self._forget_protection(key)
+                self._venue_proved_bare(idx)
             raise
         except VenueWritesQuarantinedError:
             self._settle_protection(key, None, rejected=levels, write=write)
@@ -2086,7 +2178,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             self._trading_stop_outcome_unknown(idx)
             raise
         self._settle_protection(key, levels, write=write)
-        self._trading_stop_landed(idx, merged, key)
+        self._trading_stop_landed(idx, merged, key, owner)
 
     # --- suspended components -----------------------------------------------------
 

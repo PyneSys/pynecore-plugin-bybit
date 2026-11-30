@@ -10,7 +10,7 @@ import re
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from pynecore.core.broker.models import LegType
 from pynecore.core.broker.protection_guard import ProtectionLevels
@@ -257,6 +257,63 @@ BRACKET_OWN_STOOD_SINCE_EXTRA: str = 'stood_since_ms'
 # at the earlier release. ``0`` marks a row whose bracket never stood: its
 # first attach never took effect (:func:`bracket_stood_until_ms`).
 BRACKET_OWN_STOOD_UNTIL_EXTRA: str = 'stood_until_ms'
+
+# Keyed store event holding, per superseded bracket-ownership row lifetime
+# (keyed by :func:`bracket_lifetime_key`), the handover of a netting trading
+# stop to the row of its replacement: a modify releases the old row right
+# before the replacement's write leaves, while the venue carries the old stop
+# until it takes that write. The payload names the position (``idx``), the
+# replacement row's lifetime (``replacement``, its client order id, and
+# ``replacement_since``, the time its bracket has stood since), the owner
+# levels the superseded row's writer sent (``superseded``: take profit, stop
+# loss, trailing distance) and those the replacement's write sends
+# (``levels``), and ``until_ms``, the local time by which the venue was known
+# to no longer carry the superseded row's levels (``None`` while pending).
+# Scoped to the logical run, so a restart finds a handover an earlier process
+# left pending.
+BRACKET_HANDOVERS_EVENT: str = 'bybit_bracket_handovers'
+
+# Keyed store event holding, per position (keyed by its ``positionIdx`` as
+# text: ``'0'`` one-way, ``'1'`` / ``'2'`` the hedge legs), every trading-stop
+# write the run's exits sent to it: ``writes``, a list of ``[write_id, sent_ms,
+# answered_ms, take_profit, stop_loss, trailing, last_sent_ms, owners,
+# prior, declared, sizes]``, oldest first (:class:`TradingStopWrite`): the write's own id
+# within the record, when it left (local clock; journalled before it leaves),
+# when the venue answered it as taken (``None`` while unknown), which of the
+# three fields it puts on the position, the lifetimes
+# (:func:`bracket_lifetime_key`) of the ownership rows whose bracket it
+# attaches (none for a clear or a hedge leg's retirement), what the
+# position carried for the run's exits right before it, as the protection
+# guard's record of the position knew it landed (:class:`TradingStopPrior`:
+# ``[[[holder, take_profit, stop_loss, trailing], ...], take_profit,
+# stop_loss, trailing, at_ms]``, ``None`` when the guard knew none), and on a
+# hedge leg, for each owner, the fields its own levels declare
+# (``[[owner, take_profit, stop_loss, trailing], ...]``; a hedge write sends
+# the leg's levels merged over every exit owning it), and for each owner the
+# quantity its row held when the write left (``[[owner, qty, wire_qty], ...]``,
+# the row's ``qty`` and its :data:`BRACKET_OWN_WIRE_QTY_EXTRA`, ``None``
+# without one): a re-attach of the same row may change it. A write replaces
+# the position's whole trading stop, whichever exit sent it: until the venue
+# took it the position carries what stood before, and it took it no later than
+# its answer plus :data:`VENUE_CLOCK_LEAD_MAX_MS` (venue clock). A write that
+# never took effect is taken out again. Once answered, a write putting the same
+# fields on for the same rows as the answered write right before it joins that
+# one's entry: the earlier send, the earlier answer and the later send
+# (``last_sent_ms``); which of two such writes the venue carries never changes
+# what a fired stop is judged against. Native fail-safe writes are not listed:
+# they send the owner levels of the newest exit write unchanged. Scoped to the
+# logical run, so the writes of every process instance of it are one history.
+TRADING_STOP_WRITES_EVENT: str = 'bybit_trading_stop_writes'
+
+# The latest after a bracket-ownership row is written that the venue can
+# answer the write putting its bracket on, when no write of the row was
+# journalled (:data:`TRADING_STOP_WRITES_EVENT`; a row written before the
+# journal held them): up to four requests run from the writing to that
+# answer (a fail-safe write of the position awaited in front, the attach,
+# and after an unknown outcome the readback and the retry), each in up to
+# the timestamp retries' attempts, each attempt bounded by the per-phase
+# timeouts (connect, write, read, pool) of :data:`REST_TIMEOUT_S`.
+BRACKET_ATTACH_ANSWER_MAX_MS: int = 4 * (TIMESTAMP_RETRY_COUNT + 1) * 4 * int(REST_TIMEOUT_S * 1000)
 
 # ``GET /v5/order/realtime`` page size (server maximum for one page).
 OPEN_ORDERS_PAGE_LIMIT: int = 50
@@ -518,6 +575,161 @@ def bracket_stood_until_ms(row: 'OrderRow') -> int | None:
     if isinstance(until, int) and not isinstance(until, bool) and 0 <= until < row.closed_ts_ms:
         return until
     return row.closed_ts_ms
+
+
+def bracket_wire_qty(row: 'OrderRow') -> float | None:
+    """The wire quantity a bracket-ownership row records (:data:`BRACKET_OWN_WIRE_QTY_EXTRA`), ``None`` without one."""
+    raw = (row.extras or {}).get(BRACKET_OWN_WIRE_QTY_EXTRA)
+    return float(raw) if _is_number(raw) else None
+
+
+def bracket_lifetime_key(row: 'OrderRow') -> str:
+    """The key of one lifetime of a bracket-ownership row: its id and the time its bracket has stood since.
+
+    An ownership id outlives a row: a hedge row's id is stable per exit and
+    leg, and a restarted process re-dispatches a netting envelope under the
+    same id, so the rows of several process instances of the run share it.
+    Each of them stood from its own start (:func:`bracket_stood_since_ms`),
+    which a put-back row keeps.
+    """
+    return f"{row.client_order_id}@{bracket_stood_since_ms(row)}"
+
+
+class TradingStopWrite(NamedTuple):
+    """One journalled trading-stop write of a position (:data:`TRADING_STOP_WRITES_EVENT`).
+
+    :ivar write_id: The write's id within its record, unique there.
+    :ivar sent_ms: When the write left (local clock).
+    :ivar answered_ms: When the venue answered it as taken (local clock),
+        ``None`` while unknown.
+    :ivar fields: Whether it puts the take profit, the stop loss and the
+        trailing stop on the position.
+    :ivar last_sent_ms: When the last write this entry stands for left.
+    :ivar owners: The lifetimes (:func:`bracket_lifetime_key`) of the
+        ownership rows whose bracket it attaches.
+    :ivar prior: What the position carried for the run's exits right before
+        the write left; ``None`` when not known.
+    :ivar declared: By owner, the fields its own levels declare, when they
+        are not the write's (a hedge leg's write, merged over every exit
+        owning the leg); an owner not listed declares the write's fields.
+    :ivar sizes: By owner, the quantity its row held when the write left: the
+        row's ``qty`` and its wire quantity
+        (:data:`BRACKET_OWN_WIRE_QTY_EXTRA`, ``None`` without one).
+    """
+    write_id: int
+    sent_ms: int
+    answered_ms: int | None
+    fields: tuple[bool, bool, bool]
+    last_sent_ms: int
+    owners: tuple[str, ...]
+    prior: 'TradingStopPrior | None' = None
+    declared: tuple[tuple[str, tuple[bool, bool, bool]], ...] = ()
+    sizes: tuple[tuple[str, float, float | None], ...] = ()
+
+    def as_list(self) -> list:
+        """The journal form of the entry."""
+        return [self.write_id, self.sent_ms, self.answered_ms, *self.fields,
+                self.last_sent_ms, list(self.owners),
+                None if self.prior is None else [
+                    [[holder, *fields] for holder, fields in self.prior.holders],
+                    *self.prior.fields, self.prior.at_ms],
+                [[owner, *fields] for owner, fields in self.declared],
+                [[owner, qty, wire] for owner, qty, wire in self.sizes]]
+
+    def owner_fields(self, owner: str) -> tuple[bool, bool, bool]:
+        """The fields ``owner``'s own levels declare in this write."""
+        return dict(self.declared).get(owner, self.fields)
+
+    def owner_size(self, owner: str) -> tuple[float, float | None] | None:
+        """The quantity ``owner``'s row held when this write left, ``None`` when not journalled."""
+        for key, qty, wire in self.sizes:
+            if key == owner:
+                return qty, wire
+        return None
+
+
+class TradingStopPrior(NamedTuple):
+    """What a position carried for the run's exits right before a journalled write left.
+
+    Read from the protection guard's record of the position's trading stop
+    when the write is journalled, before the guard records the write itself:
+    the levels of the newest write it knows landed, with no write of unknown
+    outcome after it.
+
+    :ivar holders: The lifetimes (:func:`bracket_lifetime_key`) of the
+        ownership rows whose levels that write carried, each with the fields
+        its own levels declared: on the one-way position the row of the exit
+        that wrote it, on a hedge leg every live exit of the leg that stood
+        by then (the core sends each write of a leg merged over all exits
+        owning it); none for a clear or fail-safe levels only.
+    :ivar fields: Whether the exits' own levels of that write (the owner
+        layer, not a native fail-safe stop merged in) put the take profit,
+        the stop loss and the trailing stop on the position.
+    :ivar at_ms: The latest time the venue answered that write (local
+        clock); ``0`` when the guard adopted the levels from a venue view.
+    """
+    holders: tuple[tuple[str, tuple[bool, bool, bool]], ...]
+    fields: tuple[bool, bool, bool]
+    at_ms: int
+
+
+def _ms_or_none(raw: object) -> int | None:
+    """A journalled epoch ms, ``None`` when absent or unreadable."""
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
+def trading_stop_writes(record: dict | None) -> list[TradingStopWrite]:
+    """The readable writes of a :data:`TRADING_STOP_WRITES_EVENT` record, oldest first."""
+    writes: list[TradingStopWrite] = []
+    for item in (record or {}).get('writes') or ():
+        if not isinstance(item, list) or len(item) != 11 or not isinstance(item[7], list) \
+                or not isinstance(item[9], list) or not isinstance(item[10], list):
+            continue
+        prior = _trading_stop_prior(item[8])
+        if item[8] is not None and prior is None:
+            continue
+        write_id, sent, last_sent = _ms_or_none(item[0]), _ms_or_none(item[1]), _ms_or_none(item[6])
+        if write_id is None or sent is None or last_sent is None:
+            continue
+        answered = _ms_or_none(item[2])
+        if item[2] is not None and answered is None:
+            continue
+        writes.append(TradingStopWrite(
+            write_id, sent, answered, (item[3] is True, item[4] is True, item[5] is True),
+            last_sent, tuple(owner for owner in item[7] if isinstance(owner, str)), prior,
+            _owner_fields(item[9]), _owner_sizes(item[10])))
+    return sorted(writes, key=lambda write: (write.sent_ms, write.write_id))
+
+
+def _owner_fields(raw: list) -> tuple[tuple[str, tuple[bool, bool, bool]], ...]:
+    """The readable ``[owner, take_profit, stop_loss, trailing]`` entries of a journalled list."""
+    return tuple((entry[0], (entry[1] is True, entry[2] is True, entry[3] is True))
+                 for entry in raw
+                 if isinstance(entry, list) and len(entry) == 4 and isinstance(entry[0], str))
+
+
+def _owner_sizes(raw: list) -> tuple[tuple[str, float, float | None], ...]:
+    """The readable ``[owner, qty, wire_qty]`` entries of a journalled list."""
+    return tuple((entry[0], float(entry[1]), None if entry[2] is None else float(entry[2]))
+                 for entry in raw
+                 if isinstance(entry, list) and len(entry) == 3 and isinstance(entry[0], str)
+                 and _is_number(entry[1]) and (entry[2] is None or _is_number(entry[2])))
+
+
+def _is_number(raw: object) -> bool:
+    """Whether a journalled value is a number (not a bool)."""
+    return isinstance(raw, (int, float)) and not isinstance(raw, bool)
+
+
+def _trading_stop_prior(raw: object) -> TradingStopPrior | None:
+    """The :class:`TradingStopPrior` of a journalled write; ``None`` when absent or unreadable."""
+    if not isinstance(raw, list) or len(raw) != 5:
+        return None
+    holders, at_ms = raw[0], _ms_or_none(raw[4])
+    if not isinstance(holders, list) or at_ms is None:
+        return None
+    return TradingStopPrior(_owner_fields(holders),
+                            (raw[1] is True, raw[2] is True, raw[3] is True), at_ms)
 
 
 def execution_sort_key(entry: dict) -> tuple[int, int]:

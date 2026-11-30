@@ -52,7 +52,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from decimal import Decimal
 from time import time as epoch_time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from pynecore.core.broker.exceptions import BrokerManualInterventionError
 from pynecore.core.broker.models import (
@@ -65,6 +65,10 @@ from pynecore.core.broker.models import (
     OrderEvent,
     OrderStatus,
     OrderType,
+)
+from pynecore.core.broker.protection_guard import (
+    POSITION_PROTECTION_LEVELS_EXTRA,
+    PROTECTION_LEVELS_EXTRA,
 )
 from pynecore.core.broker.store_helpers import (
     BRACKET_OWN_STATE_RELEASED,
@@ -82,8 +86,12 @@ from pynecore.core.plugin import override
 
 from ._base import _BybitBase
 from .exceptions import BybitAdoptionBaselineError, BybitError, traceback_wanted
-from .failsafe import _stand_intervals
+from .failsafe import _row_owns_field, _stand_intervals
+from .protection import _ONE_WAY_IDX
 from .helpers import (
+    BRACKET_ATTACH_ANSWER_MAX_MS,
+    BRACKET_OWN_STOOD_SINCE_EXTRA,
+    BRACKET_OWN_STOOD_UNTIL_EXTRA,
     BRACKET_OWN_WIRE_QTY_EXTRA,
     CATEGORY_SPOT,
     CLOSE_EXECUTED_EVENT,
@@ -103,7 +111,11 @@ from .helpers import (
     PRIVATE_WS_TOPIC_POSITION,
     PRIVATE_WS_TOPICS,
     RECONCILE_CADENCE_S,
+    VENUE_CLOCK_LEAD_MAX_MS,
     VENUE_CLOCK_TRAIL_MAX_MS,
+    TradingStopWrite,
+    trading_stop_writes,
+    bracket_lifetime_key,
     bracket_stood_since_ms,
     bracket_stood_until_ms,
     execution_sort_key,
@@ -240,6 +252,797 @@ _VENUE_CLOSEOUT_CREATE_TYPES = frozenset({
     'CreateByAdminClosing',
 })
 _VENUE_CLOSEOUT_EXEC_TYPES = frozenset({'AdlTrade', 'BustTrade', 'Delivery'})
+
+
+def _handover_pending(handover: dict | None) -> bool:
+    """Whether a trading-stop handover (:data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`) is pending.
+
+    A handover names its replacement row; until it records the time the
+    venue was known to carry something else, the superseded stop may stand.
+    """
+    if handover is None or not handover.get('replacement'):
+        return False
+    until = handover.get('until_ms')
+    return not isinstance(until, int) or isinstance(until, bool)
+
+
+def _stand_order(row: 'OrderRow') -> tuple[int, int]:
+    """Sort key of a bracket-ownership row: the time its bracket has stood since, then its writing."""
+    return bracket_stood_since_ms(row), row.created_ts_ms
+
+
+#: The trading-stop field of a fired leg type, as the
+#: :data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT` writes list them.
+_LEG_FIELD = {LegType.TAKE_PROFIT: 0, LegType.STOP_LOSS: 1, LegType.TRAILING_STOP: 2}
+
+
+def _bracket_end(row: 'OrderRow', handover: dict | None) -> tuple[int, int | None] | None:
+    """Until when the bracket of a released row can own a fire, on the venue clock.
+
+    ``(released, possibly)``: the row's bracket stood until its release
+    (:func:`~pynecore_bybit.helpers.bracket_stood_until_ms`, local clock: a
+    row put back released keeps that end), and an execution up to
+    ``possibly`` may have fired while the venue still carried it (``None``:
+    no bound). The venue took the write that took the bracket off no later
+    than its local answer plus
+    :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`. A row a modify
+    superseded was released right before its replacement's write left: while
+    the handover (:data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`) is
+    pending that write may still be taken, and once it is settled, its
+    ``until_ms`` bounds the answer. Any other row was released once the
+    write that took its bracket off was answered, or with no such write once
+    its position went flat: its release bounds the answer.
+
+    :return: ``None`` when the bracket never stood on the venue.
+    """
+    until = bracket_stood_until_ms(row)
+    if until is None or until <= 0:
+        return None
+    if handover is not None and handover.get('replacement'):
+        if _handover_pending(handover):
+            return until, None
+        return until, int(handover['until_ms']) + VENUE_CLOCK_LEAD_MAX_MS
+    return until, until + VENUE_CLOCK_LEAD_MAX_MS
+
+
+class _BracketStand(NamedTuple):
+    """One row of the run whose bracket held a fired stop in one reading of it (:class:`_StopWorld`).
+
+    :ivar representative: The row a claim is booked under.
+    :ivar certain: Whether it held the execution in that reading, apart
+        from the attach band (``banded``) and the band of a write that
+        changed the fired field (``alone``).
+    :ivar banded: Whether the run's writes surely put the fired field on
+        while the venue may not have taken the first of them yet: the
+        position then still carried what stood before.
+    :ivar alone: Whether the venue may or may not have taken a write that
+        took the fired field off the position or put it back: the fire is the
+        run's when nothing else can have carried the field there.
+    :ivar size: The representative's quantity when the execution fired, as
+        its newest journalled write by then recorded it
+        (:meth:`~pynecore_bybit.helpers.TradingStopWrite.owner_size`);
+        ``None`` to read the row as it is.
+    """
+    representative: 'OrderRow'
+    certain: bool
+    banded: bool
+    alone: bool
+    size: tuple[float, float | None] | None = None
+
+
+#: How the run's writes of a position held a fired field (:func:`_field_stand`):
+#: whatever else stood on the position; unless what stood before them carried
+#: it (:attr:`_BracketStand.banded`); only if nothing else can have carried it
+#: (:attr:`_BracketStand.alone`); or for some venue clock offsets only.
+_HOLD_SURE = 'sure'
+_HOLD_BANDED = 'band'
+_HOLD_ALONE = 'alone'
+_HOLD_AMBIGUOUS = 'ambiguous'
+
+#: A membership boundary's kind (:class:`_Boundary`): a row's writing, a
+#: write of the row's exit changing whether its own levels declare the fired
+#: field, a row's release.
+_BOUNDARY_JOIN = 'join'
+_BOUNDARY_DECLARE = 'declare'
+_BOUNDARY_RELEASE = 'release'
+
+
+#: The write id of the position's prior state as one write
+#: (:func:`_position_hold`): no journalled write has it.
+_PRIOR_WRITE_ID = -1
+
+
+def _prior_write_id(at_ms: int) -> tuple[int, int]:
+    """The identity a reading names the position's prior state answered at ``at_ms`` by (:func:`_field_stand`)."""
+    return _PRIOR_WRITE_ID, at_ms
+
+
+class _Boundary(NamedTuple):
+    """A membership boundary of one row an execution may lie on either side of, by the venue clock bounds.
+
+    :ivar at_ms: The local instant of the boundary: the row's writing, the
+        send of the write changing its declaration, its release. The
+        boundaries of one execution are passed in that order.
+    :ivar key: The row's lifetime (:func:`~pynecore_bybit.helpers.bracket_lifetime_key`).
+    :ivar kind: :data:`_BOUNDARY_JOIN`, :data:`_BOUNDARY_DECLARE` or
+        :data:`_BOUNDARY_RELEASE`.
+    :ivar write: The journalled write (``(sent_ms, write_id)``) the venue
+        took on the far side of the boundary: the write changing the
+        declaration, the one taking the row's bracket off; ``None`` when the
+        journal does not show it.
+    :ivar answered: Whether that write was answered: the venue took it no
+        later than its answer plus
+        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`.
+    :ivar declared: For :data:`_BOUNDARY_DECLARE`, whether the row's own
+        levels declare the fired field past it.
+    """
+    at_ms: int
+    key: str
+    kind: str
+    write: tuple[int, int] | None
+    answered: bool
+    declared: bool = False
+
+
+class _RowReading(NamedTuple):
+    """Where one row stands against the boundaries of a fired stop (:func:`_stop_reading`).
+
+    :ivar joined: Whether it was written by the execution; ``None`` when the
+        execution lies within the venue clock bound of its writing.
+    :ivar released: Whether it was released by the execution; ``None`` when
+        the execution lies within the venue clock bound of its release.
+    :ivar declared: Whether its own levels declared the fired field before
+        its ``changes``.
+    :ivar changes: Its writes within the venue clock bounds of the execution
+        that changed whether it declares the fired field.
+    :ivar attach: The journalled write (``(sent_ms, write_id)``) that put
+        its bracket on the venue; ``None`` when the journal does not show it
+        (:func:`_writing_unjournalled`).
+    """
+    joined: bool | None
+    released: bool | None
+    declared: bool
+    changes: list[_Boundary]
+    attach: tuple[int, int] | None
+
+
+class _StopWorld(NamedTuple):
+    """One reading of a fired stop: the run's brackets that held it, with the execution on one side of each boundary.
+
+    :ivar groups: The brackets that held it (none: no row of the run).
+    :ivar possible: Whether the run's writes may have carried the fired
+        field in this reading (:func:`_field_stand`).
+    """
+    groups: list[_BracketStand]
+    possible: bool
+
+
+class _StopReading(NamedTuple):
+    """Every reading of a fired stop the venue clock bounds leave open (:func:`_stop_reading`).
+
+    :ivar worlds: One per side of the boundaries the execution lies within,
+        the boundaries passed in their order.
+    :ivar joined: Whether one of those boundaries is a row's writing.
+    :ivar settled: Whether the journal shows every boundary's write
+        answered, so a reading the run's writes cannot have carried the field
+        in is impossible.
+    :ivar unwritten: Whether one of those boundaries is the writing of a row
+        whose writing the journal does not show
+        (:func:`_writing_unjournalled`) and which may have put the fired field
+        on then (:func:`_writing_may_have_declared`): whether it did is not
+        known, so no reading tells whether it held the field from the writing.
+    """
+    worlds: list[_StopWorld]
+    joined: bool
+    settled: bool
+    unwritten: bool = False
+
+
+#: Why a reading booked what it did (:class:`_StopVerdict`).
+_VERDICT_CLAIMED = 'claimed'
+_VERDICT_NO_SHARE = 'no_share'
+_VERDICT_NO_ROW = 'no_row'
+_VERDICT_FAILSAFE_BAND = 'failsafe_band'
+_VERDICT_BAND = 'band'
+_VERDICT_SPLIT_REFUSED = 'split_refused'
+
+
+class _StopVerdict(NamedTuple):
+    """What a fired trading stop books (:meth:`_EventStreamMixin._venue_stop_verdict`).
+
+    :ivar claims: ``(exit_id, from_entry, leg, claim_qty)`` per claim.
+    :ivar ambiguous: Whether it is left to the disappearance reconcile.
+    :ivar candidates: The rows the claims are booked under, in order.
+    :ivar failsafe: The ``(exit_id, from_entry)`` of the native fail-safe
+        stop claiming it, if that is what fired.
+    :ivar excess: What it closed beyond the run's share.
+    :ivar note: One of the ``_VERDICT_*`` reasons.
+    :ivar detail: Detail for the log line.
+    """
+    claims: list[tuple[str, str | None, LegType, float]]
+    ambiguous: bool
+    candidates: 'list[OrderRow]'
+    failsafe: tuple[str, str | None] | None
+    excess: float
+    note: str
+    detail: str
+
+    @property
+    def booking(self) -> tuple:
+        """What it books, to compare two readings by: the claims, ambiguity, fail-safe."""
+        return (tuple((exit_id, from_entry, leg, round(qty, 9))
+                      for exit_id, from_entry, leg, qty in self.claims),
+                self.ambiguous, self.failsafe)
+
+
+def _stop_reading(
+        rows: 'list[OrderRow]', field: int, exec_ms: int,
+        handovers: dict[str, dict], histories: dict[int, list[TradingStopWrite]],
+        legacy_answers: dict[str, int] | None = None,
+) -> _StopReading:
+    """The readings of which of ``rows`` held the fired ``field`` at ``exec_ms``.
+
+    Membership is the set of rows the attribution saw when it judged the
+    fire the moment it executed, read from the journal however late the fire
+    is delivered: rows written by then, not yet released, whose own levels
+    declared the fired field. What they declared is what their own levels
+    put on in their newest journalled write by then
+    (:meth:`~pynecore_bybit.helpers.TradingStopWrite.owner_fields`); before
+    their first one what the position's prior state credits them with,
+    else what the row declares.
+
+    ``execTime`` is a venue-clocked stamp and the rows' writing, their
+    writes and their release are local instants: the venue clock trails the
+    local one by up to :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`
+    and leads it by up to :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`.
+    So an execution within those bounds of a boundary lies on either side
+    of it (:class:`_Boundary`):
+
+    * a row's writing: from the writing minus the trail bound on (the row is
+      written before its attach leaves, and the venue takes that no earlier);
+      from the writing on the row has joined;
+    * a write of the row's exit changing whether it declares the field: from
+      the write's send minus the trail bound to its answer plus the lead
+      bound, without an answer for good;
+    * a row's release: after it, up to the venue clock bound of
+      :func:`_bracket_end`.
+
+    Each side of each such boundary, passed in their local order, is a
+    reading (:class:`_StopWorld`). The rows of one exit and leg are one
+    bracket: only the newest of them that held it counts. A reading in which
+    the run's writes cannot have carried the field (:func:`_field_stand`,
+    the journal's writes taken or not taken as the reading's side of each
+    boundary says) holds no bracket. An execution without a readable
+    ``execTime`` (``exec_ms`` not positive) has one reading: the live rows
+    declaring the field now, held when the position's newest writes carry it
+    (within the attach band) and not otherwise, uncertain when they may or
+    when a released row's handover is pending.
+
+    :param histories: The journalled writes of every position, by
+        ``positionIdx``.
+    :param legacy_answers: By lifetime key, the latest time the venue answered
+        a row written before the journal held its writes, when known
+        (:func:`_legacy_write`).
+    """
+    legacy_answers = legacy_answers or {}
+    own: dict[str, list[TradingStopWrite]] = {}
+    held: dict[str, tuple[tuple[bool, bool, bool], int]] = {}
+    for writes in histories.values():
+        for write in writes:
+            for owner in write.owners:
+                own.setdefault(owner, []).append(write)
+        prior = writes[0].prior if writes else None
+        if prior is not None:
+            held.update((holder, (fields, prior.at_ms)) for holder, fields in prior.holders)
+    for writes in own.values():
+        writes.sort(key=lambda each: (each.sent_ms, each.write_id))
+    if exec_ms <= 0:
+        return _undated_reading(rows, field, handovers, histories, own, legacy_answers)
+    considered: list['OrderRow'] = []
+    known: dict[str, _RowReading] = {}
+    boundaries: list[_Boundary] = []
+    unwritten = False
+    for row in rows:
+        key = bracket_lifetime_key(row)
+        since = bracket_stood_since_ms(row)
+        handover = handovers.get(key) if row.closed_ts_ms is not None else None
+        end = None if row.closed_ts_ms is None else _bracket_end(row, handover)
+        if row.closed_ts_ms is not None and end is None:
+            continue
+        if exec_ms < since - VENUE_CLOCK_TRAIL_MAX_MS:
+            continue
+        if end is not None and end[1] is not None and exec_ms > end[1]:
+            continue
+        writes = own.get(key, [])
+        history = histories.get(_row_position_idx(row), [])
+        considered.append(row)
+        unjournalled = _writing_unjournalled(row, writes, history)
+        joined: bool | None = True
+        if exec_ms < since:
+            joined = None
+            first = writes[0] if writes else None
+            boundaries.append(_Boundary(
+                since, key, _BOUNDARY_JOIN,
+                None if first is None else (first.sent_ms, first.write_id),
+                first is not None and first.answered_ms is not None))
+            unwritten = unwritten or (unjournalled and _writing_may_have_declared(
+                row, field, writes, held.get(key)))
+        released: bool | None = False
+        if end is not None and exec_ms > end[0]:
+            released = None
+            removal = _bracket_removal(row, handover, history, own, rows)
+            boundaries.append(_Boundary(
+                end[0], key, _BOUNDARY_RELEASE,
+                None if removal is None else (removal.sent_ms, removal.write_id),
+                removal is not None and removal.answered_ms is not None
+                and not _handover_pending(handover)))
+        # What the row declared when it was written: its first journalled
+        # write's own fields, else what it declares now.
+        declared = (writes[0].owner_fields(key)[field] if writes and key not in held
+                    else _row_fields(row)[field])
+        changes: list[_Boundary] = []
+        if key in held:
+            fields, at_ms = held[key]
+            sent_ms = min(at_ms, max(since, at_ms - BRACKET_ATTACH_ANSWER_MAX_MS))
+            if fields[field] != declared:
+                if exec_ms > at_ms + VENUE_CLOCK_LEAD_MAX_MS:
+                    declared = fields[field]
+                elif exec_ms >= sent_ms - VENUE_CLOCK_TRAIL_MAX_MS:
+                    changes.append(_Boundary(sent_ms, key, _BOUNDARY_DECLARE,
+                                             _prior_write_id(at_ms), True, fields[field]))
+        for write in writes:
+            value = write.owner_fields(key)[field]
+            if value == (changes[-1].declared if changes else declared):
+                continue
+            if exec_ms < write.sent_ms - VENUE_CLOCK_TRAIL_MAX_MS:
+                break
+            if write.answered_ms is not None and \
+                    exec_ms > write.answered_ms + VENUE_CLOCK_LEAD_MAX_MS:
+                declared = value
+                changes = []
+                continue
+            changes.append(_Boundary(write.sent_ms, key, _BOUNDARY_DECLARE,
+                                     (write.sent_ms, write.write_id),
+                                     write.answered_ms is not None, value))
+        boundaries.extend(changes)
+        attach = None if unjournalled or not writes else (writes[0].sent_ms, writes[0].write_id)
+        known[key] = _RowReading(joined, released, declared, changes, attach)
+    boundaries.sort(key=lambda boundary: (boundary.at_ms, boundary.key, boundary.kind))
+    worlds = [_stop_world(considered, known, boundaries[:passed], boundaries[passed:], field,
+                          exec_ms, histories, own, legacy_answers)
+              for passed in range(len(boundaries) + 1)]
+    return _StopReading(
+        worlds, any(boundary.kind == _BOUNDARY_JOIN for boundary in boundaries),
+        all(boundary.write is not None and boundary.answered
+            for boundary in boundaries if boundary.kind != _BOUNDARY_JOIN), unwritten)
+
+
+def _writing_unjournalled(
+        row: 'OrderRow', writes: list[TradingStopWrite], history: list[TradingStopWrite],
+) -> bool:
+    """Whether the journal does not show the write that put a row's bracket on the venue.
+
+    ``writes`` are the row's own journalled writes, ``history`` its
+    position's. A row without one stood by a write the journal missed; one
+    standing before the position's first journalled write that knew what the
+    position carried right before it
+    (:class:`~pynecore_bybit.helpers.TradingStopPrior`) stood by a write sent
+    before the journal held them, unless that write attached it after the
+    prior state landed (the rows :func:`_position_hold` counts a write for).
+    What its levels put on then is not known: its own levels and its
+    journalled writes show only what it declared later.
+    """
+    if not writes:
+        return True
+    first = history[0] if history else None
+    prior = first.prior if first is not None else None
+    if first is None or prior is None:
+        return False
+    since = bracket_stood_since_ms(row)
+    return since <= first.sent_ms and not (
+        bracket_lifetime_key(row) in first.owners and since > prior.at_ms)
+
+
+def _writing_may_have_declared(
+        row: 'OrderRow', field: int, writes: list[TradingStopWrite],
+        held: tuple[tuple[bool, bool, bool], int] | None,
+) -> bool:
+    """Whether a row's writing the journal does not show (:func:`_writing_unjournalled`) may have put ``field`` on.
+
+    On a hedge leg every journalled write records each owner's own levels
+    (:meth:`~pynecore_bybit.helpers.TradingStopWrite.owner_fields`) and the
+    position's prior state credits each standing exit with its own
+    (:class:`~pynecore_bybit.helpers.TradingStopPrior`): the row put the field
+    on only if its own levels declare it now, in one of its journalled writes
+    or in that credit. On the one-way position a write records only the
+    whole trading stop of the exit that sent it, and the prior state credits
+    only the exit whose write landed last, with no way to tell its attach
+    from a later modify of it: what the row put on when it was written is
+    not known for any field.
+
+    :param writes: The row's own journalled writes.
+    :param held: What the position's prior state credits the row with, and
+        when it landed; ``None`` without a credit.
+    """
+    if _row_position_idx(row) == _ONE_WAY_IDX:
+        return True
+    key = bracket_lifetime_key(row)
+    return (_row_fields(row)[field]
+            or any(write.owner_fields(key)[field] for write in writes)
+            or (held is not None and held[0][field]))
+
+
+def _stop_world(
+        rows: 'list[OrderRow]', known: dict[str, _RowReading],
+        passed: list[_Boundary], ahead: list[_Boundary], field: int, exec_ms: int,
+        histories: dict[int, list[TradingStopWrite]], own: dict[str, list[TradingStopWrite]],
+        legacy_answers: dict[str, int],
+) -> _StopWorld:
+    """The reading of a fired stop with the boundaries ``passed`` behind the execution and those ``ahead`` not.
+
+    One consistent state of the venue: the writes of the boundaries
+    ``passed`` taken by the execution, those ``ahead`` not. The venue takes a
+    position's writes in the order they left, so a row whose bracket a
+    journalled write put on the venue after one the reading has not taken
+    yet did not stand then, though it was written: it is no member. See
+    :func:`_stop_reading`.
+    """
+    behind = set(passed)
+    taken = frozenset(boundary.write for boundary in passed
+                      if boundary.kind != _BOUNDARY_JOIN and boundary.write is not None)
+    untaken = frozenset(boundary.write for boundary in ahead
+                        if boundary.kind != _BOUNDARY_JOIN and boundary.write is not None)
+    members: dict[tuple, 'OrderRow'] = {}
+    for row in sorted(rows, key=_stand_order):
+        reading = known[bracket_lifetime_key(row)]
+        declared = reading.declared
+        redeclared = False
+        for change in reading.changes:
+            if change in behind:
+                declared = change.declared
+                redeclared = True
+        joined = reading.joined
+        if joined is None:
+            joined = any(boundary.kind == _BOUNDARY_JOIN and boundary.key
+                         == bracket_lifetime_key(row) for boundary in passed)
+        released = reading.released
+        if released is None:
+            released = any(boundary.kind == _BOUNDARY_RELEASE and boundary.key
+                           == bracket_lifetime_key(row) for boundary in passed)
+        if not joined or released or not declared:
+            continue
+        if not redeclared and reading.attach is not None:
+            sent = {(write.sent_ms, write.write_id)
+                    for write in histories.get(_row_position_idx(row), [])}
+            if any(write in sent and write < reading.attach for write in untaken):
+                continue
+        members[(row.pine_entry_id, row.from_entry, _row_position_idx(row))] = row
+    groups: list[_BracketStand] = []
+    possible = False
+    for idx in sorted({_row_position_idx(row) for row in rows}):
+        standing = [row for row in members.values() if _row_position_idx(row) == idx]
+        hold = _position_hold(
+            standing or [row for row in rows if _row_position_idx(row) == idx],
+            [row for row in rows if _row_position_idx(row) == idx], histories.get(idx, []),
+            own, field, exec_ms, legacy_answers, taken, untaken)
+        if hold is None:
+            continue
+        possible = True
+        for row in standing:
+            key = bracket_lifetime_key(row)
+            sent = [write for write in own.get(key, []) if write.sent_ms <= exec_ms]
+            groups.append(_BracketStand(
+                row, True, hold == _HOLD_BANDED, hold in (_HOLD_ALONE, _HOLD_AMBIGUOUS),
+                sent[-1].owner_size(key) if sent else None))
+    return _StopWorld(sorted(groups, key=lambda group: _stand_order(group.representative)),
+                      possible)
+
+
+def _undated_reading(
+        rows: 'list[OrderRow]', field: int, handovers: dict[str, dict],
+        histories: dict[int, list[TradingStopWrite]], own: dict[str, list[TradingStopWrite]],
+        legacy_answers: dict[str, int],
+) -> _StopReading:
+    """The one reading of a fired stop without a readable ``execTime`` (see :func:`_stop_reading`)."""
+    live = [row for row in rows if row.closed_ts_ms is None and _row_fields(row)[field]]
+    pending = [row for row in rows if row.closed_ts_ms is not None and _row_fields(row)[field]
+               and _handover_pending(handovers.get(bracket_lifetime_key(row)))]
+    groups: list[_BracketStand] = []
+    for idx in sorted({_row_position_idx(row) for row in live + pending}):
+        standing = [row for row in live + pending if _row_position_idx(row) == idx]
+        hold = _position_hold(standing, [row for row in rows if _row_position_idx(row) == idx],
+                              histories.get(idx, []), own, field, 0, legacy_answers)
+        if hold is None:
+            continue
+        certain = hold != _HOLD_AMBIGUOUS and not any(
+            row in pending for row in standing)
+        groups.extend(_BracketStand(row, certain, certain and hold == _HOLD_BANDED, False)
+                      for row in standing if row in live or not certain)
+    return _StopReading([_StopWorld(sorted(groups, key=lambda group: _stand_order(
+        group.representative)), bool(groups))], False, False)
+
+
+def _bracket_removal(
+        row: 'OrderRow', handover: dict | None, history: list[TradingStopWrite],
+        own: dict[str, list[TradingStopWrite]], rows: 'list[OrderRow]',
+) -> TradingStopWrite | None:
+    """The journalled write that took a released row's bracket off the venue, ``None`` when not shown.
+
+    A row a modify superseded was released right before its replacement's
+    write left (:data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`):
+    that write, the replacement's first. Any other row was released once the
+    write taking its bracket off was answered: the position's newest write
+    sent by the release that the row does not own.
+    """
+    key = bracket_lifetime_key(row)
+    if handover is not None and handover.get('replacement'):
+        replacement = f"{handover['replacement']}@{handover.get('replacement_since')}"
+        writes = own.get(replacement, [])
+        return writes[0] if writes and any(
+            bracket_lifetime_key(other) == replacement for other in rows) else None
+    until = bracket_stood_until_ms(row)
+    sent = [write for write in history
+            if until is not None and write.sent_ms <= until and key not in write.owners]
+    return max(sent, key=lambda each: (each.sent_ms, each.write_id)) if sent else None
+
+
+def _sized(row: 'OrderRow', size: tuple[float, float | None] | None) -> 'OrderRow':
+    """``row`` holding the quantity ``size`` (``qty``, wire quantity) instead of its own; ``row`` itself without one."""
+    if size is None:
+        return row
+    extras = {key: value for key, value in (row.extras or {}).items()
+              if key != BRACKET_OWN_WIRE_QTY_EXTRA}
+    if size[1] is not None:
+        extras[BRACKET_OWN_WIRE_QTY_EXTRA] = size[1]
+    return replace(row, qty=size[0], extras=extras)
+
+
+def _overwritten_lifetimes(
+        rows: 'list[OrderRow]', histories: dict[int, list[TradingStopWrite]],
+) -> 'list[OrderRow]':
+    """The earlier lifetimes of ownership rows a later lifetime of the same id overwrote, rebuilt released.
+
+    An exit attached again under the id of a released row (its pinned
+    dispatch anchor) writes that row anew: the earlier lifetime then lives
+    on only as the owner of its journalled writes
+    (:data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`, keyed by
+    :func:`~pynecore_bybit.helpers.bracket_lifetime_key`). Each such owner
+    no row of ``rows`` holds is rebuilt from a row of its id: standing from
+    its lifetime's start, released when the venue answered the first write
+    of its position after its own last one that it does not own (the row is
+    released once the write taking it off was answered), else right before
+    the id's next lifetime started.
+    """
+    keys = {bracket_lifetime_key(row) for row in rows}
+    by_id: dict[str, list['OrderRow']] = {}
+    for row in rows:
+        by_id.setdefault(row.client_order_id, []).append(row)
+    rebuilt: list['OrderRow'] = []
+    for writes in histories.values():
+        owners = {owner for write in writes for owner in write.owners} - keys
+        for owner in sorted(owners):
+            coid, _, raw_since = owner.rpartition('@')
+            if not raw_since.isdigit() or coid not in by_id:
+                continue
+            since = int(raw_since)
+            later = [row for row in by_id[coid] if bracket_stood_since_ms(row) > since]
+            if not later:
+                continue
+            template = min(later, key=bracket_stood_since_ms)
+            last_own = max((write.sent_ms, write.write_id) for write in writes
+                           if owner in write.owners)
+            removal = [write.answered_ms for write in writes
+                       if (write.sent_ms, write.write_id) > last_own
+                       and owner not in write.owners and write.answered_ms is not None]
+            end = min([*removal, bracket_stood_since_ms(template) - 1])
+            if end < since:
+                continue
+            extras = {key: value for key, value in (template.extras or {}).items()
+                      if key not in (BRACKET_OWN_STOOD_SINCE_EXTRA, BRACKET_OWN_STOOD_UNTIL_EXTRA)}
+            extras[EXTRAS_KEY_BRACKET_OWN_STATE] = BRACKET_OWN_STATE_RELEASED
+            rebuilt.append(replace(template, created_ts_ms=since, updated_ts_ms=end,
+                                   closed_ts_ms=end, extras=extras))
+            keys.add(owner)
+    return rebuilt
+
+
+def _row_position_idx(row: 'OrderRow') -> int:
+    """The ``positionIdx`` a bracket-ownership row's bracket stands on (its leg id)."""
+    try:
+        return int(str((row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_LEG_ID)))
+    except ValueError:
+        return 0
+
+
+def _position_hold(
+        standing: 'list[OrderRow]', rows: 'list[OrderRow]', history: list[TradingStopWrite],
+        own: dict[str, list[TradingStopWrite]], field: int, exec_ms: int,
+        legacy_answers: dict[str, int], taken: frozenset[tuple[int, int]] = frozenset(),
+        untaken: frozenset[tuple[int, int]] = frozenset(),
+) -> str | None:
+    """How the run's trading stop of one position held the fired ``field`` at ``exec_ms``.
+
+    Judged by :func:`_field_stand` over the position's writes from the time
+    the oldest ``standing`` row's bracket has stood since. What the history
+    does not show counts as one write each: a row without a journalled
+    write adds the write its bracket stood by (:func:`_legacy_write`). When
+    the position's first journalled write falls in that span and knew what
+    the position carried right before it
+    (:class:`~pynecore_bybit.helpers.TradingStopPrior`), every row whose
+    bracket stood before that write adds its write too (not one that write
+    attaches and that stood only after the venue answered the prior state:
+    it has no past the history misses), and the prior state
+    counts as the newest write before it: the exits' own fields of the write
+    that put it there, answered when the guard learnt it landed. When that
+    write left is not known, only that it left after the rows' writes and
+    no earlier than :data:`~pynecore_bybit.helpers.BRACKET_ATTACH_ANSWER_MAX_MS`
+    before its answer: until the venue surely took it, what the rows' writes
+    put on may still have stood; after that, the prior state alone.
+    Without an ``execTime`` the fire is placed nowhere: the field is held
+    within the attach band when the newest writes carry it, possibly
+    otherwise. ``taken`` and ``untaken`` are journalled writes (``(sent_ms,
+    write_id)``) the venue took, and had not taken, by the execution in the
+    reading judged (:func:`_field_stand`). One of them that left before that
+    span bounds it from outside: taken, it is behind every write of the span;
+    not taken, none of the span's writes, which left after it, was taken
+    either.
+    """
+    start = min(bracket_stood_since_ms(row) for row in standing)
+    writes = [write for write in history if write.sent_ms >= start]
+    earlier = {(write.sent_ms, write.write_id) for write in history if write.sent_ms < start}
+    if untaken & earlier:
+        untaken = untaken | {(write.sent_ms, write.write_id) for write in writes}
+    taken = taken - earlier
+    untaken = untaken - earlier
+    first = history[0] if history and history[0].sent_ms >= start else None
+    prior = first.prior if first is not None else None
+    legacy: list[TradingStopWrite] = []
+    for row in rows:
+        key = bracket_lifetime_key(row)
+        since = bracket_stood_since_ms(row)
+        if since < start or (own.get(key) and (
+                prior is None or first is None or since > first.sent_ms
+                or (key in first.owners and since > prior.at_ms))):
+            continue
+        legacy.append(_legacy_write(row, legacy_answers.get(key)))
+    writes.extend(legacy)
+    if prior is not None:
+        sent = min(prior.at_ms, max([prior.at_ms - BRACKET_ATTACH_ANSWER_MAX_MS,
+                                     *(write.sent_ms for write in legacy)]))
+        writes.append(TradingStopWrite(
+            _PRIOR_WRITE_ID, sent, prior.at_ms, prior.fields, sent,
+            tuple(key for key, _ in prior.holders)))
+    if exec_ms <= 0:
+        newest = _field_stand(writes, field, 2 ** 62)
+        if newest == _HOLD_SURE:
+            return _HOLD_BANDED
+        return _HOLD_AMBIGUOUS if any(write.fields[field] for write in writes) else None
+    return _field_stand(writes, field, exec_ms, taken, untaken)
+
+
+def _row_fields(row: 'OrderRow') -> tuple[bool, bool, bool]:
+    """Which trading-stop fields a bracket-ownership row declares now (:data:`_LEG_FIELD`).
+
+    Read by :func:`~pynecore_bybit.failsafe._row_owns_field`.
+    """
+    return (_row_owns_field(row, LegType.TAKE_PROFIT), _row_owns_field(row, LegType.STOP_LOSS),
+            _row_owns_field(row, LegType.TRAILING_STOP))
+
+
+def _legacy_write(row: 'OrderRow', answered_ms: int | None) -> TradingStopWrite:
+    """The one write a row's bracket stood by before its first journalled write counts as.
+
+    The fields the row declares, sent at its writing and answered by the
+    time the guard record on the row shows a write of it landed
+    (``answered_ms``, see :func:`_legacy_write_answers`),
+    else within :data:`~pynecore_bybit.helpers.BRACKET_ATTACH_ANSWER_MAX_MS`.
+    """
+    since = bracket_stood_since_ms(row)
+    latest = since + BRACKET_ATTACH_ANSWER_MAX_MS
+    answered = latest if answered_ms is None else max(since, min(answered_ms, latest))
+    return TradingStopWrite(0, since, answered, _row_fields(row),
+                            since, (bracket_lifetime_key(row),))
+
+
+def _legacy_write_answers(rows: 'list[OrderRow]') -> dict[str, int]:
+    """By lifetime key, the latest time a write of each row was answered, as its guard record shows.
+
+    The protection guard persists its record of a key on the row the
+    levels belong to (:data:`~pynecore.core.broker.protection_guard.PROTECTION_LEVELS_EXTRA`,
+    or the position-scoped key's): a record holding a landed write
+    (``confirmed``) was last written (``written_at``) no earlier than that
+    write's answer. Read for the rows written before the journal held
+    their writes (:func:`_legacy_write`), whose answer is otherwise only
+    bounded by :data:`~pynecore_bybit.helpers.BRACKET_ATTACH_ANSWER_MAX_MS`.
+    """
+    answers: dict[str, int] = {}
+    for row in rows:
+        extras = row.extras or {}
+        for name in (PROTECTION_LEVELS_EXTRA, POSITION_PROTECTION_LEVELS_EXTRA):
+            record = extras.get(name)
+            if not isinstance(record, dict) or record.get('confirmed') is None:
+                continue
+            written_at = record.get('written_at')
+            if isinstance(written_at, (int, float)) and not isinstance(written_at, bool) \
+                    and written_at > 0:
+                answered = int(written_at * 1000) + 1
+                key = bracket_lifetime_key(row)
+                answers[key] = min(answers.get(key, answered), answered)
+    return answers
+
+
+def _field_stand(
+        writes: list[TradingStopWrite], field: int, exec_ms: int,
+        taken: frozenset[tuple[int, int]] = frozenset(),
+        untaken: frozenset[tuple[int, int]] = frozenset(),
+) -> str | None:
+    """What a position's writes left in ``field`` on the venue when a fire executed at ``exec_ms``.
+
+    The venue may have taken the writes sent no later than ``exec_ms`` plus
+    :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`, and surely took
+    those answered no later than ``exec_ms`` minus
+    :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`. The position
+    then carried the newest write it surely took or one taken after that;
+    with none surely taken, possibly still what stood before the first one.
+
+    :return: :data:`_HOLD_SURE` when every write it may have carried put the
+        field on; :data:`_HOLD_BANDED` when they all did but it may still have
+        carried what stood before the first one (the attach band, which also
+        holds while no write left yet); ``None`` when none of them did: the
+        field was not the run's. When some did and some did not (a write
+        adding or dropping the field may or may not have been taken):
+        :data:`_HOLD_ALONE` when each of them was answered, so the venue took
+        it by its answer plus the clock bound; :data:`_HOLD_AMBIGUOUS` while
+        one of them is unanswered (sent, its outcome unknown). A write putting
+        no field on the position whose outcome is unknown is settled by a
+        later one putting none on either that the venue answered (a clear
+        taken or answered "not modified", or a proof of a bare position):
+        by then the position carried nothing, whenever the earlier one landed.
+
+    A reading may know more (:func:`_stop_reading`): writes the venue had
+    ``taken`` by the execution, so it carried one of them or a later one, and
+    writes it had not (``untaken``), so it carried one before them. A
+    ``taken`` write it cannot have taken yet makes the reading impossible:
+    ``None``.
+    """
+    # The prior state is the newest write before the journalled ones: after
+    # the rows' own writes counted from their writing (:func:`_legacy_write`).
+    writes = sorted(writes, key=lambda each: (
+        each.sent_ms, 0.5 if each.write_id == _PRIOR_WRITE_ID else each.write_id))
+    settled: list[TradingStopWrite] = []
+    for write in writes:
+        if write.answered_ms is None and not any(write.fields):
+            later = [other.answered_ms for other in writes
+                     if other.answered_ms is not None and not any(other.fields)
+                     and (other.sent_ms, other.write_id) > (write.sent_ms, write.write_id)]
+            if later:
+                write = write._replace(answered_ms=min(later))
+        settled.append(write)
+    writes = settled
+    window = [write for write in writes if write.sent_ms <= exec_ms + VENUE_CLOCK_TRAIL_MAX_MS]
+    ids = [_prior_write_id(write.answered_ms or 0) if write.write_id == _PRIOR_WRITE_ID
+           else (write.sent_ms, write.write_id) for write in window]
+    if any(write not in ids for write in taken):
+        return None
+    surely = [position for position, write in enumerate(window)
+              if write.answered_ms is not None
+              and write.answered_ms + VENUE_CLOCK_LEAD_MAX_MS <= exec_ms]
+    starts = [*surely[-1:], *(ids.index(write) for write in taken)]
+    start = max(starts) if starts else None
+    end = min((ids.index(write) for write in untaken if write in ids), default=len(window))
+    possible = window[start or 0:end]
+    if start is not None and not possible:
+        return None
+    if not possible:
+        return _HOLD_BANDED
+    carried = [write.fields[field] for write in possible]
+    if not any(carried):
+        return None
+    if not all(carried):
+        if any(write.answered_ms is None for write in possible):
+            return _HOLD_AMBIGUOUS
+        return _HOLD_ALONE
+    return _HOLD_SURE if start is not None else _HOLD_BANDED
 
 
 class _EventStreamMixin(_BybitBase, ABC):
@@ -830,58 +1633,32 @@ class _EventStreamMixin(_BybitBase, ABC):
             )
         return events
 
-    def _bracket_ownerships_live_at(self, entry: dict) -> list['OrderRow']:
-        """The bracket-ownership rows that were live when ``entry`` executed.
+    def _bracket_ownership_rows(self) -> list['OrderRow']:
+        """The bracket-ownership rows a fired stop may be the bracket of: live and released.
 
-        Each live row written by the execution's ``execTime``, plus each
-        released row whose lifetime spans it — written by it, released at or
-        after it: its bracket was attached when the stop fired, so the fire
-        is the run's own however late the execution is delivered. A row
-        written after the execution did not stand on the venue when the stop
-        fired, live or released: an execution delivered late (an outage
-        backfill) is never the fire of a bracket attached since. A released
-        row spans the lifetime its bracket stood on the venue
-        (:func:`~pynecore_bybit.helpers.bracket_stood_until_ms`): a row put
-        back after a write that never took effect spans only the lifetime
-        before that write, and one whose first attach never took effect
-        spans no fire at all.
-
-        A row is written (local clock,
-        :func:`~pynecore_bybit.helpers.bracket_stood_since_ms`) before its
-        attach leaves, and the venue takes the attach at a venue time no more
-        than :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS` before
-        the local send time, so the venue-clocked ``execTime`` of the
-        bracket's own fire is never earlier than the row's writing minus that
-        bound. Oldest first by the time each bracket has stood since, the
-        order the pyramid split claims in: a row put back after a write that
-        never took effect keeps its place, however its ``created_ts_ms``
-        restarted. An execution without a readable ``execTime`` sees the live
-        rows only.
+        A released row's bracket stood when the stop fired however late the
+        execution is delivered, and a row written after the execution did
+        not, live or released: an execution delivered late (an outage
+        backfill) is never the fire of a bracket attached since. The live rows
+        are this process's (a restart re-homes them), the released ones those
+        of every process of the run, rows of one id among them, and the
+        earlier lifetimes a re-attach under the same id overwrote, rebuilt
+        from the journal (:func:`_overwritten_lifetimes`). Which of them
+        stood at an execution is judged by :meth:`_venue_stop_verdict`.
         """
         assert self.store_ctx is not None
         rows = list(iter_active_bracket_ownerships(self.store_ctx))
-        try:
-            exec_ms = int(entry.get('execTime') or 0)
-        except (TypeError, ValueError):
-            exec_ms = 0
-        if exec_ms > 0:
-            written_by = exec_ms + VENUE_CLOCK_TRAIL_MAX_MS
-            rows = [row for row in rows if bracket_stood_since_ms(row) <= written_by]
-            # Measured live (cycle 309): a 15-minute network outage held the
-            # fired stop's execution back while the reversal cancelled the
-            # brackets and released their rows; the backfill delivered it
-            # afterwards, found no live row and dropped the run's own stop as
-            # external, leaving the book short against a flat venue.
-            rows.extend(
-                row for row in self.store_ctx.iter_orders_in_state_for_run_id(
-                    STATE_BRACKET_OWN)
-                if (stood_until := bracket_stood_until_ms(row)) is not None
-                and bracket_stood_since_ms(row) <= written_by
-                and exec_ms <= stood_until
-                and (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_STATE)
-                == BRACKET_OWN_STATE_RELEASED
-            )
-        return sorted(rows, key=lambda row: (bracket_stood_since_ms(row), row.created_ts_ms))
+        # Measured live (cycle 309): a 15-minute network outage held the
+        # fired stop's execution back while the reversal cancelled the
+        # brackets and released their rows; the backfill delivered it
+        # afterwards, found no live row and dropped the run's own stop as
+        # external, leaving the book short against a flat venue.
+        rows.extend(
+            row for row in self.store_ctx.iter_orders_in_state_for_run_id(STATE_BRACKET_OWN)
+            if row.closed_ts_ms is not None
+            and (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_STATE) == BRACKET_OWN_STATE_RELEASED
+        )
+        return rows + _overwritten_lifetimes(rows, self._trading_stop_histories())
 
     def _attribute_venue_bracket_execution(
             self, entry: dict, market: 'InstrumentInfo', *,
@@ -898,9 +1675,9 @@ class _EventStreamMixin(_BybitBase, ABC):
         the shape) proves the protection that fired is ours. Only a
         reduce execution (``closedSize > 0``) with a known
         ``stopOrderType``, on this symbol, matching ownership rows of the
-        execution's side that were live when it executed
-        (:meth:`_bracket_ownerships_live_at`) and put the fired field on the
-        venue (:meth:`~_FailsafeMixin._row_owns_fired_field`), is claimed; a
+        execution's side (:meth:`_bracket_ownership_rows`) that put the fired
+        field on the venue (:meth:`~_FailsafeMixin._row_owns_fired_field`)
+        and stood when it executed (:meth:`_venue_stop_verdict`), is claimed; a
         manual venue-UI close carries no ``stopOrderType`` and stays external. A fired stop or
         trailing stop whose field no live ownership row of the position puts
         on the venue (none at all, or only rows of other fields, such as a
@@ -928,10 +1705,15 @@ class _EventStreamMixin(_BybitBase, ABC):
         claims, ``ambiguous`` set — the execution may well be the bot's own,
         so it must never be read as someone else's close. So does an
         execution whose ``execTime`` precedes the writing of a matching row
-        (within the clock bound :meth:`_bracket_ownerships_live_at` allows):
-        the row's bracket stood by then only if the venue clock trailed the
-        local one, and the stop that fired may be one the venue carried
-        before the attach.
+        or falls after the venue may have taken the write that took its
+        bracket off (within the clock bounds :func:`_stop_reading`
+        allows): the row's bracket stood by then only for some venue clock
+        offsets, and the stop that fired may be one the venue carried before
+        the attach or after the removal, the bot's own fail-safe stop
+        included. The rows of one exit's stop a modify handed over are one
+        bracket, joined while they carry the fired field: the venue carried
+        one of them at a time, so a fire inside their joined lifetime is the
+        exit's own.
 
         A ``Full`` stop closes the whole leg, foreign exposure merged into it
         included, and the venue may fill it in several executions. The run
@@ -965,7 +1747,9 @@ class _EventStreamMixin(_BybitBase, ABC):
         try:
             closed_size = float(entry.get('closedSize') or 0.0)
             exec_qty = float(entry.get('execQty') or 0.0)
-            exec_price = float(entry.get('execPrice') or 0.0)
+            # Read by each reading's verdict (:meth:`_world_verdict`): an
+            # unreadable price leaves the fire unattributed here.
+            float(entry.get('execPrice') or 0.0)
         except (TypeError, ValueError):
             return [], False
         if closed_size <= 0.0 or exec_qty <= 0.0:
@@ -981,19 +1765,10 @@ class _EventStreamMixin(_BybitBase, ABC):
         # walk is exact.
         # Only a row that puts the fired field on the venue can own the fire:
         # a take-profit-only exit never fired a stop.
-        candidates = [
-            row for row in self._bracket_ownerships_live_at(entry)
-            if (row.side or '').lower() == exec_side
-            and row.pine_entry_id is not None
-            and self._row_owns_fired_field(row, leg)
-        ]
-        # A native fail-safe stop has no ownership row: the journalled time it
-        # stood on the position names the parent it protected. An exit's stop
-        # field wins the merged trading stop, so the fire is the fail-safe's
-        # only when no row of the position puts the fired field there.
-        failsafe, failsafe_ambiguous = (self._failsafe_stop_label_at(entry, exec_side)
-                                        if not candidates else (None, False))
-        if not candidates and failsafe_ambiguous:
+        exec_ms = execution_sort_key(entry)[0]
+        verdict = self._venue_stop_verdict(entry, market, exec_side, leg, exec_ms,
+                                           self._bracket_ownership_rows())
+        if verdict.note == _VERDICT_FAILSAFE_BAND:
             logger.warning(
                 "Bybit venue trading-stop execution %s on %s executed within the "
                 "venue clock bound of a native fail-safe stop's stand boundary "
@@ -1001,8 +1776,7 @@ class _EventStreamMixin(_BybitBase, ABC):
                 "the disappearance reconcile",
                 entry.get('execId'), market.symbol,
             )
-            return [], True
-        if not candidates and failsafe is None:
+        elif verdict.note == _VERDICT_NO_ROW:
             logger.warning(
                 "Bybit venue trading-stop execution %s (%s %s closed=%s) on "
                 "%s matches no live bracket-ownership row — treating as "
@@ -1010,9 +1784,152 @@ class _EventStreamMixin(_BybitBase, ABC):
                 entry.get('execId'), entry.get('side'),
                 entry.get('execQty'), entry.get('closedSize'), market.symbol,
             )
-            return [], False
-        claims: list[tuple[str, str | None, LegType, float]]
-        split = False
+        elif verdict.note == _VERDICT_BAND:
+            logger.warning(
+                "Bybit venue trading-stop execution %s on %s executed within the "
+                "venue clock bound of a bracket-ownership row's writing, write or "
+                "release — it may be that bracket's or another stop's, leaving "
+                "it to the disappearance reconcile",
+                entry.get('execId'), market.symbol,
+            )
+        elif verdict.note == _VERDICT_SPLIT_REFUSED:
+            logger.warning(
+                "Bybit venue trading-stop execution %s matches %d live "
+                "bracket-ownership rows on %s (%s) — refusing to guess, leaving "
+                "it to the disappearance reconcile",
+                entry.get('execId'), len(verdict.candidates), market.symbol, verdict.detail,
+            )
+        if not verdict.claims:
+            return [], verdict.ambiguous
+        claims = verdict.claims
+        if verdict.excess > 0.0:
+            # The shared stop also closed exposure the run does not own (a
+            # same-direction add someone else merged into the leg): only the
+            # run's share is booked, the rest is the foreign party's.
+            logger.warning(
+                "Bybit venue trading-stop execution %s on %s closed %s, %s "
+                "more than this run's share — booking only the run's part",
+                entry.get('execId'), market.symbol, exec_qty, verdict.excess,
+            )
+        if audit is None:
+            return claims, False
+        order_id = str(entry.get('orderId') or '') or None
+        if verdict.excess > 0.0:
+            audit.append((
+                'venue_bracket_fill_foreign_excess', None, order_id,
+                {'exec_id': str(entry.get('execId') or ''),
+                 'exec_qty': exec_qty, 'excess': verdict.excess,
+                 'stop_order_type': str(entry.get('stopOrderType') or '')},
+            ))
+        failsafe = verdict.failsafe
+        if failsafe is not None:
+            audit.append((
+                'native_failsafe_fill_attributed', None, order_id,
+                {
+                    'exec_id': str(entry.get('execId') or ''),
+                    'stop_order_type': str(entry.get('stopOrderType') or ''),
+                    'exit_id': failsafe[0],
+                    'from_entry': failsafe[1],
+                    'claim_qty': claims[0][3],
+                },
+            ))
+        for row, claim in zip(verdict.candidates, claims):
+            audit.append((
+                'venue_bracket_fill_attributed', row.client_order_id, order_id,
+                {
+                    'exec_id': str(entry.get('execId') or ''),
+                    'stop_order_type': str(entry.get('stopOrderType') or ''),
+                    'exit_id': row.pine_entry_id,
+                    'from_entry': row.from_entry,
+                    'claim_qty': claim[3],
+                    'split': len(verdict.candidates) > 1,
+                },
+            ))
+        return claims, False
+
+    def _venue_stop_verdict(
+            self, entry: dict, market: 'InstrumentInfo', exec_side: str, leg: LegType,
+            exec_ms: int, rows: 'list[OrderRow]',
+    ) -> '_StopVerdict':
+        """What a fired trading stop books, over every reading the venue clock bounds leave open.
+
+        The ownership rows (the run's: :meth:`_bracket_ownership_rows`) of the
+        execution's side are read by :func:`_stop_reading` against the
+        journalled handovers and the positions' writes, and each reading is
+        judged (:meth:`_world_verdict`). Within the venue clock bound before the
+        writing of a row the journal does not show written, which may have put
+        the fired field on then, it may be a stop the venue carried before the
+        attach or the row's own: ambiguous. Readings that book the same are that
+        booking. When they differ, the execution lies within the venue clock
+        bound of a boundary between them: before a row's writing it may be a
+        stop the venue carried before the attach, and is ambiguous; around a
+        write or a release, the readings the run's writes cannot have carried
+        the fired field in are impossible when the journal shows every write
+        of those boundaries answered and nothing else can have carried the
+        field (a native fail-safe stop, :meth:`~_FailsafeMixin._failsafe_stop_may_stand`,
+        or a stop of unproven origin, :meth:`_unproven_stop_may_stand`), and
+        what the rest book alike is the booking; otherwise ambiguous. The live
+        attribution and the restart adoption both read a fire through here, so
+        they agree on it.
+        """
+        side_rows = [row for row in rows
+                     if (row.side or '').lower() == exec_side and row.pine_entry_id is not None]
+        reading = _stop_reading(
+            side_rows, _LEG_FIELD[leg], exec_ms, self._bracket_handover_records(),
+            self._trading_stop_histories(), _legacy_write_answers(side_rows),
+        )
+        others: list[bool] = []
+
+        def others_may_stand() -> bool:
+            if not others:
+                others.append(self._failsafe_stop_may_stand(entry, exec_side, leg)
+                              or self._unproven_stop_may_stand(self._closed_leg(exec_side),
+                                                               exec_ms))
+            return others[0]
+
+        if reading.unwritten:
+            return _StopVerdict([], True, [], None, 0.0, _VERDICT_BAND, '')
+        verdicts = [self._world_verdict(entry, market, exec_side, leg, world.groups,
+                                        others_may_stand)
+                    for world in reading.worlds]
+        if all(verdict.booking == verdicts[0].booking for verdict in verdicts):
+            return verdicts[0]
+        if not reading.joined and reading.settled and not others_may_stand():
+            possible = [verdict for verdict, world in zip(verdicts, reading.worlds)
+                        if world.possible]
+            if possible and all(verdict.booking == possible[0].booking for verdict in possible):
+                return possible[0]
+        return _StopVerdict([], True, [], None, 0.0, _VERDICT_BAND, '')
+
+    def _world_verdict(
+            self, entry: dict, market: 'InstrumentInfo', exec_side: str, leg: LegType,
+            groups: list[_BracketStand], others_may_stand: Callable[[], bool],
+    ) -> '_StopVerdict':
+        """What one reading of a fired trading stop books (:meth:`_venue_stop_verdict`).
+
+        One bracket claims the whole slice, several on the same broker leg
+        split it oldest first when it covers their quantities, each as it
+        held it when the stop fired (see
+        :meth:`_attribute_venue_bracket_execution`). Without one, the native
+        fail-safe stop standing on the position owns it
+        (:meth:`~_FailsafeMixin._failsafe_stop_label_at`). A bracket held only
+        within the attach band or around a write that changed the fired field
+        holds the fire when nothing else can have carried the fired field
+        there (``others_may_stand``), else the reading is ambiguous.
+        """
+        exec_qty = float(entry.get('execQty') or 0.0)
+        exec_price = float(entry.get('execPrice') or 0.0)
+        candidates = [group.representative for group in groups]
+        # A native fail-safe stop has no ownership row: the journalled time it
+        # stood on the position names the parent it protected. An exit's stop
+        # field wins the merged trading stop, so the fire is the fail-safe's
+        # only when no row of the position puts the fired field there.
+        failsafe, failsafe_ambiguous = (self._failsafe_stop_label_at(entry, exec_side)
+                                        if not candidates else (None, False))
+        if not candidates and failsafe_ambiguous:
+            return _StopVerdict([], True, [], None, 0.0, _VERDICT_FAILSAFE_BAND, '')
+        if not candidates and failsafe is None:
+            return _StopVerdict([], False, [], None, 0.0, _VERDICT_NO_ROW, '')
         tolerance = market.qty_step / 2 if market.qty_step > 0 else _FILL_EPS
         # What the earlier executions of this stop order already claimed:
         # the journal share below is net of them.
@@ -1029,20 +1946,17 @@ class _EventStreamMixin(_BybitBase, ABC):
         # venue, and the rows' quantity stands in for the share.
         proven = self._leg_share_proven(exec_side, market)
         if share <= tolerance and claimed <= tolerance and proven:
-            return [], False
-        # A row written after the venue-clocked execution stood on the venue
-        # by then only if the venue clock trailed the local one: the fire may
-        # be its own or that of a stop the venue carried before its attach.
-        exec_ms = execution_sort_key(entry)[0]
-        if exec_ms > 0 and any(bracket_stood_since_ms(row) > exec_ms for row in candidates):
-            logger.warning(
-                "Bybit venue trading-stop execution %s on %s executed within the "
-                "venue clock bound before a bracket-ownership row was written "
-                "— it may be that bracket's or an earlier stop's, leaving it to "
-                "the disappearance reconcile",
-                entry.get('execId'), market.symbol,
-            )
-            return [], True
+            return _StopVerdict([], False, candidates, failsafe, 0.0, _VERDICT_NO_SHARE, '')
+        # Until the venue takes the run's first write the position carries
+        # the stop that stood before it; around a write that took the fired
+        # field off or put it back, the run's field for some venue clock
+        # offsets and none of the run's for the others. Every exit's write is
+        # one of the position's, so the fire is the run's when nothing else
+        # can have carried the fired field there.
+        if not all(group.certain for group in groups) or (
+                any(group.banded or group.alone for group in groups) and others_may_stand()):
+            return _StopVerdict([], True, candidates, failsafe, 0.0, _VERDICT_BAND, '')
+        claims: list[tuple[str, str | None, LegType, float]]
         if failsafe is not None or len(candidates) == 1:
             if failsafe is not None:
                 exit_id, owner_entry = failsafe
@@ -1061,21 +1975,17 @@ class _EventStreamMixin(_BybitBase, ABC):
                 (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_LEG_ID)
                 for row in candidates
             }
-            row_qtys = [self._ownership_wire_qty(row, market, exec_price)
-                        for row in candidates]
+            # Each row's quantity as it held it when the stop fired: a
+            # re-attach of the same row since may have changed it.
+            row_qtys = [self._ownership_wire_qty(_sized(group.representative, group.size),
+                                                 market, exec_price)
+                        for group in groups]
             total = sum(row_qtys)
             exhausted = claimed >= total - tolerance
             if len(leg_ids) != 1 or (exec_qty < total - tolerance and not exhausted):
-                logger.warning(
-                    "Bybit venue trading-stop execution %s matches %d live "
-                    "bracket-ownership rows on %s (legs=%s, total=%s, "
-                    "exec=%s) — refusing to guess, leaving it to the "
-                    "disappearance reconcile",
-                    entry.get('execId'), len(candidates), market.symbol,
-                    sorted(str(x) for x in leg_ids), total, exec_qty,
-                )
-                return [], True
-            split = True
+                return _StopVerdict(
+                    [], True, candidates, None, 0.0, _VERDICT_SPLIT_REFUSED,
+                    f"legs={sorted(str(x) for x in leg_ids)}, total={total}, exec={exec_qty}")
             # The run's own part: its journal share, which the rows may not
             # cover whole (an entry with no exit of its own, a pyramid entry
             # that filled before its exit was attached); without one, what
@@ -1101,49 +2011,51 @@ class _EventStreamMixin(_BybitBase, ABC):
                 pine_id, from_entry, _, part = claims[-1]
                 claims[-1] = (pine_id, from_entry, leg, part + left)
         excess = exec_qty - sum(claim[3] for claim in claims)
-        if excess > tolerance:
-            # The shared stop also closed exposure the run does not own (a
-            # same-direction add someone else merged into the leg): only the
-            # run's share is booked, the rest is the foreign party's.
-            logger.warning(
-                "Bybit venue trading-stop execution %s on %s closed %s, %s "
-                "more than this run's share — booking only the run's part",
-                entry.get('execId'), market.symbol, exec_qty, excess,
-            )
-        if audit is None:
-            return claims, False
-        order_id = str(entry.get('orderId') or '') or None
-        if excess > tolerance:
-            audit.append((
-                'venue_bracket_fill_foreign_excess', None, order_id,
-                {'exec_id': str(entry.get('execId') or ''),
-                 'exec_qty': exec_qty, 'excess': excess,
-                 'stop_order_type': str(entry.get('stopOrderType') or '')},
-            ))
-        if failsafe is not None:
-            audit.append((
-                'native_failsafe_fill_attributed', None, order_id,
-                {
-                    'exec_id': str(entry.get('execId') or ''),
-                    'stop_order_type': str(entry.get('stopOrderType') or ''),
-                    'exit_id': failsafe[0],
-                    'from_entry': failsafe[1],
-                    'claim_qty': claims[0][3],
-                },
-            ))
-        for row, claim in zip(candidates, claims):
-            audit.append((
-                'venue_bracket_fill_attributed', row.client_order_id, order_id,
-                {
-                    'exec_id': str(entry.get('execId') or ''),
-                    'stop_order_type': str(entry.get('stopOrderType') or ''),
-                    'exit_id': row.pine_entry_id,
-                    'from_entry': row.from_entry,
-                    'claim_qty': claim[3],
-                    'split': split,
-                },
-            ))
-        return claims, False
+        return _StopVerdict(claims, False, candidates, failsafe,
+                            excess if excess > tolerance else 0.0, _VERDICT_CLAIMED, '')
+
+    def _trading_stop_histories(self) -> dict[int, list[TradingStopWrite]]:
+        """The journalled trading-stop writes of every position, by ``positionIdx``.
+
+        See :data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`.
+        """
+        histories: dict[int, list[TradingStopWrite]] = {}
+        for key, record in self._trading_stop_write_records().items():
+            try:
+                idx = int(key)
+            except ValueError:
+                continue
+            histories[idx] = trading_stop_writes(record)
+        return histories
+
+    def _unproven_stop_may_stand(self, idx: int, exec_ms: int) -> bool:
+        """Whether a stop of unproven origin may still have stood on position ``idx`` at ``exec_ms``.
+
+        The position carried a stop the bot never set when the run's share
+        joined it (:meth:`~_ProtectionMixin._trading_stop_origin_unproven`),
+        at the venue time of the execution that started the share. A
+        trading-stop write the venue took replaces the position's whole
+        trading stop: once one of the run's journalled writes of the position
+        (:data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`) left late
+        enough to be taken after the share started (its send minus
+        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS` no earlier
+        than that start) and was answered early enough for the venue to have
+        taken it by the venue-clocked ``exec_ms`` (its answer plus
+        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`), that stop is
+        gone. Without the share's start (a restart) or the execution's time
+        nothing proves it.
+        """
+        if not self._trading_stop_origin_unproven(idx):
+            return False
+        start = self._share_start.get(idx)
+        if start is None or exec_ms <= 0:
+            return True
+        return not any(
+            write.answered_ms is not None
+            and write.sent_ms - VENUE_CLOCK_TRAIL_MAX_MS >= start[1]
+            and write.answered_ms + VENUE_CLOCK_LEAD_MAX_MS <= exec_ms
+            for write in self._trading_stop_histories().get(idx, ())
+        )
 
     def _leg_share_proven(self, side: str, market: 'InstrumentInfo') -> bool:
         """Whether the journal share of the leg a reduce on ``side`` closes is proven.
@@ -1213,19 +2125,26 @@ class _EventStreamMixin(_BybitBase, ABC):
         is a coid-less venue execution under an order id no journal row
         holds: the adoption baseline's per-order walk never reads it, and
         the execution backfill starts at the adoption floor. Read here from
-        the symbol's execution history, from the earliest time a live
-        bracket-ownership row's bracket has stood since
+        the symbol's execution history, from the earliest time the bracket of
+        a live bracket-ownership row has stood since
         (:func:`~pynecore_bybit.helpers.bracket_stood_since_ms`: the row is
         persisted before its attach, so its stop cannot fire earlier, and a
-        row put back after a write that never took effect keeps that start)
-        or a journalled native fail-safe stop's stand interval with a stop
-        level or a trailing distance began
+        row put back after a write that never took effect keeps that start),
+        or a released one the live attribution reads
+        (:meth:`_bracket_ownership_rows`: its stop may have fired before its
+        release, or while a pending handover's write was in flight) stood
+        while the oldest live entry row holding a fill existed (a fire before
+        that row was written closed exposure no live entry row holds, and the
+        adoption nets a fire only from the exposure the rows held when it
+        ran, :func:`~pynecore_bybit.positions._exposure_when_executed`), or a
+        journalled native fail-safe stop's stand interval with a stop level
+        or a trailing distance began
         (:meth:`~_FailsafeMixin._failsafe_stop_records`: a fail-safe stands
         without any bracket-ownership row), no earlier than the run's last
         backfill watermark, below which every execution was attributed
         already, up to the floor. Kept: a reduce
-        with a position ``stopOrderType`` the live ownership rows own by the
-        live attribution's rules (:meth:`_own_venue_stop_execution`), whose
+        with a position ``stopOrderType`` the run's brackets own by the live
+        attribution's reading (:meth:`_own_venue_stop_execution`), whose
         ``execId`` no attribution of the run recorded: neither a bracket's
         (``venue_bracket_fill_attributed``) nor a native fail-safe stop's
         (``native_failsafe_fill_attributed``), as the read window may reach
@@ -1236,9 +2155,21 @@ class _EventStreamMixin(_BybitBase, ABC):
         """
         if self.store_ctx is None or market.category == CATEGORY_SPOT:
             return []
-        owners = [row for row in iter_active_bracket_ownerships(self.store_ctx)
-                  if row.side in ('buy', 'sell')]
-        starts = [bracket_stood_since_ms(row) for row in owners]
+        owners = self._bracket_ownership_rows()
+        starts = [bracket_stood_since_ms(row) for row in owners
+                  if row.side in ('buy', 'sell') and row.closed_ts_ms is None]
+        entries = [row.created_ts_ms for row in self.store_ctx.iter_live_orders()
+                   if (row.extras or {}).get('kind') in (ENTRY_KIND_POSITION, ENTRY_KIND_WORKING)
+                   and row.filled_qty > _FILL_EPS]
+        if entries:
+            handovers = self._bracket_handover_records()
+            held_since = min(entries)
+            for row in owners:
+                if row.side not in ('buy', 'sell') or row.closed_ts_ms is None:
+                    continue
+                end = _bracket_end(row, handovers.get(bracket_lifetime_key(row)))
+                if end is not None and (end[1] is None or end[1] >= held_since):
+                    starts.append(max(bracket_stood_since_ms(row), held_since))
         starts.extend(
             interval[0] for record in self._failsafe_stop_records().values()
             for interval in _stand_intervals(record)
@@ -1351,16 +2282,15 @@ class _EventStreamMixin(_BybitBase, ABC):
     ) -> bool:
         """Whether ``entry`` is a fired trading stop of one of the ownership rows ``owners``.
 
-        Judged by the rules of the live attribution
-        (:meth:`_attribute_venue_bracket_execution`), so a restart books no
-        fire the live stream would not have: the owning rows are those of the
-        execution's side that put the fired field on the venue
-        (:meth:`~_FailsafeMixin._row_owns_fired_field`) and were written by
-        its ``execTime`` within the venue clock bound
-        (:data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`). A fire
-        before the writing of such a row (inside that bound) may be another
-        stop's and is not kept: the venue snapshot clamp settles it. A fire no
-        such row owns is kept only as the native fail-safe stop of a parent
+        Judged by the live attribution's own reading
+        (:meth:`_venue_stop_verdict`; the adoption passes the rows the live
+        attribution reads, :meth:`_bracket_ownership_rows`), so a restart
+        keeps exactly the fires the live stream would have claimed for the
+        run's brackets, whatever its share left to book. A fire the readings
+        the venue clock bounds leave open book differently, or one inside an
+        attach band another stop may have filled, may be another stop's and is
+        not kept: the venue snapshot clamp settles it. A fire no row owns is
+        kept only as the native fail-safe stop of a parent
         (:meth:`~_FailsafeMixin._failsafe_stop_label_at`). A fire without a
         readable ``execTime`` is never kept.
         """
@@ -1384,17 +2314,8 @@ class _EventStreamMixin(_BybitBase, ABC):
         if closed_size <= 0.0 or exec_qty <= 0.0 or exec_ms <= 0:
             return False
         side = str(entry.get('side') or '').lower()
-        standing = [
-            row for row in owners
-            if row.side == side
-            and row.pine_entry_id is not None
-            and self._row_owns_fired_field(row, leg)
-            and bracket_stood_since_ms(row) <= exec_ms + VENUE_CLOCK_TRAIL_MAX_MS
-        ]
-        if standing:
-            return all(bracket_stood_since_ms(row) <= exec_ms for row in standing)
-        failsafe, _ambiguous = self._failsafe_stop_label_at(entry, side)
-        return failsafe is not None
+        verdict = self._venue_stop_verdict(entry, market, side, leg, exec_ms, owners)
+        return verdict.note in (_VERDICT_CLAIMED, _VERDICT_NO_SHARE, _VERDICT_SPLIT_REFUSED)
 
     @staticmethod
     def _venue_bracket_claim_slices(
@@ -1479,6 +2400,9 @@ class _EventStreamMixin(_BybitBase, ABC):
         if market.category != CATEGORY_SPOT:
             if not self._deriv_is_flat() or self._sweep_waits_for_ledger():
                 return
+            # The same gate as the sweep's: a flat position carries no trading
+            # stop, a handed-over one neither.
+            self._venue_proved_bare(_ONE_WAY_IDX)
         else:
             manager = self._spot_manager
             if manager is None:
