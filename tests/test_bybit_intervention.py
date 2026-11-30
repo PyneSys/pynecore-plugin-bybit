@@ -54,7 +54,11 @@ from pynecore.core.broker.sync_engine import OrderSyncEngine
 
 from pynecore_bybit import Bybit, BybitConfig
 from pynecore_bybit.exceptions import BybitAPIError, BybitConnectionError
-from pynecore_bybit.helpers import EXECUTION_CURSOR_OVERLAP_MS, wire_link_id
+from pynecore_bybit.helpers import (
+    EXECUTION_CURSOR_OVERLAP_MS,
+    VENUE_CLOCK_TRAIL_MAX_MS,
+    wire_link_id,
+)
 from pynecore_bybit.ledger import ORIGIN_USER, LegEvent, LegLedger
 from pynecore_bybit.models import InstrumentInfo
 from pynecore_bybit.positions import POSITION_MODE_HEDGE, POSITION_MODE_ONE_WAY
@@ -1199,7 +1203,8 @@ def __test_bot_shaped_link_id_is_never_reported__(tmp_path):
     assert len(__test_helper_audits(plugin, 'external_close_unproven')) == 2
 
 
-def __test_ambiguous_bracket_attribution_is_never_reported__(tmp_path):
+def __test_ambiguous_bracket_attribution_is_never_reported__(tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     plugin = _manual_plugin(tmp_path, "ambiguous")
     for exit_id, from_entry in (('A-X', 'A'), ('B-X', 'B')):
         create_bracket_ownership_row(
@@ -2625,7 +2630,8 @@ def __test_helper_short_leg_plugin(tmp_path, name: str, entries) -> '_Interventi
     return plugin
 
 
-def __test_venue_stop_fire_over_merged_leg_claims_only_own_share__(tmp_path):
+def __test_venue_stop_fire_over_merged_leg_claims_only_own_share__(tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     for name, entries in (('single', (('S', 0.02),)),
                           ('pyramid', (('S1', 0.01), ('S2', 0.01)))):
         plugin = __test_helper_short_leg_plugin(tmp_path, f"merged-{name}", entries)
@@ -2676,7 +2682,8 @@ def __test_oneway_flat_view_before_own_close_never_reports_foreign_close__(tmp_p
         assert plugin._run_owned_signed_size() == 0.0, order
 
 
-def __test_oneway_flat_view_before_own_stop_fire_claims_only_own_share__(tmp_path):
+def __test_oneway_flat_view_before_own_stop_fire_claims_only_own_share__(tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     for order in ('exec-first', 'view-first'):
         plugin = _manual_plugin(tmp_path, f"oneway-stop-{order}")
         create_bracket_ownership_row(
@@ -2705,6 +2712,7 @@ def __test_oneway_flat_view_before_own_stop_fire_claims_only_own_share__(tmp_pat
 
 
 def __test_stop_fire_delayed_past_a_give_up_claims_only_own_share__(tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     clock = __test_helper_clock(monkeypatch)
     plugin = _manual_plugin(tmp_path, "oneway-stop-gave-up")
     create_bracket_ownership_row(
@@ -2735,6 +2743,7 @@ def __test_stop_fire_delayed_past_a_give_up_claims_only_own_share__(tmp_path, mo
 
 def __test_stop_fire_delayed_past_a_partial_give_up_claims_own_share__(
         tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     clock = __test_helper_clock(monkeypatch)
     plugin = _manual_plugin(tmp_path, "oneway-stop-partial-give-up")
     create_bracket_ownership_row(
@@ -2774,7 +2783,8 @@ def __test_helper_stop_exec(exec_id: str, *, side: str, qty: str, seq: int,
                        createType=f"CreateBy{stop_type}", seq=str(seq))
 
 
-def __test_stop_fire_split_into_executions_claims_only_own_share__(tmp_path):
+def __test_stop_fire_split_into_executions_claims_only_own_share__(tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     cases = (
         ('single-0.02+0.01', (('S', 0.02),), '0.01', ('0.02', '0.01')),
         ('single-0.025+0.005', (('S', 0.02),), '0.01', ('0.025', '0.005')),
@@ -2812,7 +2822,9 @@ def __test_stop_fire_split_into_executions_claims_only_own_share__(tmp_path):
             assert plugin.quarantines == [], case
 
 
-def __test_oneway_trailing_stop_split_into_executions_claims_only_own_share__(tmp_path):
+def __test_oneway_trailing_stop_split_into_executions_claims_only_own_share__(
+        tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     plugin = _manual_plugin(tmp_path, "oneway-trail-split")
     create_bracket_ownership_row(
         plugin.store_ctx, coid="bo:L-X\x00Long:0", symbol='BTCUSDT.P', side='sell',
@@ -2835,7 +2847,8 @@ def __test_oneway_trailing_stop_split_into_executions_claims_only_own_share__(tm
     assert plugin._run_owned_signed_size() == 0.0
 
 
-def __test_pyramid_stop_fire_books_the_run_share_no_exit_row_covers__(tmp_path):
+def __test_pyramid_stop_fire_books_the_run_share_no_exit_row_covers__(tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     cases = (
         # name, foreign add, stop executions, foreign-excess audits
         ('own-only', None, ('0.03',), 0),
@@ -3237,7 +3250,8 @@ def __test_helper_inverse_trailing_fire(plugin) -> list:
         stopOrderType='TrailingStop', createType='CreateByTrailingStop', seq='100')))
 
 
-def __test_inverse_pyramid_trailing_stop_splits_in_contracts__(tmp_path):
+def __test_inverse_pyramid_trailing_stop_splits_in_contracts__(tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     plugin = __test_helper_inverse_pyramid(tmp_path, "inverse-pyramid")
     plugin.responses = [{}, {}]
     for exit_id, entry_id, contracts in (('XA', 'EA', 100), ('XB', 'EB', 65)):
@@ -3272,6 +3286,49 @@ def __test_inverse_pyramid_trailing_stop_splits_in_contracts__(tmp_path):
     assert [event.pine_id for event in events] == ['XA', 'XB']
     assert [payload['claim_qty'] for payload
             in __test_helper_audits(plugin, 'venue_bracket_fill_attributed')] == [100.0, 65.0]
+
+
+def __test_inverse_trailing_stop_fired_before_its_brackets_were_written_is_not_theirs__(
+        tmp_path, monkeypatch):
+    # A late-delivered fire dated before the run wrote its trading stops, by
+    # more than the bound the venue clock can trail the local one by, did not
+    # come from them. Inside that bound, before a matching row's writing, it
+    # came from the row's stop only if the venue clock trailed: it claims
+    # nothing and is left to the disappearance reconcile. The rows own what
+    # executed from their writing on.
+    __test_helper_store_clock(monkeypatch)
+    plugin = __test_helper_inverse_pyramid(tmp_path, "inverse-fire-before-rows")
+    plugin.responses = [{}, {}]
+    for exit_id, entry_id, contracts in (('XA', 'EA', 100), ('XB', 'EB', 65)):
+        asyncio.run(plugin.execute_exit(DispatchEnvelope(
+            intent=ExitIntent(pine_id=exit_id, from_entry=entry_id, symbol='BTCUSD',
+                              side='sell', qty=contracts / 80000.0, trail_offset=50.0),
+            run_tag='t3st', bar_ts_ms=1_752_600_000_000, coid_max_len=36,
+        )))
+    owners = sorted(plugin.store_ctx.iter_orders_in_state_for_run_id('bracket_own'),
+                    key=lambda row: row.created_ts_ms)
+    assert [row.pine_entry_id for row in owners] == ['XA', 'XB']
+
+    def fired(exec_ms: int) -> dict:
+        return __test_helper_inverse_exec(
+            'ts-1', side='Sell', execQty='165', closedSize='165', execPrice='79000',
+            stopOrderType='TrailingStop', createType='CreateByTrailingStop', seq='100',
+            execTime=str(exec_ms))
+
+    bound = owners[0].created_ts_ms - VENUE_CLOCK_TRAIL_MAX_MS
+    assert plugin._attribute_venue_bracket_execution(
+        fired(bound - 1), plugin._market) == ([], False)
+    assert plugin._attribute_venue_bracket_execution(
+        fired(bound), plugin._market) == ([], True)
+    # The older row had been written by then, the newer one not yet.
+    assert plugin._attribute_venue_bracket_execution(
+        fired(owners[1].created_ts_ms - 1), plugin._market) == ([], True)
+    claims, ambiguous = plugin._attribute_venue_bracket_execution(
+        fired(owners[1].created_ts_ms + 500), plugin._market)
+    assert not ambiguous
+    assert [claim[:3] for claim in claims] == [
+        ('XA', 'EA', LegType.TRAILING_STOP), ('XB', 'EB', LegType.TRAILING_STOP)]
+    assert [claim[3] for claim in claims] == pytest.approx([100.0, 65.0])
 
 
 def __test_inverse_start_clamp_keeps_the_venue_seeded_mirror__(tmp_path):
@@ -3879,7 +3936,12 @@ def __test_bare_baseline_survives_a_restart__(tmp_path):
 
 
 def __test_helper_store_clock(monkeypatch) -> None:
-    """Give every journal row its own creation time, in creation order."""
+    """Give every journal row its own creation time, in creation order.
+
+    The rows are dated from the instant the execution and view fixtures are
+    dated from, so a bracket-ownership row is written before the fixture
+    stop execution it is meant to own.
+    """
     tick = [1_752_600_000_000]
 
     def now_ms() -> int:
@@ -4656,13 +4718,32 @@ def __test_share_start_survives_a_same_side_add_without_seq__(tmp_path):
 def __test_helper_stop_fired_while_down(tmp_path, name: str, monkeypatch, *,
                                         mode: str = POSITION_MODE_ONE_WAY,
                                         foreign_qty: str = '0.002',
-                                        fired: dict | None = None):
+                                        fired: dict | None = None,
+                                        fired_offset_ms: int = 1_000,
+                                        venue_size: float | None = None,
+                                        later_entry_offset_ms: int | None = None,
+                                        later_entry_submitted_first: bool = False,
+                                        reduced_entry_between: bool = False,
+                                        credited_split_close: bool = False):
     """The run's 0.002 long carries its own trailing stop; the bot goes down.
 
     While it is down the stop fires (a coid-less venue execution no journal
     row names) and someone else opens ``foreign_qty`` on the same leg. The
     restarted process runs its adoption baseline over that venue. ``fired``
-    replaces the stop's execution with another one closing the run's long.
+    replaces the stop's execution with another one closing the run's long;
+    it executes ``fired_offset_ms`` after the bracket-ownership row was
+    written. The venue shows ``venue_size`` on the leg (``foreign_qty`` by
+    default). With ``later_entry_offset_ms`` a second working entry of the
+    run, ``entry-2``, fills 0.002 that long after the bracket-ownership row
+    was written, while the bot is down; ``later_entry_submitted_first``
+    submits it as a resting order before ``entry-1``. With
+    ``reduced_entry_between`` a third entry of the run, ``entry-3``, fills
+    0.002 3.5 s after the bracket-ownership row was written and the run's own
+    close order ``close-1`` closes it 0.5 s later, both while the bot is down.
+    With ``credited_split_close`` ``entry-3`` fills 0.004 2.2 s after the
+    bracket-ownership row was written and ``close-1`` executes twice, 0.002
+    0.3 s later and 0.002 4 s after the row was written, while the bot is
+    down; the earlier process left a ledger credit of 0.002 for the leg.
 
     :return: The restarted plugin and the execution rows the adoption read
         down to its floor.
@@ -4671,6 +4752,17 @@ def __test_helper_stop_fired_while_down(tmp_path, name: str, monkeypatch, *,
     plugin = _InterventionFake(responses=[{}], mode=mode)
     _attach_store(plugin, tmp_path, name)
     plugin._adoption_baselined = True
+
+    def submit_later_entry() -> None:
+        plugin.store_ctx.upsert_order(
+            'entry-2', symbol='BTCUSDT', side='buy', qty=0.002, filled_qty=0.0,
+            state='confirmed', intent_key='Long-entry-2', pine_entry_id='Long',
+            exchange_order_id='venue-entry-2', extras={'kind': ENTRY_KIND_POSITION},
+        )
+
+    if later_entry_submitted_first:
+        __test_helper_store_clock(monkeypatch)
+        submit_later_entry()
     __test_helper_own_entry_fill(plugin, 'entry-1', qty='0.002', seq=40)
     _push(plugin, __test_helper_view(idx=idx, size=0.002, seq=40))
     envelope = _trail_envelope()
@@ -4693,17 +4785,79 @@ def __test_helper_stop_fired_while_down(tmp_path, name: str, monkeypatch, *,
     attached_ms = int(plugin.store_ctx.get_order(
         next(row.client_order_id for row in plugin.store_ctx.iter_live_orders()
              if row.state == 'bracket_own')).created_ts_ms)
+    later_fills: list[dict] = []
+    if later_entry_offset_ms is not None:
+        if not later_entry_submitted_first:
+            submit_later_entry()
+        later_fills.append(_close_exec(
+            execId='own-entry-2', orderId='venue-entry-2', orderLinkId='entry-2',
+            side='Buy', execQty='0.002', closedSize='0', createType='CreateByUser',
+            seq='70', execTime=str(attached_ms + later_entry_offset_ms)))
+    walked: dict[str, list[dict]] = {}
+    if reduced_entry_between:
+        plugin.store_ctx.upsert_order(
+            'entry-3', symbol='BTCUSDT', side='buy', qty=0.002, filled_qty=0.0,
+            state='confirmed', intent_key='Long-entry-3', pine_entry_id='Long',
+            exchange_order_id='venue-entry-3', extras={'kind': ENTRY_KIND_POSITION},
+        )
+        plugin.store_ctx.upsert_order(
+            'close-1', symbol='BTCUSDT', side='sell', qty=0.002, filled_qty=0.0,
+            state='confirmed', intent_key='Close-Long-1', from_entry='Long',
+            exchange_order_id='venue-close-1',
+            extras={'kind': 'close', 'close_of_entry': 'Long'},
+        )
+        walked['venue-entry-3'] = [_close_exec(
+            execId='own-entry-3', orderId='venue-entry-3', orderLinkId='entry-3',
+            side='Buy', execQty='0.002', closedSize='0', createType='CreateByUser',
+            seq='66', execTime=str(attached_ms + 3_500))]
+        walked['venue-close-1'] = [_close_exec(
+            execId='own-close-1', orderId='venue-close-1', orderLinkId='close-1',
+            side='Sell', execQty='0.002', closedSize='0.002', createType='CreateByUser',
+            seq='67', execTime=str(attached_ms + 4_000))]
+    if credited_split_close:
+        plugin.store_ctx.upsert_order(
+            'entry-3', symbol='BTCUSDT', side='buy', qty=0.004, filled_qty=0.0,
+            state='confirmed', intent_key='Long-entry-3', pine_entry_id='Long',
+            exchange_order_id='venue-entry-3', extras={'kind': ENTRY_KIND_POSITION},
+        )
+        plugin.store_ctx.upsert_order(
+            'close-1', symbol='BTCUSDT', side='sell', qty=0.004, filled_qty=0.0,
+            state='confirmed', intent_key='Close-Long-1', from_entry='Long',
+            exchange_order_id='venue-close-1',
+            extras={'kind': 'close', 'close_of_entry': 'Long'},
+        )
+        walked['venue-entry-3'] = [_close_exec(
+            execId='own-entry-3', orderId='venue-entry-3', orderLinkId='entry-3',
+            side='Buy', execQty='0.004', closedSize='0', createType='CreateByUser',
+            seq='61', execTime=str(attached_ms + 2_200))]
+        walked['venue-close-1'] = [
+            _close_exec(
+                execId='own-close-1a', orderId='venue-close-1', orderLinkId='close-1',
+                side='Sell', execQty='0.002', closedSize='0.002', createType='CreateByUser',
+                seq='62', execTime=str(attached_ms + 2_500)),
+            _close_exec(
+                execId='own-close-1b', orderId='venue-close-1', orderLinkId='close-1',
+                side='Sell', execQty='0.002', closedSize='0.002', createType='CreateByUser',
+                seq='67', execTime=str(attached_ms + 4_000)),
+        ]
+        plugin._persist_ledger_credits(idx, [[999.0, 0.002, 1.0]])
+
+    def walked_qty(order_id: str) -> float:
+        return sum(float(entry['execQty']) for entry in walked[order_id])
 
     if fired is None:
         fired = __test_helper_stop_fire('ts-fire', 'TrailingStop', qty='0.002', seq='50')
-    fired['execTime'] = str(attached_ms + 1_000)
+    fired['execTime'] = str(attached_ms + fired_offset_ms)
     foreign = __test_helper_foreign_open('f-open', qty=foreign_qty, seq=60)
     foreign['execTime'] = str(attached_ms + 2_000)
     floor_ms = attached_ms + 10_000
-    rows = __test_helper_view(idx=idx, size=float(foreign_qty), seq=60)['data']
+    if venue_size is None:
+        venue_size = float(foreign_qty)
+    rows = __test_helper_view(idx=idx, size=venue_size, seq=60)['data']
     if mode == POSITION_MODE_HEDGE:
         rows = rows + __test_helper_view(idx=2, size=0, seq=60)['data']
-    executions = [fired, foreign]
+    executions = [fired, foreign, *later_fills,
+                  *(entry for order_fills in walked.values() for entry in order_fills)]
     reads = []
 
     fresh = _restarted(plugin, mode=mode)
@@ -4712,10 +4866,17 @@ def __test_helper_stop_fired_while_down(tmp_path, name: str, monkeypatch, *,
         return floor_ms
 
     async def lookup(_market, coid):
-        return {'orderId': f"venue-{coid}", 'cumExecQty': '0.002'}, True
+        order_id = f"venue-{coid}"
+        cum_exec = walked_qty(order_id) if order_id in walked else 0.002
+        return {'orderId': order_id, 'cumExecQty': str(cum_exec)}, True
 
     async def fills(_market, order_id, _from_ms, until_ms=None):
         assert until_ms == floor_ms
+        if order_id == 'venue-entry-2' and later_fills:
+            return {'own-entry-2'}, 0.002, True, [dict(entry) for entry in later_fills]
+        if order_id in walked:
+            return ({str(entry['execId']) for entry in walked[order_id]},
+                    walked_qty(order_id), True, [dict(entry) for entry in walked[order_id]])
         assert order_id == 'venue-entry-1'
         return {'own-entry-1'}, 0.002, True, []
 
@@ -4756,6 +4917,128 @@ def __test_own_stop_fired_while_down_is_booked_at_adoption__(tmp_path, monkeypat
         _push(fresh, _exec_push(__test_helper_foreign_close('f-close', qty='0.002', seq=70)))
         _push(fresh, __test_helper_view(idx=idx, size=0, seq=70))
         assert fresh.quarantines == [], mode
+
+
+@pytest.mark.parametrize('fired_offset_ms', [-30_000, -500])
+def __test_stop_fired_before_the_bracket_was_written_is_not_booked_at_adoption__(
+        tmp_path, monkeypatch, fired_offset_ms):
+    """A trailing stop that fired before the run's bracket-ownership row was
+    written is not the run's to book at adoption.
+
+    Outside the venue clock bound it is someone else's stop; inside it the
+    venue may still have carried another stop, as the live attribution
+    judges it. Either way the restart leaves the run's 0.002 long share,
+    which the venue still holds beside the other party's 0.002, and its
+    guarded stop intact.
+    """
+    for mode in (POSITION_MODE_ONE_WAY, POSITION_MODE_HEDGE):
+        fresh, idx = __test_helper_stop_fired_while_down(
+            tmp_path, f"pre-attach-fire-{mode}-{-fired_offset_ms}", monkeypatch, mode=mode,
+            fired_offset_ms=fired_offset_ms, venue_size=0.004)
+        assert fresh._journal_leg_shares().get(idx, 0.0) == pytest.approx(0.002), mode
+        assert __test_helper_audits(fresh, 'venue_bracket_fill_attributed') == [], mode
+        if mode == POSITION_MODE_ONE_WAY:
+            assert fresh._protection_guard().known(f"trading-stop:{idx}"), mode
+
+
+def __test_own_stop_fired_while_down_spares_a_later_entry__(tmp_path, monkeypatch):
+    """A stop closing the run's share and foreign exposure nets only the share it closed.
+
+    Someone else opened 0.002 on the leg before the run's stop fired, so the
+    stop closed 0.004: the run's 0.002 and theirs. A working entry of the
+    run then filled 0.002 on the same leg, all while the bot was down. The
+    restart nets the stop against the run's exposure as of its fire: the
+    later entry is still open on the venue and stays the run's share.
+    """
+    for mode in (POSITION_MODE_ONE_WAY, POSITION_MODE_HEDGE):
+        fresh, idx = __test_helper_stop_fired_while_down(
+            tmp_path, f"down-fire-later-entry-{mode}", monkeypatch, mode=mode,
+            fired=__test_helper_stop_fire('ts-fire', 'TrailingStop', qty='0.004', seq='65'),
+            fired_offset_ms=3_000, venue_size=0.002, later_entry_offset_ms=5_000)
+        assert fresh._journal_leg_shares().get(idx, 0.0) == pytest.approx(0.002), mode
+        live = fresh.store_ctx.get_order('entry-2')
+        assert live is not None and live.filled_qty == pytest.approx(0.002), mode
+        audits = __test_helper_audits(fresh, 'venue_bracket_fill_attributed')
+        assert [(payload['exec_id'], payload['claim_qty']) for payload in audits] \
+            == [('ts-fire', pytest.approx(0.002))], mode
+
+
+def __test_own_stop_fired_while_down_nets_the_entry_it_closed__(tmp_path, monkeypatch):
+    """A recovered stop nets the entry that had filled when it fired, not the oldest row.
+
+    ``entry-2`` rested on the venue before ``entry-1`` was submitted, and
+    filled only after the run's stop closed ``entry-1`` and someone else's
+    0.002, all while the bot was down. The restart retires ``entry-1`` and
+    keeps ``entry-2`` as the run's open share.
+    """
+    for mode in (POSITION_MODE_ONE_WAY, POSITION_MODE_HEDGE):
+        fresh, idx = __test_helper_stop_fired_while_down(
+            tmp_path, f"down-fire-resting-entry-{mode}", monkeypatch, mode=mode,
+            fired=__test_helper_stop_fire('ts-fire', 'TrailingStop', qty='0.004', seq='65'),
+            fired_offset_ms=3_000, venue_size=0.002, later_entry_offset_ms=5_000,
+            later_entry_submitted_first=True)
+        resting = fresh.store_ctx.get_order('entry-2')
+        stopped = fresh.store_ctx.get_order('entry-1')
+        assert resting is not None and stopped is not None, mode
+        assert resting.created_ts_ms < stopped.created_ts_ms, mode
+        assert fresh._journal_leg_shares().get(idx, 0.0) == pytest.approx(0.002), mode
+        assert resting.closed_ts_ms is None and resting.filled_qty == pytest.approx(0.002), mode
+        assert stopped.closed_ts_ms is not None, mode
+        audits = __test_helper_audits(fresh, 'venue_bracket_fill_attributed')
+        assert [(payload['exec_id'], payload['claim_qty']) for payload in audits] \
+            == [('ts-fire', pytest.approx(0.002))], mode
+
+
+def __test_recovered_stop_and_order_reduce_net_in_execution_order__(tmp_path, monkeypatch):
+    """Recovered reduces net the entries in the order they executed on the venue.
+
+    While the bot was down the run's stop closed ``entry-1`` and someone
+    else's 0.002, ``entry-3`` filled and the run's own close order closed it,
+    and then ``entry-2``, resting since before ``entry-1`` was submitted,
+    filled. The restart retires ``entry-1`` and ``entry-3`` and keeps
+    ``entry-2`` as the run's open share.
+    """
+    for mode in (POSITION_MODE_ONE_WAY, POSITION_MODE_HEDGE):
+        fresh, idx = __test_helper_stop_fired_while_down(
+            tmp_path, f"down-fire-order-reduce-{mode}", monkeypatch, mode=mode,
+            fired=__test_helper_stop_fire('ts-fire', 'TrailingStop', qty='0.004', seq='65'),
+            fired_offset_ms=3_000, venue_size=0.002, later_entry_offset_ms=5_000,
+            later_entry_submitted_first=True, reduced_entry_between=True)
+        resting = fresh.store_ctx.get_order('entry-2')
+        stopped = fresh.store_ctx.get_order('entry-1')
+        reduced = fresh.store_ctx.get_order('entry-3')
+        assert resting is not None and stopped is not None and reduced is not None, mode
+        assert resting.created_ts_ms < stopped.created_ts_ms < reduced.created_ts_ms, mode
+        assert fresh._journal_leg_shares().get(idx, 0.0) == pytest.approx(0.002), mode
+        assert resting.closed_ts_ms is None and resting.filled_qty == pytest.approx(0.002), mode
+        assert stopped.closed_ts_ms is not None, mode
+        assert reduced.closed_ts_ms is not None, mode
+        audits = __test_helper_audits(fresh, 'venue_bracket_fill_attributed')
+        assert [(payload['exec_id'], payload['claim_qty']) for payload in audits] \
+            == [('ts-fire', pytest.approx(0.002))], mode
+
+
+def __test_credited_close_execution_keeps_the_uncredited_one_before_the_stop__(
+        tmp_path, monkeypatch):
+    """A ledger credit taken by an order's later execution leaves the earlier one in place.
+
+    While the bot was down ``entry-3`` filled 0.004, the run's close order
+    closed 0.002 of the run's exposure, the run's stop then closed the
+    run's remaining 0.004 and someone else's 0.002, ``entry-2`` filled and
+    the close order's second execution closed it. The earlier process's
+    ledger credit covers that second execution. The close order's
+    uncredited 0.002 ran before the stop, so the stop claims 0.004.
+    """
+    for mode in (POSITION_MODE_ONE_WAY, POSITION_MODE_HEDGE):
+        fresh, idx = __test_helper_stop_fired_while_down(
+            tmp_path, f"down-fire-credited-close-{mode}", monkeypatch, mode=mode,
+            fired=__test_helper_stop_fire('ts-fire', 'TrailingStop', qty='0.006', seq='65'),
+            fired_offset_ms=3_000, venue_size=0.0, later_entry_offset_ms=3_500,
+            credited_split_close=True)
+        assert fresh._journal_leg_shares().get(idx, 0.0) == pytest.approx(0.0), mode
+        audits = __test_helper_audits(fresh, 'venue_bracket_fill_attributed')
+        assert [(payload['exec_id'], payload['claim_qty']) for payload in audits] \
+            == [('ts-fire', pytest.approx(0.004))], mode
 
 
 def __test_own_stop_fired_while_down_is_booked_once__(tmp_path, monkeypatch):
@@ -4866,7 +5149,8 @@ def __test_stop_fire_after_the_run_share_is_gone_books_no_phantom_fill__(tmp_pat
 
 
 def __test_later_stop_execution_after_the_run_share_is_claimed_books_no_phantom_fill__(
-        tmp_path):
+        tmp_path, monkeypatch):
+    __test_helper_store_clock(monkeypatch)
     plugin = _manual_plugin(tmp_path, "phantom-split")
     for leg in ('L-X', 'L-Y'):
         create_bracket_ownership_row(

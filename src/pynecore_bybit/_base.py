@@ -762,6 +762,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
             pine_id: str | None, from_entry: str | None,
             leg_type: LegType | None,
             claims: 'list[tuple[str, str | None, LegType, float]]',
+            audit: 'list[tuple[str, str | None, str | None, dict]] | None' = None,
     ) -> 'list[OrderEvent]': ...
 
     @abstractmethod
@@ -985,6 +986,9 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     ) -> tuple[tuple[str, str | None] | None, bool]: ...
 
     @abstractmethod
+    def _failsafe_stop_records(self) -> dict[str, dict]: ...
+
+    @abstractmethod
     def _held_entry_exposure(self) -> dict[str, float]: ...
 
     @abstractmethod
@@ -1096,7 +1100,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     @abstractmethod
     def _take_persisted_ledger_credits(
             self, reduces: list[tuple[str, float, list[dict]]], tolerance: float,
-    ) -> list[tuple[str, float]]: ...
+    ) -> list[tuple[str, float, list[tuple[dict, float]]]]: ...
 
     @abstractmethod
     def _sweep_waits_for_ledger(self) -> bool: ...

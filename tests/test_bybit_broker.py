@@ -69,7 +69,10 @@ from pynecore_bybit.helpers import (
     ENTRY_CANCEL_CUM_EXEC_EXTRA,
     ENTRY_REMAINDER_CANCELLED_EXTRA,
     ENTRY_TERMINAL_EVENT_OWED_EXTRA,
+    VENUE_CLOCK_TRAIL_MAX_MS,
     base_to_contracts,
+    bracket_stood_since_ms,
+    bracket_stood_until_ms,
     contracts_to_base,
     format_decimal,
     quantize_qty,
@@ -79,6 +82,7 @@ from pynecore_bybit.helpers import (
 from pynecore_bybit.inventory import spot_port_for
 from pynecore_bybit.models import InstrumentInfo
 from pynecore_bybit.positions import (
+    HEDGE_IDX_BUY,
     POSITION_MODE_HEDGE,
     POSITION_MODE_ONE_WAY,
 )
@@ -3176,6 +3180,30 @@ def __test_bybit_inverse_position_reports_the_booked_base__():
     assert position.size == pytest.approx(165 / 82621)
 
 
+# The instant the venue-stop fixtures are dated from: ``_venue_stop_execution``
+# executes half a second after it.
+_VENUE_STOP_EPOCH_MS = 1_752_600_000_000
+
+
+def _pin_store_clock(monkeypatch, start_ms: int = _VENUE_STOP_EPOCH_MS) -> list[int]:
+    """Date the journal rows from the fixtures' own instant, not the wall clock.
+
+    A bracket-ownership row owns only the stop executions that follow its
+    writing, so a row has to be written before the fixture execution it is
+    meant to own. Every store write takes the next millisecond, which keeps
+    the rows in creation order; the returned one-item list holds the clock.
+    """
+    from pynecore.core.broker import storage
+    now = [start_ms]
+
+    def now_ms() -> int:
+        now[0] += 1
+        return now[0]
+
+    monkeypatch.setattr(storage, '_now_ms', now_ms)
+    return now
+
+
 def _venue_stop_execution(**overrides) -> dict:
     """A coid-less trading-stop execution row (venue-materialised close)."""
     row = {
@@ -3208,7 +3236,7 @@ def _seed_bracket_ownership(plugin, *, side: str = 'buy', exit_id: str = 'S-X',
     )
 
 
-def __test_bybit_venue_trading_stop_fill_attributes_to_owning_bracket__(tmp_path):
+def __test_bybit_venue_trading_stop_fill_attributes_to_owning_bracket__(tmp_path, monkeypatch):
     """A coid-less trading-stop execution is the bot's OWN bracket firing.
 
     On a hedge account the bracket is a position attribute: when it triggers,
@@ -3219,6 +3247,7 @@ def __test_bybit_venue_trading_stop_fill_attributes_to_owning_bracket__(tmp_path
     the proof the protection that fired is ours, so the fill must book as the
     bracket's own leg.
     """
+    _pin_store_clock(monkeypatch)
     plugin = _linear_plugin()
     plugin._position_mode = POSITION_MODE_HEDGE
     _attach_store(plugin, tmp_path, "venue-stop")
@@ -3244,13 +3273,131 @@ def __test_bybit_venue_trading_stop_fill_attributes_to_owning_bracket__(tmp_path
     assert len(attributed) == 1
 
 
-def __test_bybit_venue_trading_stop_fill_attributes_in_backfill__(tmp_path):
+def __test_bybit_failed_venue_stop_booking_leaves_no_attribution_record__(
+        tmp_path, monkeypatch):
+    """A bracket fire's attribution record commits only with the fill it books.
+
+    The restart adoption reads ``venue_bracket_fill_attributed`` as the proof
+    that a fire was booked. A booking that fails after the attribution must
+    leave no such record, or a restart would skip the fill the journal never
+    netted; the retry books the fire and writes the record once.
+    """
+    _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "venue-stop-booking-fails")
+    _seed_bracket_ownership(plugin)
+    market = plugin._market
+    fill_event = plugin._fill_event
+
+    def failing_fill_event(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(plugin, '_fill_event', failing_fill_event)
+    with pytest.raises(sqlite3.OperationalError):
+        plugin._translate_executions({
+            'topic': 'execution', 'data': [_venue_stop_execution()],
+        }, market)
+
+    assert list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'venue_bracket_fill_attributed')) == []
+    assert 'vs-1' not in plugin._seen_exec_ids
+
+    monkeypatch.setattr(plugin, '_fill_event', fill_event)
+    events = plugin._translate_executions({
+        'topic': 'execution', 'data': [_venue_stop_execution()],
+    }, market)
+
+    assert [(event.pine_id, event.fill_qty) for event in events] == [('S-X', pytest.approx(0.02))]
+    attributed = list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'venue_bracket_fill_attributed'))
+    assert [payload['exec_id'] for _ik, _coid, _eoid, payload in attributed] == ['vs-1']
+
+
+def __test_bybit_restart_adoption_skips_a_booked_native_failsafe_fire__(
+        tmp_path, monkeypatch):
+    """The restart adoption never nets a native fail-safe fire the stream booked.
+
+    A live bracket of the other side opens the adoption's history window, and
+    the fail-safe stop of a parent fired on this side: the adoption keeps it
+    as the run's own fire by the live attribution's rules. Once the stream
+    booked it (``native_failsafe_fill_attributed``), the adoption must skip
+    it, or the fire's reduce is netted from the entry rows a second time.
+    """
+    _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "adoption-booked-failsafe")
+    _seed_bracket_ownership(plugin, side='buy')
+    market = plugin._market
+    fired = _venue_stop_execution(execId='fs-1', side='Sell', execQty='0.01',
+                                  closedSize='0.01', execTime='1752600030000')
+
+    async def drain(_market, _start_ms, _end_ms):
+        return [fired], True
+
+    monkeypatch.setattr(plugin, '_drain_deriv_exec_window', drain)
+    monkeypatch.setattr(plugin, '_failsafe_stop_label_at',
+                        lambda entry, side: (('FS-Long', 'Long'), False))
+    floor_ms = 1_752_600_060_000
+
+    assert asyncio.run(plugin._unbooked_venue_stop_executions(market, floor_ms)) == [fired]
+
+    plugin.store_ctx.log_event(
+        'native_failsafe_fill_attributed', exchange_order_id='venue-999',
+        payload={'exec_id': 'fs-1', 'stop_order_type': 'StopLoss',
+                 'exit_id': 'FS-Long', 'from_entry': 'Long', 'claim_qty': 0.01},
+    )
+
+    assert asyncio.run(plugin._unbooked_venue_stop_executions(market, floor_ms)) == []
+
+
+def __test_bybit_restart_adoption_reads_a_native_failsafe_fire_without_bracket_owner__(
+        tmp_path, monkeypatch):
+    """A native fail-safe stop that fired while the bot was down is the run's own.
+
+    The fail-safe stands on the position without any bracket-ownership row.
+    Its journalled stand record alone has to open the adoption's history
+    window: the execution backfill starts at the adoption floor, so a fire
+    the adoption does not read is never netted from the entry rows.
+    """
+    _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "adoption-native-only-failsafe")
+    market = plugin._market
+    stood_since_ms = _VENUE_STOP_EPOCH_MS - 600_000
+    plugin.store_ctx.replace_keyed_events('native_failsafe_stops', {
+        f"{HEDGE_IDX_BUY}:ref-long": {
+            'idx': HEDGE_IDX_BUY, 'ref': 'ref-long', 'side': 'buy', 'from_entry': 'Long',
+            'intervals': [[stood_since_ms, None, 1800.0, None, 'FS-Long', True]],
+        },
+    })
+    fired = _venue_stop_execution(execId='fs-1', side='Sell', execQty='0.01',
+                                  closedSize='0.01', execPrice='1800',
+                                  execTime='1752600030000')
+    windows: list[tuple[int, int]] = []
+
+    async def drain(_market, start_ms, end_ms):
+        windows.append((start_ms, end_ms))
+        return [fired], True
+
+    monkeypatch.setattr(plugin, '_drain_deriv_exec_window', drain)
+    floor_ms = 1_752_600_060_000
+
+    assert asyncio.run(plugin._unbooked_venue_stop_executions(market, floor_ms)) == [fired]
+    assert windows and windows[0][0] <= stood_since_ms
+    assert plugin._failsafe_stop_label_at(fired, 'sell') == (('FS-Long', 'Long'), False)
+
+
+def __test_bybit_venue_trading_stop_fill_attributes_in_backfill__(tmp_path, monkeypatch):
     """The reconnect backfill must attribute the same way the stream would.
 
     Live incident: the WS drop delayed the bracket's execution into the
     post-reconnect backfill window, and the backfill arm dropped it as
     ``external_activity_ignored`` with ``source=deriv_backfill``.
     """
+    _pin_store_clock(monkeypatch)
     plugin = _linear_plugin()
     plugin._position_mode = POSITION_MODE_HEDGE
     _attach_store(plugin, tmp_path, "venue-stop-bf")
@@ -3330,6 +3477,201 @@ def __test_bybit_stop_fill_after_the_bracket_release_is_not_the_runs__(tmp_path)
     assert events == []
     assert len(list(plugin.store_ctx.iter_events_by_kind_for_run_id(
         'external_activity_ignored'))) == 1
+
+
+def __test_bybit_late_stop_fill_before_the_bracket_existed_is_not_the_runs__(
+        tmp_path, monkeypatch):
+    """A stop that executed before a live bracket was written is not that bracket's.
+
+    A fired venue stop can be delivered minutes late (an outage backfill). A
+    bracket-ownership row written after the execution's ``execTime`` did not
+    stand on the venue when the stop fired, so it cannot claim the fill.
+    """
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "created-after-exec")
+    _seed_bracket_ownership(plugin)
+    row = plugin.store_ctx.get_order("attach-s:2")
+    assert row is not None and row.closed_ts_ms is None
+    now[0] += 300_000
+    market = plugin._market
+
+    events = plugin._backfill_one_execution(
+        _venue_stop_execution(execTime=str(row.created_ts_ms - 120_000)), market)
+
+    assert events == []
+    assert len(list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'external_activity_ignored'))) == 1
+    assert list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'venue_bracket_fill_attributed')) == []
+
+
+def __test_bybit_late_stop_fill_goes_to_the_bracket_that_stood_not_a_later_one__(
+        tmp_path, monkeypatch):
+    """A late stop fill is booked under the bracket that stood, not one written later.
+
+    The first bracket fired and was released; a second bracket of the same
+    side was written afterwards. The late execution carries the first one's
+    ``execTime``: the whole fill is the first exit's, the later row claims
+    nothing of it.
+    """
+    from pynecore.core.broker.store_helpers import (
+        BRACKET_OWN_STATE_RELEASED, update_bracket_ownership_state,
+    )
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "later-bracket")
+    _seed_bracket_ownership(plugin, exit_id='S1-X', from_entry='S1', attach_coid='attach-S1')
+    first = plugin.store_ctx.get_order("attach-S1:2")
+    assert first is not None
+    now[0] += 60_000
+    update_bracket_ownership_state(
+        plugin.store_ctx, coid="attach-S1:2",
+        new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+    now[0] += 60_000
+    _seed_bracket_ownership(plugin, exit_id='S2-X', from_entry='S2', attach_coid='attach-S2')
+    now[0] += 600_000
+    market = plugin._market
+
+    events = plugin._backfill_one_execution(
+        _venue_stop_execution(execTime=str(first.created_ts_ms + 30_000)), market)
+
+    assert [(event.pine_id, event.from_entry) for event in events] == [('S1-X', 'S1')]
+    assert [event.fill_qty for event in events] == pytest.approx([0.02])
+    assert list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'external_activity_ignored')) == []
+
+
+@pytest.mark.parametrize('released', [False, True], ids=['live', 'released'])
+@pytest.mark.parametrize(('lead_ms', 'verdict'), [
+    (VENUE_CLOCK_TRAIL_MAX_MS + 1, 'external'),
+    (VENUE_CLOCK_TRAIL_MAX_MS, 'ambiguous'),
+    (VENUE_CLOCK_TRAIL_MAX_MS - 1, 'ambiguous'),
+    (1, 'ambiguous'),
+    (0, 'owned'),
+])
+def __test_bybit_stop_fill_at_the_venue_clock_bound_of_the_bracket_writing__(
+        tmp_path, monkeypatch, lead_ms, verdict, released):
+    """The venue clock trails the local one by a bounded time, and no more.
+
+    The row is written on the local clock before its attach leaves, and the
+    venue takes a signed request only while its own clock is less than
+    ``VENUE_CLOCK_TRAIL_MAX_MS`` behind the request's timestamp. So the
+    bracket's own fire carries an ``execTime`` no earlier than the row's
+    writing minus that bound: a millisecond before the bound it is not the
+    run's. Inside the bound but before the writing it is the bracket's only
+    when the venue clock trailed, and may be a stop the venue carried before
+    the attach: ambiguous, left to the disappearance reconcile. From the
+    writing on it is the run's. A released row is held to the same start.
+    """
+    from pynecore.core.broker.store_helpers import (
+        BRACKET_OWN_STATE_RELEASED, update_bracket_ownership_state,
+    )
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, "clock-bound")
+    _seed_bracket_ownership(plugin)
+    row = plugin.store_ctx.get_order("attach-s:2")
+    assert row is not None
+    now[0] += 60_000
+    if released:
+        update_bracket_ownership_state(
+            plugin.store_ctx, coid="attach-s:2",
+            new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+    now[0] += 600_000
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+
+    events = plugin._backfill_one_execution(
+        _venue_stop_execution(execTime=str(row.created_ts_ms - lead_ms)), plugin._market)
+
+    owned = verdict == 'owned'
+    assert [(event.pine_id, event.from_entry) for event in events] == (
+        [('S-X', 'S')] if owned else [])
+    assert len(list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'external_activity_ignored'))) == (0 if owned else 1)
+    assert entered == {'owned': [], 'ambiguous': [True], 'external': [False]}[verdict]
+
+
+@pytest.mark.parametrize(('exec_side', 'bracket_side', 'leg_id'), [
+    ('Sell', 'sell', '1'),
+    ('Buy', 'buy', '2'),
+], ids=['idx1-long', 'idx2-short'])
+def __test_bybit_hedge_stop_fill_before_the_bracket_existed_on_either_leg__(
+        tmp_path, monkeypatch, exec_side, bracket_side, leg_id):
+    """Both hedge legs hold a bracket to its writing: ``positionIdx`` 1 and 2 alike."""
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin()
+    plugin._position_mode = POSITION_MODE_HEDGE
+    _attach_store(plugin, tmp_path, f"hedge-leg-{leg_id}")
+    _seed_bracket_ownership(plugin, side=bracket_side, exit_id='X', from_entry='E',
+                            leg_id=leg_id, attach_coid='attach-e')
+    row = plugin.store_ctx.get_order(f"attach-e:{leg_id}")
+    assert row is not None
+    now[0] += 600_000
+    market = plugin._market
+
+    early = plugin._backfill_one_execution(_venue_stop_execution(
+        execId='early', side=exec_side,
+        execTime=str(row.created_ts_ms - VENUE_CLOCK_TRAIL_MAX_MS - 1)), market)
+    assert early == []
+    assert len(list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'external_activity_ignored'))) == 1
+
+    own = plugin._backfill_one_execution(_venue_stop_execution(
+        execId='own', side=exec_side, execTime=str(row.created_ts_ms + 30_000)), market)
+    assert [(event.pine_id, event.from_entry, event.leg_type) for event in own] == [
+        ('X', 'E', LegType.STOP_LOSS)]
+    assert len(list(plugin.store_ctx.iter_events_by_kind_for_run_id(
+        'external_activity_ignored'))) == 1
+
+
+def __test_bybit_restored_netting_owner_still_owns_a_fire_from_before_the_restore__(
+        tmp_path, monkeypatch):
+    """A row put back after a refused replacement owns the stop that stood all along.
+
+    A modify releases the old trading stop's row and persists the new one;
+    when the write is refused before it leaves the client, the venue still
+    carries the old stop and the old row comes back. Reopening it restarts
+    its ``created_ts_ms``, yet a fire from before the restore, delivered
+    late, is still that stop's.
+    """
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
+    ])
+    _attach_store(plugin, tmp_path, "net-restored-owner")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    attached = _active_netting_ownership_rows(plugin)[0]
+    now[0] += 600_000
+    with pytest.raises(VenueWritesQuarantinedError):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=95000.0)))
+    rows = _active_netting_ownership_rows(plugin)
+    assert [row.client_order_id for row in rows] == [attached.client_order_id]
+    assert rows[0].created_ts_ms > attached.created_ts_ms + 600_000
+    assert bracket_stood_since_ms(rows[0]) == attached.created_ts_ms
+    now[0] += 600_000
+
+    def fired(exec_id: str, exec_ms: int) -> dict:
+        return _venue_stop_execution(
+            execId=exec_id, stopOrderType='TrailingStop', side='Sell',
+            execQty='0.002', closedSize='0.002', execTime=str(exec_ms))
+
+    early = plugin._backfill_one_execution(
+        fired('early', attached.created_ts_ms - VENUE_CLOCK_TRAIL_MAX_MS - 1),
+        plugin._market)
+    assert early == []
+
+    own = plugin._backfill_one_execution(
+        fired('own', attached.created_ts_ms + 30_000), plugin._market)
+    assert [event.pine_id for event in own] == ['Trail-X']
 
 
 def __test_bybit_manual_close_without_stop_type_is_reported__(tmp_path):
@@ -3636,7 +3978,7 @@ def __test_bybit_modify_reattaches_the_netting_trading_stop__(tmp_path):
     assert rows[0].client_order_id != first_coid
 
 
-def __test_bybit_netting_quarantined_attach_leaves_no_phantom_owner__(tmp_path):
+def __test_bybit_netting_quarantined_attach_leaves_no_phantom_owner__(tmp_path, monkeypatch):
     """A quarantine-refused attach rolls its persist-first row back.
 
     The refused write never left the client, so its ownership row must not
@@ -3644,6 +3986,7 @@ def __test_bybit_netting_quarantined_attach_leaves_no_phantom_owner__(tmp_path):
     the existing bracket's protective fill into an ambiguous, unattributed
     execution.
     """
+    _pin_store_clock(monkeypatch)
     plugin = _linear_plugin(responses=[
         {},
         VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
@@ -3665,6 +4008,258 @@ def __test_bybit_netting_quarantined_attach_leaves_no_phantom_owner__(tmp_path):
         )],
     }, plugin._market)
     assert [event.pine_id for event in events] == ['Trail-X']
+
+
+def __test_bybit_netting_refused_first_attach_owns_no_fire__(tmp_path, monkeypatch):
+    """A row released after its first attach never took effect owns no fire.
+
+    The refused write never left the client, so its bracket never stood on
+    the venue: a fire of the standing bracket executed inside the refused
+    row's journal lifetime, delivered late, is that bracket's alone, not a
+    two-row split the slice does not cover.
+    """
+    from pynecore.core.broker.store_helpers import STATE_BRACKET_OWN
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
+    ])
+    _attach_store(plugin, tmp_path, "net-refused-first-attach")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 60_000
+    with pytest.raises(VenueWritesQuarantinedError):
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope(
+            pine_id='Trail-Y', bar_ts_ms=1_752_600_060_000,
+        )))
+    refused = [row for row in plugin.store_ctx.iter_orders_in_state_for_run_id(
+        STATE_BRACKET_OWN) if row.pine_entry_id == 'Trail-Y']
+    assert len(refused) == 1 and refused[0].closed_ts_ms is not None
+    assert bracket_stood_until_ms(refused[0]) == 0
+    now[0] += 600_000
+
+    events = plugin._backfill_one_execution(_venue_stop_execution(
+        stopOrderType='TrailingStop', side='Sell', execQty='0.002',
+        closedSize='0.002', execTime=str(refused[0].closed_ts_ms),
+    ), plugin._market)
+
+    assert [event.pine_id for event in events] == ['Trail-X']
+    assert [event.fill_qty for event in events] == pytest.approx([0.002])
+
+
+def __test_bybit_netting_refused_reattach_of_a_released_row_keeps_its_lifetime__(
+        tmp_path, monkeypatch):
+    """A released row put back after a refused re-attach keeps the lifetime it stood in.
+
+    Re-attaching the released row reopens it, restarting its
+    ``created_ts_ms``; the refused write puts it back released, closing it
+    again. The venue carried its bracket only before the first release, so
+    a late fire from then is still the row's, and one from the refused
+    attach's moment is not.
+    """
+    from pynecore.core.broker.store_helpers import (
+        BRACKET_OWN_STATE_RELEASED, update_bracket_ownership_state,
+    )
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
+    ])
+    _attach_store(plugin, tmp_path, "net-refused-released-reattach")
+    envelope = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(envelope))
+    attached = _active_netting_ownership_rows(plugin)[0]
+    now[0] += 60_000
+    update_bracket_ownership_state(
+        plugin.store_ctx, coid=attached.client_order_id,
+        new_state=BRACKET_OWN_STATE_RELEASED, close_row=True)
+    released = plugin.store_ctx.get_order(attached.client_order_id)
+    assert released is not None and released.closed_ts_ms is not None
+    now[0] += 600_000
+    with pytest.raises(VenueWritesQuarantinedError):
+        asyncio.run(plugin.execute_exit(envelope))
+    restored = plugin.store_ctx.get_order(attached.client_order_id)
+    assert restored is not None and restored.closed_ts_ms is not None
+    assert restored.created_ts_ms > released.closed_ts_ms + 600_000
+    assert bracket_stood_since_ms(restored) == attached.created_ts_ms
+    assert bracket_stood_until_ms(restored) == released.closed_ts_ms
+    now[0] += 600_000
+
+    def fired(exec_id: str, exec_ms: int) -> dict:
+        return _venue_stop_execution(
+            execId=exec_id, stopOrderType='TrailingStop', side='Sell',
+            execQty='0.002', closedSize='0.002', execTime=str(exec_ms))
+
+    refused = plugin._backfill_one_execution(
+        fired('refused', restored.closed_ts_ms), plugin._market)
+    assert refused == []
+
+    own = plugin._backfill_one_execution(
+        fired('own', attached.created_ts_ms + 30_000), plugin._market)
+    assert [event.pine_id for event in own] == ['Trail-X']
+
+
+def __test_bybit_netting_zero_position_reject_of_a_first_attach_owns_no_fire__(
+        tmp_path, monkeypatch):
+    """A first attach the venue refused on a flat position owns no fire.
+
+    The standing stop flattened the position between the new exit's row
+    being written and its attach: the venue refused the attach, so its
+    bracket never stood. That stop's fire, delivered after the reject, is
+    the standing exit's alone, not a two-row split the slice does not cover.
+    """
+    from pynecore.core.broker.store_helpers import STATE_BRACKET_OWN
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001),
+    ])
+    _attach_store(plugin, tmp_path, "net-flat-first-attach")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 60_000
+    with pytest.raises(BracketAttachAfterFillRejectedError) as exc:
+        asyncio.run(plugin.execute_exit(_trail_exit_envelope(
+            pine_id='Trail-Y', bar_ts_ms=1_752_600_060_000,
+        )))
+    assert exc.value.qty == 0.0
+    rejected = [row for row in plugin.store_ctx.iter_orders_in_state_for_run_id(
+        STATE_BRACKET_OWN) if row.pine_entry_id == 'Trail-Y']
+    assert len(rejected) == 1 and rejected[0].closed_ts_ms is not None
+    assert bracket_stood_until_ms(rejected[0]) == 0
+    now[0] += 600_000
+
+    events = plugin._backfill_one_execution(_venue_stop_execution(
+        stopOrderType='TrailingStop', side='Sell', execQty='0.002',
+        closedSize='0.002', execTime=str(rejected[0].closed_ts_ms),
+    ), plugin._market)
+
+    assert [event.pine_id for event in events] == ['Trail-X']
+    assert [event.fill_qty for event in events] == pytest.approx([0.002])
+
+
+def __test_bybit_netting_zero_position_reject_of_a_replacement_keeps_the_old_owner__(
+        tmp_path, monkeypatch):
+    """The stop a refused replacement would have replaced owns the fire that flattened.
+
+    A modify releases the old trading stop's row and persists the new one;
+    the old stop fires before the new attach reaches the venue, which
+    refuses it on the flat position. The venue never carried the
+    replacement, so the old row is put back and released as of the reject:
+    its fire, delivered after the reject, is the old row's alone.
+    """
+    from pynecore.core.broker.store_helpers import EXTRAS_KEY_BRACKET_OWN_SL, STATE_BRACKET_OWN
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001),
+    ])
+    _attach_store(plugin, tmp_path, "net-flat-replacement")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    attached = _active_netting_ownership_rows(plugin)[0]
+    now[0] += 600_000
+    replacement = _trail_exit_envelope(bar_ts_ms=1_752_600_060_000, sl_price=95000.0)
+    with pytest.raises(BracketAttachAfterFillRejectedError) as exc:
+        asyncio.run(plugin.modify_exit(old, replacement))
+    assert exc.value.qty == 0.0
+    assert _active_netting_ownership_rows(plugin) == []
+    released = plugin.store_ctx.get_order(attached.client_order_id)
+    assert released is not None and released.closed_ts_ms is not None
+    assert bracket_stood_since_ms(released) == attached.created_ts_ms
+    assert bracket_stood_until_ms(released) == released.closed_ts_ms
+    assert (released.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_SL) == 90000.0
+    rejected = [row for row in plugin.store_ctx.iter_orders_in_state_for_run_id(
+        STATE_BRACKET_OWN) if row.client_order_id != attached.client_order_id]
+    assert len(rejected) == 1 and bracket_stood_until_ms(rejected[0]) == 0
+    now[0] += 600_000
+
+    events = plugin._backfill_one_execution(_venue_stop_execution(
+        stopOrderType='TrailingStop', side='Sell', execQty='0.002',
+        closedSize='0.002', execTime=str(released.closed_ts_ms),
+    ), plugin._market)
+
+    assert [event.pine_id for event in events] == ['Trail-X']
+    assert [event.fill_qty for event in events] == pytest.approx([0.002])
+
+
+def __test_bybit_netting_zero_position_reject_keeps_the_fifo_order_of_a_shared_fire__(
+        tmp_path, monkeypatch):
+    """A stop put back after a refused replacement keeps its place in the pyramid split.
+
+    Two exits share the position's trading stop, which also closes a
+    position slice no exit covers. Putting the older exit's row back after
+    its replacement was refused on the flat position restarts the row's
+    ``created_ts_ms``; the split still claims in the order the brackets
+    stood since, so a fire from before the replacement books the same
+    quantity per exit, the uncovered slice riding on the newest exit.
+    """
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        {},
+        BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001),
+    ])
+    _attach_store(plugin, tmp_path, "net-flat-replacement-fifo")
+    plugin.store_ctx.upsert_order(
+        'entry-long', symbol='BTCUSDT', side='buy', qty=0.007, filled_qty=0.007,
+        state='confirmed', intent_key='entry-long', pine_entry_id='Long',
+        extras={'kind': ENTRY_KIND_POSITION},
+    )
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 60_000
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope(
+        pine_id='Trail-Y', qty=0.003, bar_ts_ms=1_752_600_060_000,
+    )))
+    newer = [row for row in _active_netting_ownership_rows(plugin)
+             if row.pine_entry_id == 'Trail-Y'][0]
+    now[0] += 600_000
+    replacement = _trail_exit_envelope(bar_ts_ms=1_752_600_120_000, sl_price=95000.0)
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(old, replacement))
+    now[0] += 600_000
+
+    events = plugin._backfill_one_execution(_venue_stop_execution(
+        stopOrderType='TrailingStop', side='Sell', execQty='0.007',
+        closedSize='0.007', execTime=str(newer.created_ts_ms + 30_000),
+    ), plugin._market)
+
+    assert [event.pine_id for event in events] == ['Trail-X', 'Trail-Y']
+    assert [event.fill_qty for event in events] == pytest.approx([0.002, 0.005])
+
+
+def __test_bybit_netting_refused_replacement_keeps_the_backfill_window_of_the_old_stop__(
+        tmp_path, monkeypatch):
+    """The restart backfill reads a restored stop's fires from when its bracket stood.
+
+    A refused replacement puts the old stop's row back live, restarting its
+    ``created_ts_ms``. The venue carried that stop all along, so a fire of it
+    from before the refused write, executed while the bot was down, is still
+    read: the backfill window and its filter start at the row's stood-since
+    time, not at its reopening.
+    """
+    now = _pin_store_clock(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {},
+        VenueWritesQuarantinedError("POST /v5/position/trading-stop"),
+    ])
+    _attach_store(plugin, tmp_path, "net-refused-replacement-backfill")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    attached = _active_netting_ownership_rows(plugin)[0]
+    now[0] += 600_000
+    replacement = _trail_exit_envelope(bar_ts_ms=1_752_600_060_000, sl_price=95000.0)
+    with pytest.raises(VenueWritesQuarantinedError):
+        asyncio.run(plugin.modify_exit(old, replacement))
+    owners = _active_netting_ownership_rows(plugin)
+    assert [row.client_order_id for row in owners] == [attached.client_order_id]
+    assert owners[0].created_ts_ms > attached.created_ts_ms + 600_000
+    assert bracket_stood_since_ms(owners[0]) == attached.created_ts_ms
+
+    fired = _venue_stop_execution(
+        stopOrderType='TrailingStop', side='Sell', execQty='0.002',
+        closedSize='0.002', execTime=str(attached.created_ts_ms + 30_000))
+
+    assert plugin._own_venue_stop_execution(fired, plugin._market, owners)
 
 
 def __test_bybit_netting_quarantined_reattach_keeps_the_landed_owner__(tmp_path):
@@ -3772,13 +4367,14 @@ def __test_bybit_modify_dropping_the_trail_clears_then_places_legs__(tmp_path):
     assert _active_netting_ownership_rows(plugin) == []
 
 
-def __test_bybit_netting_venue_trailing_fill_attributes__(tmp_path):
+def __test_bybit_netting_venue_trailing_fill_attributes__(tmp_path, monkeypatch):
     """A coid-less TrailingStop execution books as the netting exit's leg.
 
     The one-way mirror of the hedge attribution test: the ownership row
     keyed on leg id '0' is the proof, and ``stopOrderType`` TrailingStop
     maps to the TRAILING_STOP leg type.
     """
+    _pin_store_clock(monkeypatch)
     plugin = _linear_plugin()
     _attach_store(plugin, tmp_path, "net-attr")
     # The trailing exit's row carries the trailing distance the fire comes
@@ -3799,7 +4395,7 @@ def __test_bybit_netting_venue_trailing_fill_attributes__(tmp_path):
         'external_activity_ignored')) == []
 
 
-def __test_bybit_pyramid_shared_stop_fill_splits_across_owners__(tmp_path):
+def __test_bybit_pyramid_shared_stop_fill_splits_across_owners__(tmp_path, monkeypatch):
     """One 'Full' stop closing a pyramid books EVERY owning exit's slice.
 
     Measured live (cycle 31): three pyramid exits amended the ONE shared
@@ -3810,6 +4406,7 @@ def __test_bybit_pyramid_shared_stop_fill_splits_across_owners__(tmp_path):
     quantities sum to the execution are the pyramid shape and must split
     FIFO, one fill event per exit.
     """
+    _pin_store_clock(monkeypatch)
     plugin = _linear_plugin()
     plugin._position_mode = POSITION_MODE_HEDGE
     _attach_store(plugin, tmp_path, "pyramid-split")
@@ -3893,8 +4490,9 @@ def __test_bybit_cross_leg_owners_still_refuse__(tmp_path):
         'external_activity_ignored'))) == 1
 
 
-def __test_bybit_pyramid_shared_stop_splits_in_backfill__(tmp_path):
+def __test_bybit_pyramid_shared_stop_splits_in_backfill__(tmp_path, monkeypatch):
     """The reconnect backfill splits the shared-stop fill the same way."""
+    _pin_store_clock(monkeypatch)
     plugin = _linear_plugin()
     plugin._position_mode = POSITION_MODE_HEDGE
     _attach_store(plugin, tmp_path, "pyramid-split-bf")

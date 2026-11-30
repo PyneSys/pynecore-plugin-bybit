@@ -82,6 +82,7 @@ from pynecore.core.plugin import override
 
 from ._base import _BybitBase
 from .exceptions import BybitAdoptionBaselineError, BybitError, traceback_wanted
+from .failsafe import _stand_intervals
 from .helpers import (
     BRACKET_OWN_WIRE_QTY_EXTRA,
     CATEGORY_SPOT,
@@ -102,6 +103,9 @@ from .helpers import (
     PRIVATE_WS_TOPIC_POSITION,
     PRIVATE_WS_TOPICS,
     RECONCILE_CADENCE_S,
+    VENUE_CLOCK_TRAIL_MAX_MS,
+    bracket_stood_since_ms,
+    bracket_stood_until_ms,
     execution_sort_key,
     venue_filled_qty,
 )
@@ -658,6 +662,7 @@ class _EventStreamMixin(_BybitBase, ABC):
                     coid or None, str(entry.get('orderId') or '') or None,
                 )
                 claims: list[tuple[str, str | None, LegType, float]] = []
+                audit: list[tuple[str, str | None, str | None, dict]] = []
                 ambiguous = False
                 if leg_type is None:
                     # Second chance: a venue-materialised trading-stop close
@@ -666,7 +671,7 @@ class _EventStreamMixin(_BybitBase, ABC):
                     # shared 'Full' stop closes several exits in one order and
                     # arrives as multiple claims.
                     claims, ambiguous = self._attribute_venue_bracket_execution(
-                        entry, market,
+                        entry, market, audit=audit,
                     )
                 if leg_type is None and not claims:
                     # External activity (manual trade, another bot): it must
@@ -707,6 +712,7 @@ class _EventStreamMixin(_BybitBase, ABC):
                 events.extend(self._book_execution_once(
                     exec_id, entry, market, coid=coid, pine_id=pine_id,
                     from_entry=from_entry, leg_type=leg_type, claims=claims,
+                    audit=audit,
                 ))
                 self._spot_bookings_pending.pop(exec_id, None)
 
@@ -715,11 +721,13 @@ class _EventStreamMixin(_BybitBase, ABC):
             pine_id: str | None, from_entry: str | None,
             leg_type: LegType | None,
             claims: list[tuple[str, str | None, LegType, float]],
+            audit: 'list[tuple[str, str | None, str | None, dict]] | None' = None,
     ) -> list[OrderEvent]:
         """Book one own execution atomically; its ``execId`` is seen only once it is.
 
-        The journal writes of the booking (:meth:`_book_own_execution`) form
-        one store transaction, and the ``execId`` joins the de-dup frontier
+        The journal writes of the booking (:meth:`_book_own_execution`) and
+        the audit events of its claims form one store transaction, and the
+        ``execId`` joins the de-dup frontier
         (:attr:`~_BybitBase._seen_exec_ids`) only after that transaction
         committed and the events exist. A failed write leaves the journal as
         it was and the execution unseen, so the stream, the backfill or the
@@ -735,6 +743,10 @@ class _EventStreamMixin(_BybitBase, ABC):
         (:meth:`_baseline_started_shares`).
 
         :param exec_id: The execution's ``execId``.
+        :param audit: The claims' audit events
+            (:meth:`_attribute_venue_bracket_execution`), journalled with the
+            booking: the record a restart reads as the fire's booking never
+            commits without it.
         :return: The fill event(s), see :meth:`_book_own_execution`.
         """
         filled_cum = dict(self._filled_cum)
@@ -756,6 +768,11 @@ class _EventStreamMixin(_BybitBase, ABC):
                         entry, market, coid=coid, pine_id=pine_id,
                         from_entry=from_entry, leg_type=leg_type, claims=claims,
                     )
+                    for kind, client_order_id, exchange_order_id, payload in audit or ():
+                        self.store_ctx.log_event(
+                            kind, client_order_id=client_order_id,
+                            exchange_order_id=exchange_order_id, payload=payload,
+                        )
         except BaseException:
             self._filled_cum = filled_cum
             self._inverse_net_contracts, self._inverse_net_base = inverse_net
@@ -816,13 +833,30 @@ class _EventStreamMixin(_BybitBase, ABC):
     def _bracket_ownerships_live_at(self, entry: dict) -> list['OrderRow']:
         """The bracket-ownership rows that were live when ``entry`` executed.
 
-        Every live row, plus each released row whose lifetime spans the
-        execution's ``execTime`` — written before it, released at or after
-        it: its bracket was attached when the stop fired, so the fire is the
-        run's own however late the execution is delivered. A row rolled back
-        after a refused attach never spans an earlier fire. Oldest first, the
-        order the pyramid split claims in. An execution without a readable
-        ``execTime`` sees the live rows only.
+        Each live row written by the execution's ``execTime``, plus each
+        released row whose lifetime spans it — written by it, released at or
+        after it: its bracket was attached when the stop fired, so the fire
+        is the run's own however late the execution is delivered. A row
+        written after the execution did not stand on the venue when the stop
+        fired, live or released: an execution delivered late (an outage
+        backfill) is never the fire of a bracket attached since. A released
+        row spans the lifetime its bracket stood on the venue
+        (:func:`~pynecore_bybit.helpers.bracket_stood_until_ms`): a row put
+        back after a write that never took effect spans only the lifetime
+        before that write, and one whose first attach never took effect
+        spans no fire at all.
+
+        A row is written (local clock,
+        :func:`~pynecore_bybit.helpers.bracket_stood_since_ms`) before its
+        attach leaves, and the venue takes the attach at a venue time no more
+        than :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS` before
+        the local send time, so the venue-clocked ``execTime`` of the
+        bracket's own fire is never earlier than the row's writing minus that
+        bound. Oldest first by the time each bracket has stood since, the
+        order the pyramid split claims in: a row put back after a write that
+        never took effect keeps its place, however its ``created_ts_ms``
+        restarted. An execution without a readable ``execTime`` sees the live
+        rows only.
         """
         assert self.store_ctx is not None
         rows = list(iter_active_bracket_ownerships(self.store_ctx))
@@ -831,6 +865,8 @@ class _EventStreamMixin(_BybitBase, ABC):
         except (TypeError, ValueError):
             exec_ms = 0
         if exec_ms > 0:
+            written_by = exec_ms + VENUE_CLOCK_TRAIL_MAX_MS
+            rows = [row for row in rows if bracket_stood_since_ms(row) <= written_by]
             # Measured live (cycle 309): a 15-minute network outage held the
             # fired stop's execution back while the reversal cancelled the
             # brackets and released their rows; the backfill delivered it
@@ -839,15 +875,17 @@ class _EventStreamMixin(_BybitBase, ABC):
             rows.extend(
                 row for row in self.store_ctx.iter_orders_in_state_for_run_id(
                     STATE_BRACKET_OWN)
-                if row.closed_ts_ms is not None
-                and row.created_ts_ms <= exec_ms <= row.closed_ts_ms
+                if (stood_until := bracket_stood_until_ms(row)) is not None
+                and bracket_stood_since_ms(row) <= written_by
+                and exec_ms <= stood_until
                 and (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_STATE)
                 == BRACKET_OWN_STATE_RELEASED
             )
-        return sorted(rows, key=lambda row: row.created_ts_ms)
+        return sorted(rows, key=lambda row: (bracket_stood_since_ms(row), row.created_ts_ms))
 
     def _attribute_venue_bracket_execution(
-            self, entry: dict, market: 'InstrumentInfo',
+            self, entry: dict, market: 'InstrumentInfo', *,
+            audit: 'list[tuple[str, str | None, str | None, dict]] | None' = None,
     ) -> tuple[list[tuple[str, str | None, LegType, float]], bool]:
         """Attribute a coid-less trading-stop execution to the owning bracket(s).
 
@@ -888,7 +926,12 @@ class _EventStreamMixin(_BybitBase, ABC):
         brackets momentarily live mid-reversal, or distinct legs) still
         refuse to guess and leave the disappearance pass to reconcile: no
         claims, ``ambiguous`` set — the execution may well be the bot's own,
-        so it must never be read as someone else's close.
+        so it must never be read as someone else's close. So does an
+        execution whose ``execTime`` precedes the writing of a matching row
+        (within the clock bound :meth:`_bracket_ownerships_live_at` allows):
+        the row's bracket stood by then only if the venue clock trailed the
+        local one, and the stop that fired may be one the venue carried
+        before the attach.
 
         A ``Full`` stop closes the whole leg, foreign exposure merged into it
         included, and the venue may fill it in several executions. The run
@@ -904,6 +947,13 @@ class _EventStreamMixin(_BybitBase, ABC):
         (:meth:`_leg_share_proven`), with nothing claimed before, claims
         nothing at all: the execution is judged as foreign activity, which
         takes nothing of the run's share.
+
+        :param audit: Receives the audit events of the claims, as
+            ``(kind, client order id, exchange order id, payload)``, for the
+            booking to journal in the transaction of the fill
+            (:meth:`_book_execution_once`): a booking that fails or never
+            commits leaves no record of a claim the restart would read as
+            booked. Without it, no audit event is recorded.
         """
         if self.store_ctx is None:
             return [], False
@@ -980,6 +1030,19 @@ class _EventStreamMixin(_BybitBase, ABC):
         proven = self._leg_share_proven(exec_side, market)
         if share <= tolerance and claimed <= tolerance and proven:
             return [], False
+        # A row written after the venue-clocked execution stood on the venue
+        # by then only if the venue clock trailed the local one: the fire may
+        # be its own or that of a stop the venue carried before its attach.
+        exec_ms = execution_sort_key(entry)[0]
+        if exec_ms > 0 and any(bracket_stood_since_ms(row) > exec_ms for row in candidates):
+            logger.warning(
+                "Bybit venue trading-stop execution %s on %s executed within the "
+                "venue clock bound before a bracket-ownership row was written "
+                "— it may be that bracket's or an earlier stop's, leaving it to "
+                "the disappearance reconcile",
+                entry.get('execId'), market.symbol,
+            )
+            return [], True
         if failsafe is not None or len(candidates) == 1:
             if failsafe is not None:
                 exit_id, owner_entry = failsafe
@@ -1047,31 +1110,31 @@ class _EventStreamMixin(_BybitBase, ABC):
                 "more than this run's share — booking only the run's part",
                 entry.get('execId'), market.symbol, exec_qty, excess,
             )
-            self.store_ctx.log_event(
-                'venue_bracket_fill_foreign_excess',
-                exchange_order_id=str(entry.get('orderId') or '') or None,
-                payload={'exec_id': str(entry.get('execId') or ''),
-                         'exec_qty': exec_qty, 'excess': excess,
-                         'stop_order_type': str(entry.get('stopOrderType') or '')},
-            )
+        if audit is None:
+            return claims, False
+        order_id = str(entry.get('orderId') or '') or None
+        if excess > tolerance:
+            audit.append((
+                'venue_bracket_fill_foreign_excess', None, order_id,
+                {'exec_id': str(entry.get('execId') or ''),
+                 'exec_qty': exec_qty, 'excess': excess,
+                 'stop_order_type': str(entry.get('stopOrderType') or '')},
+            ))
         if failsafe is not None:
-            self.store_ctx.log_event(
-                'native_failsafe_fill_attributed',
-                exchange_order_id=str(entry.get('orderId') or '') or None,
-                payload={
+            audit.append((
+                'native_failsafe_fill_attributed', None, order_id,
+                {
                     'exec_id': str(entry.get('execId') or ''),
                     'stop_order_type': str(entry.get('stopOrderType') or ''),
                     'exit_id': failsafe[0],
                     'from_entry': failsafe[1],
                     'claim_qty': claims[0][3],
                 },
-            )
+            ))
         for row, claim in zip(candidates, claims):
-            self.store_ctx.log_event(
-                'venue_bracket_fill_attributed',
-                client_order_id=row.client_order_id,
-                exchange_order_id=str(entry.get('orderId') or '') or None,
-                payload={
+            audit.append((
+                'venue_bracket_fill_attributed', row.client_order_id, order_id,
+                {
                     'exec_id': str(entry.get('execId') or ''),
                     'stop_order_type': str(entry.get('stopOrderType') or ''),
                     'exit_id': row.pine_entry_id,
@@ -1079,7 +1142,7 @@ class _EventStreamMixin(_BybitBase, ABC):
                     'claim_qty': claim[3],
                     'split': split,
                 },
-            )
+            ))
         return claims, False
 
     def _leg_share_proven(self, side: str, market: 'InstrumentInfo') -> bool:
@@ -1150,13 +1213,23 @@ class _EventStreamMixin(_BybitBase, ABC):
         is a coid-less venue execution under an order id no journal row
         holds: the adoption baseline's per-order walk never reads it, and
         the execution backfill starts at the adoption floor. Read here from
-        the symbol's execution history, from the oldest live
-        bracket-ownership row (persisted before its attach, so its stop
-        cannot fire earlier; no earlier than the run's last backfill
-        watermark, below which every execution was attributed already) up
-        to the floor. Kept: a reduce with a position ``stopOrderType`` on the
-        side of a live ownership row older than it, whose ``execId`` no
-        attribution of the run recorded.
+        the symbol's execution history, from the earliest time a live
+        bracket-ownership row's bracket has stood since
+        (:func:`~pynecore_bybit.helpers.bracket_stood_since_ms`: the row is
+        persisted before its attach, so its stop cannot fire earlier, and a
+        row put back after a write that never took effect keeps that start)
+        or a journalled native fail-safe stop's stand interval with a stop
+        level or a trailing distance began
+        (:meth:`~_FailsafeMixin._failsafe_stop_records`: a fail-safe stands
+        without any bracket-ownership row), no earlier than the run's last
+        backfill watermark, below which every execution was attributed
+        already, up to the floor. Kept: a reduce
+        with a position ``stopOrderType`` the live ownership rows own by the
+        live attribution's rules (:meth:`_own_venue_stop_execution`), whose
+        ``execId`` no attribution of the run recorded: neither a bracket's
+        (``venue_bracket_fill_attributed``) nor a native fail-safe stop's
+        (``native_failsafe_fill_attributed``), as the read window may reach
+        back over fires the live stream booked already.
 
         :raises BybitAdoptionBaselineError: When a history window cannot be
             read completely.
@@ -1165,11 +1238,17 @@ class _EventStreamMixin(_BybitBase, ABC):
             return []
         owners = [row for row in iter_active_bracket_ownerships(self.store_ctx)
                   if row.side in ('buy', 'sell')]
-        if not owners:
+        starts = [bracket_stood_since_ms(row) for row in owners]
+        starts.extend(
+            interval[0] for record in self._failsafe_stop_records().values()
+            for interval in _stand_intervals(record)
+            if interval[2] is not None or interval[3] is not None
+        )
+        if not starts:
             return []
         return await self._unbooked_executions(
-            market, min(row.created_ts_ms for row in owners), floor_ms,
-            'venue_bracket_fill_attributed',
+            market, min(starts), floor_ms,
+            ('venue_bracket_fill_attributed', 'native_failsafe_fill_attributed'),
             lambda entry: self._own_venue_stop_execution(entry, market, owners),
         )
 
@@ -1199,16 +1278,16 @@ class _EventStreamMixin(_BybitBase, ABC):
             return []
         return await self._unbooked_executions(
             market, min(row.created_ts_ms for row in entries), floor_ms,
-            'venue_closeout_while_down',
+            ('venue_closeout_while_down',),
             lambda entry: self._venue_closeout_execution(entry, market, entries),
         )
 
     async def _unbooked_executions(
             self, market: 'InstrumentInfo', oldest_ms: int, floor_ms: int,
-            booked_kind: str, keep: Callable[[dict], bool],
+            booked_kinds: tuple[str, ...], keep: Callable[[dict], bool],
     ) -> list[dict]:
         """The executions ``keep`` selects from ``oldest_ms`` up to ``floor_ms``
-        whose ``execId`` no ``booked_kind`` event of the run recorded.
+        whose ``execId`` no event of the run of a ``booked_kinds`` kind recorded.
 
         The read starts no earlier than the run's last backfill watermark:
         below it every execution was attributed already.
@@ -1222,8 +1301,8 @@ class _EventStreamMixin(_BybitBase, ABC):
         if watermark is not None:
             start = max(start, watermark - EXECUTION_CURSOR_OVERLAP_MS)
         booked = {
-            str(payload.get('exec_id') or '') for _ik, _coid, _eoid, payload
-            in self.store_ctx.iter_events_by_kind_for_run_id(booked_kind)
+            str(payload.get('exec_id') or '') for kind in booked_kinds
+            for _ik, _coid, _eoid, payload in self.store_ctx.iter_events_by_kind_for_run_id(kind)
         }
         found: dict[str, dict] = {}
         while start < floor_ms:
@@ -1267,11 +1346,24 @@ class _EventStreamMixin(_BybitBase, ABC):
                    and row.created_ts_ms - EXECUTION_SINCE_SKEW_MS <= exec_ms
                    for row in entries)
 
-    @staticmethod
     def _own_venue_stop_execution(
-            entry: dict, market: 'InstrumentInfo', owners: list['OrderRow'],
+            self, entry: dict, market: 'InstrumentInfo', owners: list['OrderRow'],
     ) -> bool:
-        """Whether ``entry`` is a fired trading stop of one of the ownership rows ``owners``."""
+        """Whether ``entry`` is a fired trading stop of one of the ownership rows ``owners``.
+
+        Judged by the rules of the live attribution
+        (:meth:`_attribute_venue_bracket_execution`), so a restart books no
+        fire the live stream would not have: the owning rows are those of the
+        execution's side that put the fired field on the venue
+        (:meth:`~_FailsafeMixin._row_owns_fired_field`) and were written by
+        its ``execTime`` within the venue clock bound
+        (:data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`). A fire
+        before the writing of such a row (inside that bound) may be another
+        stop's and is not kept: the venue snapshot clamp settles it. A fire no
+        such row owns is kept only as the native fail-safe stop of a parent
+        (:meth:`~_FailsafeMixin._failsafe_stop_label_at`). A fire without a
+        readable ``execTime`` is never kept.
+        """
         if str(entry.get('symbol') or '') != market.symbol:
             return False
         if str(entry.get('category') or market.category) != market.category:
@@ -1280,7 +1372,8 @@ class _EventStreamMixin(_BybitBase, ABC):
             return False
         if str(entry.get('orderLinkId') or ''):
             return False
-        if str(entry.get('stopOrderType') or '') not in _VENUE_STOP_ORDER_LEG:
+        leg = _VENUE_STOP_ORDER_LEG.get(str(entry.get('stopOrderType') or ''))
+        if leg is None:
             return False
         try:
             closed_size = float(entry.get('closedSize') or 0.0)
@@ -1288,12 +1381,20 @@ class _EventStreamMixin(_BybitBase, ABC):
             exec_ms = int(entry.get('execTime') or 0)
         except (TypeError, ValueError):
             return False
-        if closed_size <= 0.0 or exec_qty <= 0.0:
+        if closed_size <= 0.0 or exec_qty <= 0.0 or exec_ms <= 0:
             return False
         side = str(entry.get('side') or '').lower()
-        return any(row.side == side
-                   and row.created_ts_ms - EXECUTION_SINCE_SKEW_MS <= exec_ms
-                   for row in owners)
+        standing = [
+            row for row in owners
+            if row.side == side
+            and row.pine_entry_id is not None
+            and self._row_owns_fired_field(row, leg)
+            and bracket_stood_since_ms(row) <= exec_ms + VENUE_CLOCK_TRAIL_MAX_MS
+        ]
+        if standing:
+            return all(bracket_stood_since_ms(row) <= exec_ms for row in standing)
+        failsafe, _ambiguous = self._failsafe_stop_label_at(entry, side)
+        return failsafe is not None
 
     @staticmethod
     def _venue_bracket_claim_slices(
@@ -2709,6 +2810,7 @@ class _EventStreamMixin(_BybitBase, ABC):
             coid or None, str(entry.get('orderId') or '') or None,
         )
         claims: list[tuple[str, str | None, LegType, float]] = []
+        audit: list[tuple[str, str | None, str | None, dict]] = []
         ambiguous = False
         if leg_type is None:
             # Second chance, mirroring the live-stream gate: a
@@ -2716,7 +2818,7 @@ class _EventStreamMixin(_BybitBase, ABC):
             # bracket-ownership row says so — a reconnect backfill delivering
             # it late must attribute it the same way the stream would have.
             claims, ambiguous = self._attribute_venue_bracket_execution(
-                entry, market,
+                entry, market, audit=audit,
             )
         if leg_type is None and not claims:
             # External activity (manual trade, another bot): never book it.
@@ -2745,7 +2847,7 @@ class _EventStreamMixin(_BybitBase, ABC):
                 return []
         return self._book_execution_once(
             exec_id, entry, market, coid=coid, pine_id=pine_id,
-            from_entry=from_entry, leg_type=leg_type, claims=claims,
+            from_entry=from_entry, leg_type=leg_type, claims=claims, audit=audit,
         )
 
     def _load_deriv_exec_watermark(self, market: 'InstrumentInfo') -> int | None:

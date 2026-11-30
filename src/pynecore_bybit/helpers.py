@@ -243,6 +243,21 @@ OWN_ORDER_QTYS_EXTRA: str = 'own_order_qtys'
 # base quantity; a venue stop fire is split between the rows in wire units.
 BRACKET_OWN_WIRE_QTY_EXTRA: str = 'wire_qty'
 
+# Bracket-ownership row ``extras`` key: the epoch ms (local clock) the row's
+# bracket has stood on the venue since, kept when the row is put back after a
+# write that never took effect. Reopening a row restarts its
+# ``created_ts_ms``, while the stop the venue carries is the one the row
+# owned all along (:func:`bracket_stood_since_ms`).
+BRACKET_OWN_STOOD_SINCE_EXTRA: str = 'stood_since_ms'
+
+# Bracket-ownership row ``extras`` key: the epoch ms (local clock) a released
+# row's bracket stood on the venue until, kept when the row is put back
+# released after a write that never took effect. Closing the row again
+# restarts its ``closed_ts_ms``, while the venue stopped carrying its bracket
+# at the earlier release. ``0`` marks a row whose bracket never stood: its
+# first attach never took effect (:func:`bracket_stood_until_ms`).
+BRACKET_OWN_STOOD_UNTIL_EXTRA: str = 'stood_until_ms'
+
 # ``GET /v5/order/realtime`` page size (server maximum for one page).
 OPEN_ORDERS_PAGE_LIMIT: int = 50
 
@@ -473,6 +488,36 @@ def venue_filled_qty(row: 'OrderRow') -> float:
 #: Protection-guard key prefix of a position trading stop; the suffix is the
 #: ``positionIdx``.
 TRADING_STOP_KEY_PREFIX = 'trading-stop:'
+
+
+def bracket_stood_since_ms(row: 'OrderRow') -> int:
+    """Epoch ms (local clock) a bracket-ownership row was persisted to own its bracket.
+
+    The row is written before the write that puts its bracket on the venue
+    leaves, so the bracket stood no earlier than this. It is the row's
+    ``created_ts_ms`` unless the row carries an earlier start in
+    :data:`BRACKET_OWN_STOOD_SINCE_EXTRA`.
+    """
+    since = (row.extras or {}).get(BRACKET_OWN_STOOD_SINCE_EXTRA)
+    if isinstance(since, int) and not isinstance(since, bool) and 0 < since < row.created_ts_ms:
+        return since
+    return row.created_ts_ms
+
+
+def bracket_stood_until_ms(row: 'OrderRow') -> int | None:
+    """Epoch ms (local clock) a released bracket-ownership row's bracket stood until.
+
+    ``None`` while the row is live. A released row's bracket stood until the
+    row was closed, unless the row carries an earlier end in
+    :data:`BRACKET_OWN_STOOD_UNTIL_EXTRA`: ``0`` when its bracket never
+    stood on the venue at all.
+    """
+    if row.closed_ts_ms is None:
+        return None
+    until = (row.extras or {}).get(BRACKET_OWN_STOOD_UNTIL_EXTRA)
+    if isinstance(until, int) and not isinstance(until, bool) and 0 <= until < row.closed_ts_ms:
+        return until
+    return row.closed_ts_ms
 
 
 def execution_sort_key(entry: dict) -> tuple[int, int]:

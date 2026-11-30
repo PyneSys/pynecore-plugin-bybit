@@ -178,6 +178,35 @@ def _wire_int(value: object, *, field: str) -> int:
         ) from exc
 
 
+def _exposure_when_executed(
+        entry: dict, side: str, owned: float,
+        entry_executions: list[tuple[str, list[dict]]],
+) -> float:
+    """The run's exposure a reduce on ``side`` could close when ``entry`` executed.
+
+    ``owned`` is the live entry rows' exposure the reduce nets now, with
+    every reduce that ran before ``entry`` netted already. The entry
+    executions that ran after ``entry`` (venue time, then ``seq``:
+    :func:`~pynecore_bybit.helpers.execution_sort_key`) opened exposure the
+    reduce never saw and are taken back out of ``owned``. A stop closing the
+    whole leg also closes the exposure of someone else sharing it: capped at
+    this, it never nets an entry that filled after it.
+
+    :param entry: The reducing execution row.
+    :param side: The reduce's side.
+    :param owned: The opposite-side entry rows' owned exposure now.
+    :param entry_executions: Each live entry row's side and executions.
+    """
+    entry_side = 'buy' if side == 'sell' else 'sell'
+    at = execution_sort_key(entry)
+    opened = sum(
+        float(execution.get('execQty') or 0.0)
+        for row_side, executions in entry_executions if row_side == entry_side
+        for execution in executions if execution_sort_key(execution) > at
+    )
+    return max(0.0, owned - opened)
+
+
 class _PositionsMixin(_BybitBase, ABC):
     """Derivative position path: mode detection, venue reads, PositionPort."""
 
@@ -633,7 +662,11 @@ class _PositionsMixin(_BybitBase, ABC):
         the bot was down have no row of their own and no ``orderLinkId``:
         they are read from the symbol's execution history down to the floor
         (:meth:`_unbooked_venue_stop_executions`), netted from the entry rows
-        like an unbooked exit fill, and the fired stop is no longer guarded.
+        like an unbooked exit fill, in execution order with the unbooked
+        order reduces (:meth:`_net_recovered_reduces`), up to the run's
+        exposure when it fired (:func:`_exposure_when_executed`) and from the
+        entries that held it then (:meth:`_net_reduce_as_of`), and the fired
+        stop is no longer guarded.
         A NON-ENTRY row (exit / bracket / close leg) whose
         seeded cursor covers its full size is CLOSED on commit, mirroring
         the live path's full-fill terminal (``_fill_event``): that terminal
@@ -873,6 +906,9 @@ class _PositionsMixin(_BybitBase, ABC):
             inherited: list[tuple[str, list[dict]]] = []
             with self._journal_transaction():
                 unbooked_reduces: list[tuple[str, float, list[dict]]] = []
+                # The entry rows' executions by side: a recovered stop is
+                # capped at the exposure the run held when it fired.
+                entry_executions: list[tuple[str, list[dict]]] = []
                 for row, order_id, ids, qty_sum, dead, executions in seeds:
                     seen.update(ids)
                     # ``qty_sum`` is the order's venue-domain cumulative; the
@@ -900,6 +936,7 @@ class _PositionsMixin(_BybitBase, ABC):
                                 in (ENTRY_KIND_POSITION, ENTRY_KIND_WORKING))
                     if is_entry and executions:
                         inherited.append((row.client_order_id, executions))
+                        entry_executions.append((row.side, executions))
                     if dead and is_entry and cumulative > _FILL_EPS:
                         # Conclusively dead ENTRY carrying fills: the fills are
                         # a real component of the adopted position, so the row
@@ -1001,33 +1038,16 @@ class _PositionsMixin(_BybitBase, ABC):
                                              float(entry.get('execQty') or 0.0), [entry]))
                 tolerance = market.qty_step / 2 if market.qty_step > 0 else _FILL_EPS
                 credited = self._take_persisted_ledger_credits(unbooked_reduces, tolerance)
-                for position, (side, quantity) in enumerate(credited):
-                    # A reducing fill the run never booked (it landed while the
-                    # bot was down) consumed entry exposure exactly like a booked
-                    # one: net it out of the entry rows before the venue clamp,
-                    # which only sees the excess over the whole venue leg and
-                    # misses it when foreign exposure shares the leg. What an
-                    # earlier process's position ledger already netted for it is
-                    # not netted again.
-                    if position < order_reduces:
-                        settled = closed_reduces.get(position)
-                        if settled is None:
-                            self._reduce_entry_ownership(side, quantity)
-                            continue
-                        # The done record, in the same commit, keeps a later
-                        # restart from netting the same reduce again.
-                        self._reduce_entry_ownership(side, quantity)
-                        self._journal_fill_recovery_done(
-                            *settled, source='adoption_baseline', netted_qty=quantity,
-                        )
-                        continue
-                    _, executed, (entry,) = unbooked_reduces[position]
-                    owned = self._entry_side_exposure(side)
-                    self._reduce_entry_ownership(side, quantity)
-                    self._log_adopted_venue_stop(
-                        entry, side,
-                        claim=owned - self._entry_side_exposure(side) + executed - quantity,
+                for position, settled in closed_reduces.items():
+                    # The done record, in the same commit as the netting below,
+                    # keeps a later restart from netting the same reduce again.
+                    self._journal_fill_recovery_done(
+                        *settled, source='adoption_baseline', netted_qty=credited[position][1],
                     )
+                self._net_recovered_reduces(
+                    unbooked_reduces, credited, order_reduces, entry_executions,
+                    dict(inherited),
+                )
                 for entry in closeouts:
                     # The venue closed the run's side while the bot was down; the
                     # execution does not say how much of it was the run's. The
@@ -1080,6 +1100,116 @@ class _PositionsMixin(_BybitBase, ABC):
             "adoption baseline: position snapshot kept changing across "
             f"{_ADOPTION_STABLE_ATTEMPTS} attempts",
         )
+
+    def _net_recovered_reduces(
+            self, reduces: list[tuple[str, float, list[dict]]],
+            credited: list[tuple[str, float, list[tuple[dict, float]]]], order_reduces: int,
+            entry_executions: list[tuple[str, list[dict]]],
+            entry_fills: dict[str, list[dict]],
+    ) -> None:
+        """Net the reduces that ran while the bot was down, in execution order.
+
+        A reducing fill the run never booked consumed entry exposure exactly
+        like a booked one: it is netted out of the entry rows before the
+        venue clamp, which only sees the excess over the whole venue leg and
+        misses it when foreign exposure shares the leg. What an earlier
+        process's position ledger already netted for it is not netted again
+        (``credited``).
+
+        The order reduces and the recovered stops are netted in the order
+        they executed (venue time, then ``seq``:
+        :func:`~pynecore_bybit.helpers.execution_sort_key`), each from the
+        entry rows that held exposure when it ran (:meth:`_net_reduce_as_of`):
+        an earlier reduce took what it closed, and an entry that filled after
+        a reduce is not netted by it. An order reduce nets each unbooked
+        execution's part no credit took, at that execution; a part no
+        execution row dates is netted first, in fill-time order
+        (:meth:`_reduce_entry_ownership`). A recovered stop is also capped
+        at the run's exposure when it fired (:func:`_exposure_when_executed`)
+        and audited (:meth:`_log_adopted_venue_stop`).
+
+        :param reduces: Per reduce: its side, the quantity it executed beyond
+            its booked cursor and its executions. The first ``order_reduces``
+            are order reduces, the rest recovered stops of one execution each.
+        :param credited: Per reduce: its side, the quantity still to net and
+            each unbooked execution with its part no credit took
+            (:meth:`~_BybitBase._take_persisted_ledger_credits`).
+        :param order_reduces: The number of order reduces in ``reduces``.
+        :param entry_executions: Each live entry row's side and executions.
+        :param entry_fills: Each live entry row's walked executions, by
+            client order id.
+        """
+        timeline: list[tuple[tuple[int, int], int, dict, float]] = []
+        for position, (side, quantity, uncredited) in enumerate(credited):
+            if position >= order_reduces:
+                execution = reduces[position][2][0]
+                timeline.append((execution_sort_key(execution), position, execution, quantity))
+                continue
+            undated = quantity
+            for execution, part in uncredited:
+                if part > _FILL_EPS:
+                    timeline.append((execution_sort_key(execution), position, execution, part))
+                    undated -= part
+            if undated > _FILL_EPS:
+                self._reduce_entry_ownership(side, undated)
+        for _, position, execution, quantity in sorted(timeline, key=lambda item: item[:2]):
+            side = credited[position][0]
+            if position < order_reduces:
+                self._net_reduce_as_of(execution, side, quantity, entry_fills)
+                continue
+            owned = self._entry_side_exposure(side)
+            self._net_reduce_as_of(
+                execution, side,
+                min(quantity, _exposure_when_executed(execution, side, owned, entry_executions)),
+                entry_fills,
+            )
+            self._log_adopted_venue_stop(
+                execution, side,
+                claim=owned - self._entry_side_exposure(side) + reduces[position][1] - quantity,
+            )
+
+    def _net_reduce_as_of(
+            self, entry: dict, side: str, quantity: float,
+            entry_fills: dict[str, list[dict]],
+    ) -> None:
+        """Net a recovered reduce from the entry rows that held exposure when it ran.
+
+        The baseline seeds every entry row's cursor before it nets the
+        reduces that ran while the bot was down, so an entry that filled
+        after ``entry`` (venue time, then ``seq``:
+        :func:`~pynecore_bybit.helpers.execution_sort_key`) already owns that
+        fill. The fill-time order (:meth:`_reduce_entry_ownership`, oldest row
+        first) would hand the reduce a resting entry submitted before the one
+        it closed. Each row, oldest first, gives up at most what it held
+        when ``entry`` ran: its owned exposure less its own executions after
+        it, as the reduces that ran before ``entry`` are netted already
+        (:meth:`_net_recovered_reduces`). What the rows held then cannot
+        cover is netted in fill-time order.
+
+        :param entry: The reducing execution row.
+        :param side: The reduce's side.
+        :param quantity: The exposure to net (wire domain).
+        :param entry_fills: Each live entry row's walked executions, by
+            client order id.
+        """
+        if self.store_ctx is None or quantity <= _FILL_EPS:
+            return
+        at = execution_sort_key(entry)
+        remaining = quantity
+        for row in self._clampable_entry_rows('buy' if side == 'sell' else 'sell'):
+            if remaining <= _FILL_EPS:
+                break
+            opened_after = sum(
+                float(execution.get('execQty') or 0.0)
+                for execution in entry_fills.get(row.client_order_id, ())
+                if execution_sort_key(execution) > at
+            )
+            consumed = min(remaining, max(0.0, float(row.filled_qty) - opened_after))
+            if consumed > _FILL_EPS:
+                self._net_entry_row(row, consumed)
+                remaining -= consumed
+        if remaining > _FILL_EPS:
+            self._reduce_entry_ownership(side, remaining)
 
     def _entry_side_exposure(self, side: str) -> float:
         """The owned exposure of the live entry rows a reduce on ``side`` nets."""

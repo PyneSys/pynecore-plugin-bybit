@@ -2296,7 +2296,7 @@ class _ProtectionMixin(_BybitBase, ABC):
 
     def _take_persisted_ledger_credits(
             self, reduces: list[tuple[str, float, list[dict]]], tolerance: float,
-    ) -> list[tuple[str, float]]:
+    ) -> list[tuple[str, float, list[tuple[dict, float]]]]:
         """Take the credits an earlier process left from reduces it never booked.
 
         A give-up of an earlier process netted the journal ahead of an own
@@ -2309,16 +2309,20 @@ class _ProtectionMixin(_BybitBase, ABC):
         :param reduces: Per exit / close row: its side, the quantity it
             executed beyond its booked cursor, and its execution rows.
         :param tolerance: Quantity tolerance.
-        :return: Per row: its side and the quantity still to net.
+        :return: Per row: its side, the quantity still to net, and each
+            unbooked execution with its part no credit took, newest first.
+            The quantity still to net beyond those parts is the unbooked
+            part no execution row dates.
         """
         by_leg = self._load_persisted_ledger_credits()
         left_behind = [idx for idx, saved in by_leg.items() if saved]
-        result: list[tuple[str, float]] = []
+        result: list[tuple[str, float, list[tuple[dict, float]]]] = []
         for side, quantity, executions in reduces:
             idx = self._closed_leg(side)
             ledger = LegLedger(credits=by_leg.get(idx, []))
             remaining = quantity
             taken = 0.0
+            uncredited: list[tuple[dict, float]] = []
             # The unbooked part of an order is its newest executions.
             for entry in sorted(executions, key=execution_sort_key, reverse=True):
                 if remaining <= tolerance:
@@ -2326,12 +2330,15 @@ class _ProtectionMixin(_BybitBase, ABC):
                 exec_qty = _venue_qty(entry.get('execQty')) or 0.0
                 part = min(exec_qty, remaining)
                 seq = _parse_seq(entry.get('seq'))
+                credit = 0.0
                 if seq is not None:
-                    taken += ledger.take_credit(seq, part, self._reduced_direction(side),
+                    credit = ledger.take_credit(seq, part, self._reduced_direction(side),
                                                 tolerance)
+                taken += credit
+                uncredited.append((entry, part - credit))
                 remaining -= part
             by_leg[idx] = ledger.credits
-            result.append((side, quantity - taken))
+            result.append((side, quantity - taken, uncredited))
         for idx in left_behind:
             self._persist_ledger_credits(idx, [])
         return result

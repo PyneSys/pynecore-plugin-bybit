@@ -139,6 +139,8 @@ from .exceptions import (
     reject_error,
 )
 from .helpers import (
+    BRACKET_OWN_STOOD_SINCE_EXTRA,
+    BRACKET_OWN_STOOD_UNTIL_EXTRA,
     BRACKET_OWN_WIRE_QTY_EXTRA,
     CATEGORY_SPOT,
     ENTRY_CANCEL_CUM_EXEC_EXTRA,
@@ -149,6 +151,8 @@ from .helpers import (
     TRIGGER_DIRECTION_RISE,
     base_to_contracts,
     base_to_contracts_reduce,
+    bracket_stood_since_ms,
+    bracket_stood_until_ms,
     contracts_to_base,
     exit_leg_levels,
     format_decimal,
@@ -1516,7 +1520,10 @@ class _ExecutionMixin(_BybitBase, ABC):
         leaves the venue's trading stop exactly as it was, so the ownership
         is put back exactly as it was too: the row this attach persisted
         returns to its pre-attach snapshot, and the ``supersedes`` rows of
-        the replaced stop become active again.
+        the replaced stop become active again. A zero-position reject never
+        took effect either: the ownership is put back the same way, then
+        every row of it still live is released, as the position is flat and
+        the stop it carried until then is the one a late fire belongs to.
 
         :param supersedes: Active ownership rows of the trading stop this
             attach replaces (a modify). They are released in the same store
@@ -1534,9 +1541,17 @@ class _ExecutionMixin(_BybitBase, ABC):
                     if intent.sl_price is not None else None)
         trail_distance = self._trail_distance(market, intent.trail_offset)
         prior_owner: OrderRow | None = None
+        own_extras: dict[str, float | int] = {BRACKET_OWN_WIRE_QTY_EXTRA: float(qty)}
         if self.store_ctx is not None:
             with self._journal_transaction():
                 prior_owner = self.store_ctx.get_order(own_coid)
+                if prior_owner is not None and prior_owner.closed_ts_ms is None:
+                    # A re-attach of a live row keeps its lifetime, the start
+                    # a restore gave it included.
+                    stood_since = (prior_owner.extras or {}).get(
+                        BRACKET_OWN_STOOD_SINCE_EXTRA)
+                    if stood_since is not None:
+                        own_extras[BRACKET_OWN_STOOD_SINCE_EXTRA] = stood_since
                 for row in superseded:
                     self._release_netting_ownership(row.client_order_id)
                 create_bracket_ownership_row(
@@ -1556,7 +1571,7 @@ class _ExecutionMixin(_BybitBase, ABC):
                     trail_offset=intent.trail_offset,
                     oca_name=intent.oca_name,
                     oca_type=intent.oca_type,
-                    extra_payload={BRACKET_OWN_WIRE_QTY_EXTRA: float(qty)},
+                    extra_payload=own_extras,
                 )
 
         def attach_reject(
@@ -1584,6 +1599,16 @@ class _ExecutionMixin(_BybitBase, ABC):
                     self._restore_netting_ownership(
                         superseded_row.client_order_id, superseded_row)
 
+        def release_ownership_on_flat() -> None:
+            if self.store_ctx is None:
+                return
+            with self._journal_transaction():
+                restore_ownership()
+                for coid in (own_coid, *(row.client_order_id for row in superseded)):
+                    row = self.store_ctx.get_order(coid)
+                    if row is not None and row.closed_ts_ms is None:
+                        self._release_netting_ownership(coid)
+
         protects = 'buy' if intent.side == 'sell' else 'sell'
         try:
             await self._post_trading_stop(
@@ -1602,8 +1627,11 @@ class _ExecutionMixin(_BybitBase, ABC):
             elif is_trading_stop_zero_position_reject(e):
                 # The position vanished before the attach — the exit is
                 # moot, not an unprotected-position emergency. Proven-flat
-                # (qty=0) makes the engine skip the defensive close.
-                self._release_netting_ownership(own_coid)
+                # (qty=0) makes the engine skip the defensive close. The
+                # write never took effect: the stop the venue carried until
+                # the position vanished is the one the ownership held before
+                # the attach, so that ownership is put back and released now.
+                release_ownership_on_flat()
                 raise attach_reject(
                     "found the position already flat", moot=True) from e
             elif e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
@@ -1897,14 +1925,34 @@ class _ExecutionMixin(_BybitBase, ABC):
         """Put one netting ownership row back to a pre-attach snapshot.
 
         ``None`` means the row did not exist before the attach, so it is
-        released; otherwise the snapshot's contents and its live / closed
-        status come back (no-op storeless).
+        released as a row whose bracket never stood
+        (:data:`~pynecore_bybit.helpers.BRACKET_OWN_STOOD_UNTIL_EXTRA` ``0``):
+        no fire is ever its own. Otherwise the snapshot's contents and its
+        live / closed status come back (no-op storeless). Reopening a
+        released row restarts its ``created_ts_ms``, so a live snapshot's row
+        then keeps the time its bracket has stood since
+        (:data:`~pynecore_bybit.helpers.BRACKET_OWN_STOOD_SINCE_EXTRA`): the
+        venue carried that stop all along, and a fire from before the
+        restore is still the row's. A released snapshot's row, closed again,
+        keeps the lifetime its bracket stood in before the attach, start and
+        end, as the venue carried nothing of it since.
         """
         if self.store_ctx is None:
             return
         if snapshot is None:
-            self._release_netting_ownership(coid)
+            update_bracket_ownership_state(
+                self.store_ctx, coid=coid,
+                new_state=BRACKET_OWN_STATE_RELEASED, close_row=True,
+                extras_patch={BRACKET_OWN_STOOD_UNTIL_EXTRA: 0},
+            )
             return
+        extras = dict(snapshot.extras or {})
+        current = self.store_ctx.get_order(coid)
+        if snapshot.closed_ts_ms is not None:
+            extras[BRACKET_OWN_STOOD_SINCE_EXTRA] = bracket_stood_since_ms(snapshot)
+            extras[BRACKET_OWN_STOOD_UNTIL_EXTRA] = bracket_stood_until_ms(snapshot)
+        elif current is not None and current.closed_ts_ms is not None:
+            extras[BRACKET_OWN_STOOD_SINCE_EXTRA] = bracket_stood_since_ms(snapshot)
         self.store_ctx.reopen_order(coid)
         self.store_ctx.upsert_order(
             coid,
@@ -1915,7 +1963,7 @@ class _ExecutionMixin(_BybitBase, ABC):
             intent_key=snapshot.intent_key,
             pine_entry_id=snapshot.pine_entry_id,
             from_entry=snapshot.from_entry,
-            extras=dict(snapshot.extras or {}),
+            extras=extras,
         )
         if snapshot.closed_ts_ms is not None:
             self.store_ctx.close_order(coid)
