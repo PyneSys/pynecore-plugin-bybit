@@ -463,6 +463,21 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # version wrote them): a position without layers then takes its owner
     # levels from the live bracket-ownership rows.
     _trading_stop_layers_legacy: bool = False
+    # positionIdx -> the parents whose stops its journalled layers hold
+    # suspended: the committed state the engine is told, restored with the
+    # layers (``_failsafe_withheld_journal``).
+    _failsafe_withheld_journalled: 'dict[int, frozenset[str]] | None' = None
+    # Changes of ``_failsafe_withheld_journalled`` journalled inside the open
+    # plugin write span (:meth:`_journal_transaction`), applied when the
+    # outermost span commits and discarded on a rollback; ``None`` outside a
+    # span.
+    _failsafe_withheld_staged: 'dict[int, frozenset[str]] | None' = None
+    # positionIdx -> parent ref -> the time (ms) its stop stopped standing,
+    # for the parents whose stand records a teardown of the position's layers
+    # has yet to close in a committed write (``_trading_stop_teardowns``):
+    # the layers left memory first, the reconcile pass retries; reset with
+    # the layers.
+    _trading_stop_teardowns_instance: 'dict[int, dict[str, int]] | None' = None
     # Parent ref -> (its own stop and trailing, the ones the venue carries)
     # last logged as differing; created on first use.
     _failsafe_cover_noted_instance: 'dict[str, tuple] | None' = None
@@ -960,6 +975,9 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
 
     @abstractmethod
     def _drop_trading_stop_layers_of_key(self, key: str) -> None: ...
+
+    @abstractmethod
+    def _commit_failsafe_withheld(self, changes: dict[int, frozenset[str]]) -> None: ...
 
     @abstractmethod
     def _failsafe_stop_label_at(

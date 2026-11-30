@@ -27,7 +27,9 @@ this mix-in carries it to Bybit and reports back what the venue holds:
   run's exposure, the next fail-safe write of it (the reconcile pass's
   re-arm, or an engine write that comes first) carries all of them in one
   merge; each stays suspended until the venue is known to carry it
-  (:attr:`TradingStopLayers.suspended`).
+  (:attr:`TradingStopLayers.suspended`). The engine is told the suspended
+  parents (:meth:`_FailsafeMixin._publish_failsafe_withheld`) and blocks new
+  entries on the symbol meanwhile: the venue carries no stop for them.
 - **The shared trading stop.** The fail-safe stop is not the only writer of
   that attribute: the one-way trailing attach
   (``_ExecutionMixin._execute_exit_trading_stop``) and the hedge-leg bracket
@@ -78,6 +80,8 @@ import asyncio
 import copy
 import logging
 from abc import ABC
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from time import time as epoch_time
@@ -302,7 +306,10 @@ class TradingStopLayers:
         fail-safe stop off once the position shows such exposure
         (:meth:`_FailsafeMixin._retire_orphan_failsafe_components`). The
         observation feed reports nothing for such a parent, since the venue
-        lacks its stop by the plugin's own rule, not by an edit. Once the
+        lacks its stop by the plugin's own rule, not by an edit; the engine
+        is told every suspended parent once the journal holds it
+        (:meth:`_FailsafeMixin._publish_failsafe_withheld`) and blocks new
+        entries meanwhile. Once the
         position holds only the run's exposure, the next fail-safe write of
         it carries every suspended component (the reconcile pass's re-arm,
         :meth:`_FailsafeMixin._rearm_suspended_failsafe_components`, or an
@@ -381,6 +388,17 @@ class TradingStopLayers:
         self.refs.clear()
         self.sent.clear()
         self.landed = None
+
+    def restore(self, saved: 'TradingStopLayers') -> None:
+        """Take every field over from ``saved``, a copy nothing else uses, in place."""
+        self.owner = saved.owner
+        self.side = saved.side
+        self.failsafes = saved.failsafes
+        self.clearing = saved.clearing
+        self.suspended = saved.suspended
+        self.refs = saved.refs
+        self.sent = saved.sent
+        self.landed = saved.landed
 
     def take_off(self, removed: dict[str, Triple]) -> None:
         """Move ``removed`` from :attr:`failsafes` to :attr:`clearing`."""
@@ -1130,6 +1148,9 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                     continue
             self._trading_stop_layers_legacy = (self.store_ctx is not None
                                                 and _LAYERS_JOURNALLED_KEY not in saved)
+            self._failsafe_withheld_journalled = {
+                idx: frozenset(each.suspended) for idx, each in layers.items() if each.suspended}
+            self._trading_stop_teardowns_instance = {}
             self._trading_stop_layers_instance = layers
             self._trading_stop_layers_store = self.store_ctx
         return layers
@@ -1261,28 +1282,31 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         position. A write that leaves only fail-safe levels on the position
         persists them on the run's entry row
         (:meth:`_trading_stop_record_row`), not on the exit's ownership row
-        that the clear releases.
+        that the clear releases. When the journal write fails, the layers stay
+        as they were (:meth:`_layers_kept_on_failure`) and the exit's request
+        never leaves.
 
         :param owner: ``(take-profit, stop-loss, trailing distance)`` as the
             writer would send them alone.
         :param protects: The position side the stop protects, when known.
         :param row_coid: The journal row the writer would persist the levels on.
         """
-        layers = self._trading_stop_layers(idx, market)
-        if protects is not None and layers.side not in (None, protects):
-            layers.failsafes.clear()
-            layers.clearing.clear()
-            layers.suspended.clear()
-            layers.refs.clear()
-            layers.sent.clear()
-            layers.landed = None
-        if protects is not None:
-            layers.side = protects
-        previous = layers.owner
-        layers.owner = owner
-        merged = self._merged_trading_stop(layers, market)
-        components = layers.note_sent(merged)
-        self._persist_trading_stop_layers(idx)
+        with self._layers_kept_on_failure(idx):
+            layers = self._trading_stop_layers(idx, market)
+            if protects is not None and layers.side not in (None, protects):
+                layers.failsafes.clear()
+                layers.clearing.clear()
+                layers.suspended.clear()
+                layers.refs.clear()
+                layers.sent.clear()
+                layers.landed = None
+            if protects is not None:
+                layers.side = protects
+            previous = layers.owner
+            layers.owner = owner
+            merged = self._merged_trading_stop(layers, market)
+            components = layers.note_sent(merged)
+            self._persist_trading_stop_layers(idx)
         return OwnerWrite(
             merged=merged, previous=previous, components=components,
             row_coid=self._trading_stop_record_row(idx, layers.side, row_coid),
@@ -1333,7 +1357,8 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         layers = self._trading_stop_layers_map().get(idx)
         if layers is not None:
             layers.landed = merged
-            self._failsafe_stops_landed(idx)
+            with self._layers_kept_on_failure(idx):
+                self._failsafe_stops_landed(idx)
             if self._market is not None:
                 self._note_failsafe_cover(idx, self._market)
         if merged == _NONE3:
@@ -1346,7 +1371,11 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             layers.landed = None
 
     def _persist_trading_stop_layers(self, idx: int) -> None:
-        """Journal the layers of position ``idx`` (a no-op without a journal)."""
+        """Journal the layers of position ``idx`` (a no-op without a journal).
+
+        The engine learns the suspensions journalled with them once the write
+        commits (:meth:`_note_failsafe_withheld`).
+        """
         layers = self._trading_stop_layers_map().get(idx)
         if self.store_ctx is None or layers is None:
             return
@@ -1354,17 +1383,98 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             TRADING_STOP_LAYERS_EVENT,
             {str(idx): layers.to_payload(), _LAYERS_JOURNALLED_KEY: {}})
         self._trading_stop_layers_legacy = False
+        self._note_failsafe_withheld(idx, frozenset(layers.suspended))
+
+    @contextmanager
+    def _layers_kept_on_failure(self, idx: int) -> Iterator[None]:
+        """Put position ``idx``'s layers back in memory when the step inside raises.
+
+        Wraps a step that changes the layers in memory and journals them in
+        one span (a landed merge, :meth:`_failsafe_stops_landed`; the orphan
+        rule, :meth:`_apply_orphan_rule`; an exit's owner levels,
+        :meth:`_owner_trading_stop`). A span that rolls back leaves the
+        journal as it was, and so must the memory, layers the step created
+        included: otherwise the next writer of the position (an exit's
+        trading stop, or the teardown retry,
+        :meth:`_tear_down_trading_stop_layers`) journals the discarded
+        change, which leaves the stand records the span closed open for good,
+        lifts a suspension from the engine's withheld set, or makes the levels
+        of an exit that never reached the venue durable. Used outside any
+        open span, so a failure inside is the rollback of the whole step.
+        """
+        layers_map = self._trading_stop_layers_map()
+        layers = layers_map.get(idx)
+        saved = copy.deepcopy(layers)
+        try:
+            yield
+        except BaseException:
+            if layers is None:
+                layers_map.pop(idx, None)
+            elif saved is not None:
+                layers.restore(saved)
+            raise
 
     def _drop_trading_stop_layers(self, idx: int) -> None:
-        """Position ``idx`` is gone: its layers go, its fail-safe stops stop standing."""
+        """Position ``idx`` is gone: its layers go, its fail-safe stops stop standing.
+
+        The layers leave memory at once; the journal follows in one write
+        (:meth:`_tear_down_trading_stop_layers`), which the reconcile pass
+        retries (:meth:`_settle_failsafe_withheld`) until it commits: a stand
+        record left open would still attribute a later stop fire to a parent
+        whose stop no longer stands. The records close at the time of the
+        drop, however late the write commits.
+        """
         layers = self._trading_stop_layers_map().pop(idx, None)
         if layers is None or self.store_ctx is None:
             return
-        for ref in [*layers.failsafes, *layers.clearing]:
-            self._close_failsafe_stop_record(idx, ref)
+        refs = [*layers.failsafes, *layers.clearing]
+        for ref in refs:
             self._failsafe_cover_memo().pop(ref, None)
-        self.store_ctx.replace_keyed_events(TRADING_STOP_LAYERS_EVENT, {},
-                                            removed=[str(idx)])
+        now_ms = int(epoch_time() * 1000)
+        self._trading_stop_teardowns().setdefault(idx, {}).update(
+            dict.fromkeys(refs, now_ms))
+        self._tear_down_trading_stop_layers(idx)
+
+    def _trading_stop_teardowns(self) -> dict[int, dict[str, int]]:
+        """positionIdx -> parent ref -> the time (ms) its dropped stop stopped standing.
+
+        The parents whose stand records a teardown has yet to close; reset
+        with the layers (:meth:`_trading_stop_layers_map`).
+        """
+        self._trading_stop_layers_map()
+        pending = self._trading_stop_teardowns_instance
+        if pending is None:
+            pending = self._trading_stop_teardowns_instance = {}
+        return pending
+
+    def _tear_down_trading_stop_layers(self, idx: int) -> None:
+        """Journal the teardown of position ``idx``'s dropped layers (:meth:`_drop_trading_stop_layers`).
+
+        One write closes the stand records of the dropped parents at the time
+        of their drop and retires the journalled layers. Layers a later write
+        of the position created meanwhile replace them in the journal, as that
+        write's own journalling may have failed and left the retired entry
+        there; their parents' records stay open. The teardown is done once
+        the write commits outside any plugin write span; inside one it stays
+        pending, as the span may still roll back, and the next retry finds
+        nothing left to change.
+        """
+        assert self.store_ctx is not None
+        pending = self._trading_stop_teardowns()
+        layers = self._trading_stop_layers_map().get(idx)
+        standing = set() if layers is None else {*layers.failsafes, *layers.clearing}
+        with self._journal_transaction():
+            for ref, until_ms in sorted(pending.get(idx, {}).items()):
+                if ref not in standing:
+                    self._close_failsafe_stop_record(idx, ref, until_ms=until_ms)
+            if layers is None:
+                self.store_ctx.replace_keyed_events(TRADING_STOP_LAYERS_EVENT, {},
+                                                    removed=[str(idx)])
+                self._note_failsafe_withheld(idx, frozenset())
+            else:
+                self._persist_trading_stop_layers(idx)
+        if self._failsafe_withheld_staged is None:
+            pending.pop(idx, None)
 
     def _drop_trading_stop_layers_of_key(self, key: str) -> None:
         """The guard stopped guarding ``key``: a trading-stop key's position is gone."""
@@ -1446,8 +1556,14 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             self.store_ctx.replace_keyed_events(NATIVE_FAILSAFE_STOPS_EVENT, {},
                                                 removed=[key])
 
-    def _close_failsafe_stop_record(self, idx: int, ref: str) -> None:
-        """The parent's fail-safe stop no longer stands on position ``idx``: its open intervals end."""
+    def _close_failsafe_stop_record(
+            self, idx: int, ref: str, *, until_ms: int | None = None,
+    ) -> None:
+        """The parent's fail-safe stop no longer stands on position ``idx``: its open intervals end.
+
+        :param until_ms: When the stop stopped standing; now by default. An
+            interval opened later ends where it starts.
+        """
         if self.store_ctx is None:
             return
         key = f"{idx}:{ref}"
@@ -1455,11 +1571,11 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         if not record:
             return
         intervals = _stand_intervals(record)
-        now_ms = int(epoch_time() * 1000)
+        until = int(epoch_time() * 1000) if until_ms is None else until_ms
         changed = False
         for item in intervals:
             if item[1] is None:
-                item[1] = now_ms
+                item[1] = max(until, item[0])
                 changed = True
         if changed:
             self.store_ctx.replace_keyed_events(
@@ -1688,8 +1804,10 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         exposure the run does not own, by the plugin's own rule, and reporting
         that absence would have the manager judge it an external edit. Its
         manager state stays as it was (a write of it refused there degrades
-        it); the stop the venue carries stays guarded by the protection
-        guard, which still reports an edit of it.
+        it), and the engine blocks new entries while it is suspended (the
+        withheld set, :meth:`_publish_failsafe_withheld`); the stop the venue
+        carries stays guarded by the protection guard, which still reports
+        an edit of it.
 
         A view that matches the merge of the position's layers, read when no
         own write of it is unresolved, tells that the venue carries it: the
@@ -1735,7 +1853,8 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             merged = self._merged_trading_stop(layers, market)
             if trading_stop_levels(*merged).matches(views[idx], tolerance):
                 layers.landed = merged
-                self._failsafe_stops_landed(idx)
+                with self._layers_kept_on_failure(idx):
+                    self._failsafe_stops_landed(idx)
             for ref in layers.refs:
                 parents.setdefault(ref, idx)
             suspended.update((ref, idx) for ref in layers.suspended)
@@ -1904,7 +2023,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                               and not self._orphan_refs(layers, active=True)
                               & layers.failsafes.keys()):
             return
-        with self._journal_transaction():
+        with self._layers_kept_on_failure(idx), self._journal_transaction():
             orphaned = self._apply_orphan_rule(layers, active=True)
             self._audit_orphans(idx, orphaned)
             if not shared and layers.suspended:
@@ -1929,7 +2048,8 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             components = layers.note_sent(merged)
             self._persist_trading_stop_layers(idx)
         if merged == layers.landed:
-            self._failsafe_stops_landed(idx)
+            with self._layers_kept_on_failure(idx):
+                self._failsafe_stops_landed(idx)
             return
         levels = trading_stop_levels(*merged)
         row_coid, _retiring = self._trading_stop_write_owner(
@@ -1995,6 +2115,9 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         position is the run's alone. A failure is logged and left to the next pass; a
         write of a parent the engine sends meanwhile (a clear, or its own
         re-arm of a degraded parent) takes that parent's suspension over.
+        The pass ends by publishing the parents still suspended to the
+        engine (:meth:`_settle_failsafe_withheld`), which blocks new entries
+        while any is.
 
         :param rows: The position snapshot of the reconcile pass.
         """
@@ -2013,6 +2136,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                     "Bybit native fail-safe re-arm on position %s failed (the next pass "
                     "retries): %s", idx, exc, exc_info=traceback_wanted(exc),
                 )
+        self._settle_failsafe_withheld()
 
     async def _rearm_position(self, market: 'InstrumentInfo', idx: int, protects: str) -> None:
         """The write of :meth:`_rearm_suspended_failsafe_components` for position ``idx``, under its lock.
@@ -2028,7 +2152,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         if layers is None or layers.side != protects or not layers.suspended:
             return
         if self._orphan_refs(layers):
-            with self._journal_transaction():
+            with self._layers_kept_on_failure(idx), self._journal_transaction():
                 self._audit_orphans(idx, self._apply_orphan_rule(layers))
                 self._persist_trading_stop_layers(idx)
             if not layers.suspended:
@@ -2044,3 +2168,145 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             stop_level=component[0], profit_level=component[1], trailing_stop=component[2],
             generation=0,
         ), market, idx, protects)
+
+    # --- the withheld signal ------------------------------------------------------
+
+    def _failsafe_withheld_journal(self) -> dict[int, frozenset[str]]:
+        """positionIdx -> the suspended parents its journalled layers hold.
+
+        The committed state of :attr:`TradingStopLayers.suspended`: restored
+        with the layers (:meth:`_trading_stop_layers_map`) and changed only
+        once a journal write of them committed (:meth:`_note_failsafe_withheld`).
+        """
+        self._trading_stop_layers_map()
+        journal = self._failsafe_withheld_journalled
+        if journal is None:
+            journal = self._failsafe_withheld_journalled = {}
+        return journal
+
+    def _note_failsafe_withheld(self, idx: int, refs: frozenset[str]) -> None:
+        """Position ``idx``'s layers were journalled withholding the stops of ``refs``.
+
+        Inside a plugin write span the change is staged and applied when the
+        outermost span commits (:meth:`~_ReconcileMixin._journal_transaction`,
+        which calls :meth:`_commit_failsafe_withheld`), and dropped when it
+        rolls back: the engine never learns a set the journal does not hold.
+        Outside a span the journal write already committed.
+        """
+        staged = self._failsafe_withheld_staged
+        if staged is not None:
+            staged[idx] = refs
+            return
+        self._commit_failsafe_withheld({idx: refs})
+
+    def _commit_failsafe_withheld(self, changes: dict[int, frozenset[str]]) -> None:
+        """Apply committed changes of the journalled suspensions, then publish the set."""
+        journal = self._failsafe_withheld_journal()
+        for idx, refs in changes.items():
+            if refs:
+                journal[idx] = refs
+            else:
+                journal.pop(idx, None)
+        self._publish_failsafe_withheld()
+
+    def _publish_failsafe_withheld(self) -> None:
+        """Tell the engine every parent whose stop the plugin withholds, by the journal.
+
+        The complete set over every position
+        (:attr:`~BrokerPlugin.native_failsafe_withheld_sink`):
+        the engine blocks new entries on the symbol while a parent is in it,
+        and opens the gate once the venue is known to carry the parent's stop
+        again (:meth:`_failsafe_stops_landed`), the parent no longer needs
+        one (:meth:`_apply_orphan_rule`), or its position is gone.
+        """
+        sink = self.native_failsafe_withheld_sink
+        if sink is None:
+            return
+        refs: set[str] = set()
+        for held in self._failsafe_withheld_journal().values():
+            refs.update(held)
+        sink(frozenset(refs))
+
+    def _settle_failsafe_withheld(self) -> None:
+        """Bring the journal and the layers' suspensions together, then publish the set.
+
+        Called once per reconcile pass. The teardowns of dropped layers not
+        yet committed are retried first (:meth:`_tear_down_trading_stop_layers`);
+        a position still pending one is not settled, as the layers its journal
+        holds are the retired ones. A layers change whose journal write failed
+        is not always put back in memory, and the published set is the
+        journalled one; each position
+        whose suspensions differ from the journal is settled
+        (:meth:`_settle_position_withheld`). A position with a fail-safe
+        write in flight is left to that write, which journals the layers
+        itself. A failure is logged and left to the next pass. The first
+        pass of a process publishes the set restored from the journal.
+        """
+        if self.store_ctx is None:
+            return
+        teardowns = self._trading_stop_teardowns()
+        for idx in sorted(teardowns):
+            if self._trading_stop_lock(idx).locked():
+                continue
+            try:
+                self._tear_down_trading_stop_layers(idx)
+            except Exception as exc:  # noqa: BLE001 - the reconcile pass must not die
+                logger.warning(
+                    "Bybit native fail-safe layers of position %s could not be torn down "
+                    "(the next pass retries): %s",
+                    idx, exc, exc_info=traceback_wanted(exc),
+                )
+        journal = self._failsafe_withheld_journal()
+        for idx, layers in sorted(self._trading_stop_layers_map().items()):
+            if (frozenset(layers.suspended) == journal.get(idx, frozenset())
+                    or idx in teardowns or self._trading_stop_lock(idx).locked()):
+                continue
+            try:
+                self._settle_position_withheld(idx)
+            except Exception as exc:  # noqa: BLE001 - the reconcile pass must not die
+                logger.warning(
+                    "Bybit native fail-safe suspensions of position %s could not be "
+                    "journalled (the next pass retries): %s",
+                    idx, exc, exc_info=traceback_wanted(exc),
+                )
+        self._publish_failsafe_withheld()
+
+    def _settle_position_withheld(self, idx: int) -> None:
+        """Settle position ``idx``, whose suspensions in memory differ from the journal.
+
+        A component a rolled-back span took out of :attr:`TradingStopLayers.clearing`
+        or :attr:`TradingStopLayers.suspended` (a landed merge,
+        :meth:`_failsafe_stops_landed`, or the orphan rule,
+        :meth:`_apply_orphan_rule`) is put back from the journalled layers:
+        the stand records that span closed are still open, and journalling
+        the layers without it would leave them open for good. The parent
+        stays withheld until the step that took it out runs again and
+        commits (the next view of the merge, the re-arm, the orphan
+        removal). What is left in memory and not in the journal (a take-off
+        of the reconcile pass) is journalled.
+        """
+        assert self.store_ctx is not None
+        layers = self._trading_stop_layers_map()[idx]
+        journalled = self._journalled_trading_stop_layers(idx)
+        with self._journal_transaction():
+            if journalled is not None and journalled.side == layers.side:
+                for ref, levels in journalled.clearing.items():
+                    if ref not in layers.failsafes:
+                        layers.clearing.setdefault(ref, levels)
+                for ref, levels in journalled.suspended.items():
+                    layers.suspended.setdefault(ref, levels)
+                if layers.suspended.keys() == journalled.suspended.keys():
+                    return
+            self._persist_trading_stop_layers(idx)
+
+    def _journalled_trading_stop_layers(self, idx: int) -> TradingStopLayers | None:
+        """The layers of position ``idx`` as the journal holds them, ``None`` when it holds none."""
+        if self.store_ctx is None:
+            return None
+        payload = self.store_ctx.keyed_events_for_run_id(TRADING_STOP_LAYERS_EVENT).get(str(idx))
+        if not isinstance(payload, dict):
+            return None
+        try:
+            return TradingStopLayers.from_payload(payload)
+        except (TypeError, ValueError):
+            return None

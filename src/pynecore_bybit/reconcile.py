@@ -514,27 +514,35 @@ class _ReconcileMixin(_BybitBase, ABC):
         is staged and applied only when the outermost span commits, so a
         rolled back span never leaves a queued target without its durable
         record (a retry would skip the record as already queued) or drops a
-        target whose done record was discarded.
+        target whose done record was discarded. The native fail-safe
+        suspensions journalled inside the span reach the engine the same way,
+        only once it commits (:meth:`~_FailsafeMixin._commit_failsafe_withheld`).
         """
         assert self.store_ctx is not None
         outermost = self._fill_recovery_staged is None
         if outermost:
             self._fill_recovery_staged = {}
+            self._failsafe_withheld_staged = {}
         try:
             with self.store_ctx.transaction():
                 yield
         except BaseException:
             if outermost:
                 self._fill_recovery_staged = None
+                self._failsafe_withheld_staged = None
             raise
         if outermost:
             staged = self._fill_recovery_staged or {}
+            withheld = self._failsafe_withheld_staged or {}
             self._fill_recovery_staged = None
+            self._failsafe_withheld_staged = None
             for coid, target in staged.items():
                 if target is None:
                     self._unbooked_fill_orders.pop(coid, None)
                 else:
                     self._unbooked_fill_orders[coid] = target
+            if withheld:
+                self._commit_failsafe_withheld(withheld)
 
     def _fill_recovery_target(self, coid: str) -> tuple[str, Decimal] | None:
         """The recovery target queued for ``coid``, a change staged in the open span included."""

@@ -21,18 +21,22 @@ from pynecore import lib
 from pynecore.core.broker.exceptions import (
     ExchangeOrderRejectedError,
     OrderDispositionUnknownError,
+    OrderSkippedByPlugin,
     VenueWritesQuarantinedError,
 )
 from pynecore.core.broker.models import (
     INTENT_KEY_SEP,
     CancelIntent,
     DispatchEnvelope,
+    EntryIntent,
     ExitIntent,
     LegType,
+    OrderType,
     PositionLeg,
     QuarantineKind,
 )
 from pynecore.core.broker.native_failsafe_manager import (
+    ENTRY_BLOCK_WITHHELD,
     FailsafeHealth,
     FailsafeObservation,
     FailsafeOwner,
@@ -896,6 +900,7 @@ def __test_helper_engine(
 
     engine.set_native_bracket_dispatcher(dispatcher)
     plugin.native_failsafe_observed_sink = engine.enqueue_native_bracket_observed
+    plugin.native_failsafe_withheld_sink = engine.set_native_failsafe_withheld
     partial = engine._partial_bracket_engine
     for parent, coid, from_entry, level in legs:
         leg = PartialBracketLeg(
@@ -2186,3 +2191,352 @@ def __test_every_write_after_a_suspension_carries_every_suspended_stop__(
     if answer != 'interrupted':
         next_pass()
     assert checked == [writer]
+
+
+# === The entry gate while a stop is withheld =================================
+
+def __test_helper_withheld_entry(engine: OrderSyncEngine, pine_id: str = 'Long9') -> None:
+    """Dispatch a new market entry on the chart symbol through the engine."""
+    engine._dispatch_new(EntryIntent(pine_id=pine_id, symbol='BTCUSDT.P', side='buy', qty=0.01,
+                                     order_type=OrderType.MARKET))
+
+
+def __test_helper_engine_pass(plugin: _FailsafeFake, rows: list[dict]) -> None:
+    """The fail-safe steps of one reconcile pass, the feed reporting to the wired engine."""
+    plugin._feed_native_failsafe_observations(rows, plugin._market, read_started_at=None)
+    asyncio.run(plugin._retire_orphan_failsafe_components(plugin._market, rows))
+    asyncio.run(plugin._rearm_suspended_failsafe_components(plugin._market, rows))
+
+
+@pytest.mark.usefixtures('__test_helper_script')
+def __test_reconcile_take_off_blocks_entries_until_the_rearm_lands__(tmp_path):
+    plugin = __test_helper_plugin(tmp_path, "withheld-take-off",
+                                  [__test_helper_position(seq=5), {}])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin)
+    engine = __test_helper_engine(plugin)
+    manager = engine._native_failsafe_manager
+    state = manager.get_state('entry-1')
+    assert state is not None
+    now = time.time() * 1000
+
+    def feed(*rows: dict) -> None:
+        plugin._feed_native_failsafe_observations(list(rows), plugin._market,
+                                                  read_started_at=None)
+
+    engine.drive_native_failsafe(now_ms=now)
+    feed(__test_helper_view(sl='90000', seq=6))
+    engine.drive_native_failsafe(now_ms=now + 1_000)
+    assert state.health is FailsafeHealth.HEALTHY and not state.withheld
+
+    # Foreign exposure joins and the reconcile pass takes the stop off; the
+    # engine dispatches nothing for the parent, so its health stays healthy,
+    # and still the next entry is dropped before any venue call.
+    shared = [__test_helper_view(size='0.05', sl='90000', seq=7)]
+    plugin.responses = [{}]
+    __test_helper_engine_pass(plugin, shared)
+    assert __test_helper_levels(plugin)[-1] == ('0', '0', '0')
+    calls = len(plugin.calls)
+    with pytest.raises(OrderSkippedByPlugin) as skipped:
+        __test_helper_withheld_entry(engine)
+    assert skipped.value.reason == 'native_failsafe_withheld_entry'
+    assert len(plugin.calls) == calls
+    engine.drive_native_failsafe(now_ms=now + 2_000)
+    assert state.withheld and state.health is FailsafeHealth.HEALTHY
+    assert manager.entry_block_cause('BTCUSDT.P') == ENTRY_BLOCK_WITHHELD
+    assert not engine.quarantined and plugin.quarantines == []
+
+    # The position holds only the run's exposure again: the re-arm lands and
+    # lifts the parent; the gate opens without anyone's step.
+    plugin.responses = [__test_helper_position(seq=10), {}]
+    __test_helper_engine_pass(plugin, [__test_helper_view(seq=9)])
+    assert __test_helper_levels(plugin)[-1] == ('0', '90000', '0')
+    engine.drive_native_failsafe(now_ms=now + 3_000)
+    assert not state.withheld
+    feed(__test_helper_view(sl='90000', seq=11))
+    engine.drive_native_failsafe(now_ms=now + 4_000)
+    assert state.health is FailsafeHealth.HEALTHY
+    assert manager.entry_block_cause('BTCUSDT.P') is None
+    assert not engine.quarantined and plugin.quarantines == []
+
+
+@pytest.mark.usefixtures('__test_helper_script')
+def __test_shared_clear_of_another_parent_withholds_the_healthy_one__(tmp_path):
+    plugin = __test_helper_plugin(tmp_path, "withheld-clear", [
+        __test_helper_position(seq=5), {}, __test_helper_position(sl='90000', seq=6), {}])
+    __test_helper_entry(plugin, 'entry-1', qty=0.01, pine_id='Long')
+    __test_helper_entry(plugin, 'entry-2', qty=0.01, pine_id='Long2')
+    __test_helper_stop_leg(plugin, 'entry-1')
+    __test_helper_stop_leg(plugin, 'entry-2', coid='leg-sl2', from_entry='Long2',
+                           level=92000.0)
+    engine = __test_helper_engine(plugin, (('entry-1', 'leg-sl', 'Long', 90000.0),
+                                           ('entry-2', 'leg-sl2', 'Long2', 92000.0)))
+    manager = engine._native_failsafe_manager
+    other = manager.get_state('entry-2')
+    assert other is not None
+    now = time.time() * 1000
+    engine.drive_native_failsafe(now_ms=now)
+    plugin._feed_native_failsafe_observations([__test_helper_view(sl='90000', seq=7)],
+                                              plugin._market, read_started_at=None)
+    engine.drive_native_failsafe(now_ms=now + 1_000)
+    assert other.health is FailsafeHealth.HEALTHY
+
+    # entry-1's clear on the shared position takes entry-2's stop off too:
+    # the engine sent nothing for entry-2, which the plugin now withholds.
+    manager.recompute_worst_sl(parent_entry_dispatch_ref='entry-1', active_sl_levels=[],
+                               now_ms=now + 2_000)
+    plugin.responses = [__test_helper_position(size='0.05', sl='90000', seq=8), {}]
+    engine.drive_native_failsafe(now_ms=now + 2_000)
+    assert __test_helper_levels(plugin)[-1] == ('0', '0', '0')
+    with pytest.raises(OrderSkippedByPlugin) as skipped:
+        __test_helper_withheld_entry(engine)
+    assert skipped.value.reason == 'native_failsafe_withheld_entry'
+    assert other.withheld and other.health is FailsafeHealth.HEALTHY
+    assert not engine.quarantined and plugin.quarantines == []
+
+
+@pytest.mark.usefixtures('__test_helper_script')
+def __test_restart_during_a_suspension_publishes_it_again_from_the_journal__(tmp_path):
+    plugin = __test_helper_plugin(tmp_path, "withheld-restart", [
+        __test_helper_position(), {}, __test_helper_position(sl='90000', seq=11),
+        __test_helper_position(size='0.05', sl='90000', seq=12), {}])
+    __test_helper_entry(plugin, 'entry-1', qty=0.01, pine_id='Long')
+    __test_helper_entry(plugin, 'entry-2', qty=0.01, pine_id='Long2')
+    __test_helper_stop_leg(plugin, 'entry-2', coid='leg-sl2', from_entry='Long2',
+                           level=92000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0, ref='entry-1'))
+    __test_helper_publish(plugin, __test_helper_snapshot(92000.0, ref='entry-2'))
+    __test_helper_publish(plugin, __test_helper_snapshot(None, ref='entry-1', generation=2))
+
+    # The restarted process: the engine knows nothing of the suspension, the
+    # replayed parent is degrading; its first reconcile pass tells the engine.
+    fresh = __test_helper_restarted(plugin)
+    engine = __test_helper_engine(fresh, (('entry-2', 'leg-sl2', 'Long2', 92000.0),))
+    manager = engine._native_failsafe_manager
+    state = manager.get_state('entry-2')
+    assert state is not None and not state.withheld
+    __test_helper_engine_pass(fresh, [__test_helper_view(size='0.05', seq=30)])
+    with pytest.raises(OrderSkippedByPlugin):
+        __test_helper_withheld_entry(engine)
+    assert state.withheld
+    assert not engine.quarantined and fresh.quarantines == []
+
+    # Exclusive again: the re-arm lands, the parent is lifted and confirmed.
+    now = time.time() * 1000
+    fresh.responses = [__test_helper_position(seq=41), {}]
+    __test_helper_engine_pass(fresh, [__test_helper_view(seq=40)])
+    assert __test_helper_levels(fresh)[-1] == ('0', '92000', '0')
+    fresh.responses = [__test_helper_position(sl='92000', seq=43)] * 4
+    engine.drive_native_failsafe(now_ms=now)
+    assert not state.withheld
+    fresh._feed_native_failsafe_observations([__test_helper_view(sl='92000', seq=44)],
+                                             fresh._market, read_started_at=None)
+    engine.drive_native_failsafe(now_ms=now + 1_000)
+    assert state.health is FailsafeHealth.HEALTHY
+    assert manager.entry_block_cause('BTCUSDT.P') is None
+    assert not engine.quarantined and fresh.quarantines == []
+
+
+def __test_withheld_set_reaches_the_engine_only_once_its_journal_write_commits__(tmp_path):
+    plugin = __test_helper_plugin(tmp_path, "withheld-commit", [
+        __test_helper_position(), {}, __test_helper_position(sl='90000', seq=11),
+        __test_helper_position(size='0.05', sl='90000', seq=12), {}])
+    published: list[frozenset[str]] = []
+    plugin.native_failsafe_withheld_sink = published.append
+    __test_helper_entry(plugin, 'entry-1', qty=0.01, pine_id='Long')
+    __test_helper_entry(plugin, 'entry-2', qty=0.01, pine_id='Long2')
+    __test_helper_stop_leg(plugin, 'entry-2', coid='leg-sl2', from_entry='Long2',
+                           level=92000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0, ref='entry-1'))
+    __test_helper_publish(plugin, __test_helper_snapshot(92000.0, ref='entry-2'))
+    __test_helper_publish(plugin, __test_helper_snapshot(None, ref='entry-1', generation=2))
+    assert published[-1] == {'entry-2'}
+
+    # A span that journals the end of the suspension and then rolls back
+    # leaves the engine's set as the journal holds it.
+    layers = plugin._trading_stop_layers_map()[0]
+    count = len(published)
+    with pytest.raises(RuntimeError):
+        with plugin._journal_transaction():
+            layers.suspended.clear()
+            plugin._persist_trading_stop_layers(0)
+            raise RuntimeError("rolled back")
+    assert len(published) == count
+    assert plugin._failsafe_withheld_journal() == {0: frozenset({'entry-2'})}
+
+    # The layers kept the removal in memory: the next pass puts the suspension
+    # back from the journal, and the parent stays withheld.
+    plugin._settle_failsafe_withheld()
+    assert published[-1] == {'entry-2'}
+    assert layers.suspended.keys() == {'entry-2'}
+    assert __test_helper_restarted(plugin)._trading_stop_layers_map()[0].suspended.keys() == {
+        'entry-2'}
+
+    # A suspension a rolled-back span added is journalled by the next pass.
+    with pytest.raises(RuntimeError):
+        with plugin._journal_transaction():
+            layers.suspended['entry-3'] = layers.suspended['entry-2']
+            plugin._persist_trading_stop_layers(0)
+            raise RuntimeError("rolled back")
+    assert published[-1] == {'entry-2'}
+    plugin._settle_failsafe_withheld()
+    assert published[-1] == {'entry-2', 'entry-3'}
+    assert __test_helper_restarted(plugin)._trading_stop_layers_map()[0].suspended.keys() == {
+        'entry-2', 'entry-3'}
+
+
+def __test_exit_write_after_a_rolled_back_landing_keeps_the_suspension__(
+        tmp_path, monkeypatch):
+    plugin = __test_helper_plugin(tmp_path, "withheld-landing-rollback", [
+        __test_helper_position(), {}, __test_helper_position(sl='90000', seq=11),
+        __test_helper_position(size='0.05', sl='90000', seq=12), {},
+        __test_helper_position(seq=13), {}])
+    published: list[frozenset[str]] = []
+    plugin.native_failsafe_withheld_sink = published.append
+    __test_helper_entry(plugin, 'entry-1', qty=0.01, pine_id='Long')
+    __test_helper_entry(plugin, 'entry-2', qty=0.01, pine_id='Long2')
+    __test_helper_stop_leg(plugin, 'entry-2', coid='leg-sl2', from_entry='Long2',
+                           level=92000.0)
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0, ref='entry-1'))
+    __test_helper_publish(plugin, __test_helper_snapshot(92000.0, ref='entry-2'))
+    __test_helper_publish(plugin, __test_helper_snapshot(None, ref='entry-1', generation=2))
+    assert published[-1] == {'entry-2'}
+
+    # The position is the run's alone again: entry-2's own write carries its
+    # stop and lands, but the journal span that ends the suspension rolls back.
+    persist = plugin._persist_trading_stop_layers
+    layers = plugin._trading_stop_layers_map()[0]
+
+    def broken(idx: int) -> None:
+        if not layers.suspended:
+            raise RuntimeError("journal write failed")
+        persist(idx)
+
+    monkeypatch.setattr(plugin, '_persist_trading_stop_layers', broken)
+    with pytest.raises(RuntimeError):
+        __test_helper_publish(plugin, __test_helper_snapshot(92000.0, ref='entry-2',
+                                                             generation=2))
+    monkeypatch.setattr(plugin, '_persist_trading_stop_layers', persist)
+    assert __test_helper_levels(plugin)[-1] == ('0', '92000', '0')
+    assert layers.suspended.keys() == {'entry-2'}
+
+    # An exit's trading-stop write comes before the next reconcile pass: it
+    # journals the layers as the journal held them, and the parent stays
+    # withheld until the venue is seen carrying the merge.
+    plugin._owner_trading_stop(0, plugin._market, (110000.0, None, None), protects='buy',
+                               row_coid=None)
+    assert published[-1] == {'entry-2'}
+    assert __test_helper_restarted(plugin)._trading_stop_layers_map()[0].suspended.keys() == {
+        'entry-2'}
+    __test_helper_feed(plugin, [__test_helper_view(tp='110000', sl='92000', seq=20)])
+    assert published[-1] == frozenset()
+    assert not __test_helper_restarted(plugin)._trading_stop_layers_map()[0].suspended
+
+
+def __test_helper_stand_open(plugin: _FailsafeFake, ref: str) -> bool:
+    """Whether the journal holds an open stand interval of ``ref`` on position ``0``."""
+    record = __test_helper_restarted(plugin)._failsafe_stop_records().get(f"0:{ref}") or {}
+    return any(item[1] is None for item in record.get('intervals') or ())
+
+
+def __test_helper_stand_until(plugin: _FailsafeFake, ref: str) -> list[int | None]:
+    """The ``until`` of every journalled stand interval of ``ref`` on position ``0``."""
+    record = __test_helper_restarted(plugin)._failsafe_stop_records().get(f"0:{ref}") or {}
+    return [item[1] for item in record.get('intervals') or ()]
+
+
+def __test_failed_position_teardown_is_retried_until_it_commits__(tmp_path, monkeypatch):
+    base_ms = int(time.time() * 1000) - 600_000
+    clock = [base_ms]
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: clock[0] / 1000)
+    plugin = __test_helper_plugin(tmp_path, "teardown-retry", [
+        __test_helper_position(), {}, __test_helper_position(seq=11), {}])
+    __test_helper_entry(plugin, 'entry-1', qty=0.02, pine_id='Long')
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0, ref='entry-1'))
+    assert __test_helper_stand_open(plugin, 'entry-1')
+
+    # The teardown's journal write fails: the layers left memory, the stand
+    # record and the journalled layers stay until the next pass retries,
+    # which ends the stand at the time of the drop.
+    close = plugin._close_failsafe_stop_record
+
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("journal write failed")
+
+    clock[0] = base_ms + 1_000
+    monkeypatch.setattr(plugin, '_close_failsafe_stop_record', broken)
+    with pytest.raises(RuntimeError):
+        plugin._drop_trading_stop_layers(0)
+    monkeypatch.setattr(plugin, '_close_failsafe_stop_record', close)
+    assert 0 not in plugin._trading_stop_layers_map()
+    assert __test_helper_stand_open(plugin, 'entry-1')
+    assert 0 in __test_helper_restarted(plugin)._trading_stop_layers_map()
+    clock[0] = base_ms + 5_000
+    plugin._settle_failsafe_withheld()
+    assert __test_helper_stand_until(plugin, 'entry-1') == [base_ms + 1_000]
+    assert 0 not in __test_helper_restarted(plugin)._trading_stop_layers_map()
+    assert plugin._trading_stop_teardowns() == {}
+
+    # A teardown inside a span that rolls back is retried the same way.
+    __test_helper_publish(plugin, __test_helper_snapshot(91000.0, ref='entry-1',
+                                                         generation=2))
+    assert __test_helper_stand_open(plugin, 'entry-1')
+    with pytest.raises(RuntimeError):
+        with plugin._journal_transaction():
+            plugin._drop_trading_stop_layers(0)
+            raise RuntimeError("rolled back")
+    assert __test_helper_stand_open(plugin, 'entry-1')
+    plugin._settle_failsafe_withheld()
+    assert not __test_helper_stand_open(plugin, 'entry-1')
+    assert 0 not in __test_helper_restarted(plugin)._trading_stop_layers_map()
+    assert plugin._trading_stop_teardowns() == {}
+
+
+def __test_teardown_retires_the_journalled_layers_a_failed_replacement_left__(
+        tmp_path, monkeypatch):
+    plugin = __test_helper_plugin(tmp_path, "teardown-replacement", [
+        __test_helper_position(), {}, __test_helper_position(seq=11), {}])
+    published: list[frozenset[str]] = []
+    plugin.native_failsafe_withheld_sink = published.append
+    __test_helper_entry(plugin, 'entry-1', qty=0.02, pine_id='Long')
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0, ref='entry-1'))
+    layers = plugin._trading_stop_layers_map()[0]
+    layers.suspended['entry-1'] = layers.failsafes['entry-1']
+    plugin._persist_trading_stop_layers(0)
+    assert published[-1] == {'entry-1'}
+
+    # The teardown fails, then an exit's write creates layers of a new
+    # position whose own journalling fails too: the exit's request never
+    # leaves, its layers are discarded, and the journal still holds the
+    # retired layers with their suspension.
+    close = plugin._close_failsafe_stop_record
+    persist = plugin._persist_trading_stop_layers
+
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("journal write failed")
+
+    monkeypatch.setattr(plugin, '_close_failsafe_stop_record', broken)
+    with pytest.raises(RuntimeError):
+        plugin._drop_trading_stop_layers(0)
+    monkeypatch.setattr(plugin, '_close_failsafe_stop_record', close)
+    monkeypatch.setattr(plugin, '_persist_trading_stop_layers', broken)
+    with pytest.raises(RuntimeError):
+        plugin._owner_trading_stop(0, plugin._market, (110000.0, None, None),
+                                   protects='buy', row_coid=None)
+    monkeypatch.setattr(plugin, '_persist_trading_stop_layers', persist)
+    assert 0 not in plugin._trading_stop_layers_map()
+    assert 'entry-1' in __test_helper_restarted(plugin)._trading_stop_layers_map()[0].suspended
+
+    # The retry retires the journalled layers: neither the retired suspension
+    # nor the aborted exit's take-profit reaches the new position.
+    plugin._settle_failsafe_withheld()
+    assert 0 not in plugin._trading_stop_layers_map()
+    assert 0 not in __test_helper_restarted(plugin)._trading_stop_layers_map()
+    assert not __test_helper_stand_open(plugin, 'entry-1')
+    assert published[-1] == frozenset()
+    assert plugin._trading_stop_teardowns() == {}
+    __test_helper_publish(plugin, __test_helper_snapshot(91000.0, ref='entry-1',
+                                                         generation=2))
+    assert __test_helper_levels(plugin)[-1] == ('0', '91000', '0')
+    assert __test_helper_restarted(plugin)._trading_stop_layers_map()[0].owner == (
+        None, None, None)
