@@ -9,6 +9,7 @@ fail-safe component the venue carries, so a restart-replayed parent confirms
 and a moved stop is still judged an external edit.
 """
 import asyncio
+import contextlib
 import logging
 import threading
 import time
@@ -68,6 +69,7 @@ import pynecore_bybit.execution as execution_module
 import pynecore_bybit.failsafe as failsafe_module
 import pynecore_bybit.positions as positions_module
 import pynecore_bybit.protection as protection_module
+import pynecore_bybit.rest as rest_module
 from pynecore_bybit import Bybit, BybitConfig
 from pynecore_bybit.exceptions import BybitAPIError, BybitConnectionError, BybitError
 from pynecore_bybit.failsafe import (
@@ -81,9 +83,12 @@ from pynecore_bybit.helpers import (
     BRACKET_HANDOVERS_EVENT,
     VENUE_CLOCK_LEAD_MAX_MS,
     VENUE_CLOCK_TRAIL_MAX_MS,
+    VenueClockBounds,
     trading_stop_writes,
     bracket_lifetime_key,
     bracket_stood_since_ms,
+    trading_stop_key,
+    trading_stop_levels,
 )
 from pynecore_bybit.models import InstrumentInfo
 from pynecore_bybit.positions import POSITION_MODE_HEDGE, POSITION_MODE_ONE_WAY
@@ -1097,6 +1102,44 @@ def __test_refused_first_write_never_stood__(tmp_path, refusal):
     assert __test_helper_audits(plugin, 'native_failsafe_fill_attributed') == []
 
 
+@pytest.mark.parametrize(('position_went', 'sent'), [(False, 2), (True, 1)],
+                         ids=['position-stays', 'position-went'])
+def __test_failsafe_write_is_re_signed_after_an_expired_timestamp_only_for_its_position__(
+        tmp_path, position_went, sent):
+    """A fail-safe write answered ``10002`` is signed anew only while its position stands.
+
+    The venue processed nothing of the ``10002`` answer. When the run saw the
+    position go while the write was out (a reducing fill retires it without
+    the trading-stop lock), the next position may open on the same index
+    before the retry leaves: a re-signed write would arm the old stop on it.
+    The refusal is then the answer; on the position the write addressed the
+    retry goes out.
+    """
+    plugin = __test_helper_plugin(tmp_path, f"expired-{position_went}", [
+        __test_helper_position(),
+        BybitAPIError("invalid request timestamp", ret_code=10002), {}])
+    __test_helper_entry(plugin)
+    gates: list[bool] = []
+
+    def answered_late(_body: dict) -> None:
+        if gates:
+            return
+        if position_went:
+            plugin._forget_protection(trading_stop_key(0))
+        gate = rest_module._TIMESTAMP_RETRY_GATE.get()
+        assert gate is not None
+        gates.append(gate())
+
+    plugin.during['/v5/position/trading-stop'] = answered_late
+    if position_went:
+        with pytest.raises(Exception):
+            __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    else:
+        __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    assert gates == [not position_went]
+    assert len(__test_helper_bodies(plugin)) == sent
+
+
 # === A fail-safe stop firing ===============================================
 
 def __test_fired_failsafe_stop_is_booked_as_the_parent_stop_loss__(tmp_path):
@@ -2026,6 +2069,405 @@ def __test_fire_beyond_the_venue_clock_bound_of_a_stop_is_external__(
             if e.leg_type in (LegType.STOP_LOSS, LegType.TRAILING_STOP)] == (
         [(LegType.STOP_LOSS, 'SL-1')] if verdict == 'owned' else [])
     assert entered == {'owned': [], 'ambiguous': [True], 'external': [False]}[verdict]
+
+
+@pytest.mark.parametrize('bound', [None, 650])
+@pytest.mark.parametrize('executed', ['after-the-arm', 'after-the-clear'])
+def __test_fire_seconds_from_a_stand_boundary_is_decided_on_a_proven_clock__(
+        tmp_path, monkeypatch, executed, bound):
+    """A fire five seconds after the arm's send or nine after the clear's answer, by the clock bound.
+
+    By the wide bounds the fire may have happened at a local time up to the
+    lead bound before its ``execTime``: both fires reach across a boundary
+    of the stand and are ambiguous. With the clock proven within 650 ms
+    (``bound``), the fire after the arm lies inside the stand whole and is
+    the fail-safe's, the one after the clear outside it and external.
+    """
+    base_ms = int(time.time() * 1000) - 600_000
+    clock = [base_ms]
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: clock[0] / 1000)
+    plugin = __test_helper_plugin(tmp_path, f"fired-proven-{executed}-{bound}", [
+        __test_helper_position(seq=50), {}])
+    plugin._process_started_ms = base_ms - 60_000
+    plugin.venue_clock_bound_ms = None if bound is None else lambda _from_ms, _to_ms: bound
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    clock[0] = base_ms + 300_000
+    plugin.responses = [__test_helper_position(sl='90000', seq=51), {}]
+
+    def answered(_body) -> None:
+        clock[0] = base_ms + 301_000
+
+    plugin.during['/v5/position/trading-stop'] = answered
+    __test_helper_publish(plugin, __test_helper_snapshot(None, generation=2))
+    fire = __test_helper_fire('fs-proven')
+    fire['execTime'] = str({'after-the-arm': base_ms + 5_000,
+                            'after-the-clear': base_ms + 310_000}[executed])
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+
+    events = __test_helper_executions(plugin, fire)
+
+    verdict = 'ambiguous' if bound is None else {
+        'after-the-arm': 'owned', 'after-the-clear': 'external'}[executed]
+    assert [(e.leg_type, e.pine_id) for e in events
+            if e.leg_type in (LegType.STOP_LOSS, LegType.TRAILING_STOP)] == (
+        [(LegType.STOP_LOSS, 'SL-1')] if verdict == 'owned' else [])
+    assert entered == {'owned': [], 'ambiguous': [True], 'external': [False]}[verdict]
+
+
+def __test_helper_armed_and_cleared(tmp_path, monkeypatch, name: str, *, arm_rtt_ms: int,
+                                    bound: int | None) -> tuple[_FailsafeFake, int]:
+    """A fail-safe stop armed at ``base`` (answered ``arm_rtt_ms`` later) and cleared at ``base + 300 s``.
+
+    The clear is answered one second after it left. ``bound`` stands in for
+    the core's clock hook (``None``: unwired). Returns ``(plugin, base)``.
+    """
+    base_ms = int(time.time() * 1000) - 600_000
+    clock = [base_ms]
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: clock[0] / 1000)
+    plugin = __test_helper_plugin(tmp_path, name, [__test_helper_position(seq=50), {}])
+    plugin._process_started_ms = base_ms - 60_000
+    plugin.venue_clock_bound_ms = None if bound is None else lambda _from_ms, _to_ms: bound
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    plugin.during['/v5/position/trading-stop'] = (
+        lambda _body: clock.__setitem__(0, base_ms + arm_rtt_ms))
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    clock[0] = base_ms + 300_000
+    plugin.responses = [__test_helper_position(sl='90000', seq=51), {}]
+    plugin.during['/v5/position/trading-stop'] = (
+        lambda _body: clock.__setitem__(0, base_ms + 301_000))
+    __test_helper_publish(plugin, __test_helper_snapshot(None, generation=2))
+    return plugin, base_ms
+
+
+@pytest.mark.parametrize('bound', [None, 650])
+@pytest.mark.parametrize('edge', ['arm', 'clear'])
+def __test_fire_reaching_into_a_stand_write_is_ambiguous__(tmp_path, monkeypatch, edge, bound):
+    """The fail-safe stop surely stood only from the arm's answer to the clear's send.
+
+    The venue may take a write at any moment between its send and its
+    answer. A fire whose local range reaches into the arm (sent at ``base``,
+    answered two seconds later) may predate its taking; one reaching into
+    the clear (sent at ``base + 300 s``, answered a second later) may follow
+    it: either may be another stop's, so the fire is ambiguous, with and
+    without the clock bound.
+    """
+    plugin, base_ms = __test_helper_armed_and_cleared(
+        tmp_path, monkeypatch, f"fired-edge-{edge}-{bound}", arm_rtt_ms=2_000, bound=bound)
+    lead_ms = VENUE_CLOCK_LEAD_MAX_MS if bound is None else bound
+    trail_ms = VENUE_CLOCK_TRAIL_MAX_MS if bound is None else bound
+    fire = __test_helper_fire('fs-edge')
+    fire['execTime'] = str({'arm': base_ms + lead_ms + 500,
+                            'clear': base_ms + 300_000 - trail_ms + 500}[edge])
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+
+    events = __test_helper_executions(plugin, fire)
+
+    assert [e for e in events if e.leg_type in (LegType.STOP_LOSS, LegType.TRAILING_STOP)] == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize('bound', [None, 650])
+def __test_fire_inside_the_sure_stand_is_the_failsafes__(tmp_path, monkeypatch, bound):
+    """A fire whose whole local range lies between the arm's answer and the clear's send is the fail-safe's."""
+    plugin, base_ms = __test_helper_armed_and_cleared(
+        tmp_path, monkeypatch, f"fired-sure-{bound}", arm_rtt_ms=2_000, bound=bound)
+    lead_ms = VENUE_CLOCK_LEAD_MAX_MS if bound is None else bound
+    trail_ms = VENUE_CLOCK_TRAIL_MAX_MS if bound is None else bound
+    for exec_ms in (base_ms + 2_000 + lead_ms, base_ms + 300_000 - trail_ms - 1):
+        fire = __test_helper_fire(f"fs-sure-{exec_ms}")
+        fire['execTime'] = str(exec_ms)
+        assert plugin._failsafe_stop_label_within(
+            fire, 'sell', plugin._venue_clock_bounds(exec_ms)) == (('SL-1', 'Long'), False)
+
+
+@pytest.mark.parametrize('arm_rtt_ms', [0, 2_000])
+def __test_a_proven_clock_never_changes_a_definite_failsafe_label__(
+        tmp_path, monkeypatch, arm_rtt_ms):
+    """With the clock bound, the label of a fire the wide bounds decide stays the same.
+
+    The bound may only decide a fire the wide bounds leave ambiguous.
+    """
+    plugin, base_ms = __test_helper_armed_and_cleared(
+        tmp_path, monkeypatch, f"fired-grid-{arm_rtt_ms}", arm_rtt_ms=arm_rtt_ms, bound=None)
+    deltas = (-12_000, -10_001, -10_000, -1_001, -1_000, -651, -650, -1, 0, 1, 649, 650, 651,
+              999, 1_000, 1_001, 2_000, 9_999, 10_000, 10_001, 12_000)
+    decided = 0
+    for anchor in (0, arm_rtt_ms, 300_000, 301_000):
+        for delta in deltas:
+            fire = __test_helper_fire('fs-grid')
+            fire['execTime'] = str(base_ms + anchor + delta)
+            wide = plugin._failsafe_stop_label_at(fire, 'sell')
+            narrow = plugin._failsafe_stop_label_within(fire, 'sell', VenueClockBounds(650, 650))
+            if not wide[1]:
+                decided += 1
+                assert narrow == wide, (anchor, delta, wide, narrow)
+    assert decided
+
+
+def __test_a_lost_clear_keeps_a_stand_record_that_closed_while_it_was_out__(
+        tmp_path, monkeypatch):
+    """A clear of unknown outcome undoes only its own mark, never what was journalled meanwhile.
+
+    The fail-safe stop lands; its clear goes out, and while it is out the
+    position is gone (the teardown closes the stand record half a second
+    later). The clear then fails on the transport: its outcome is unknown,
+    and it is judged as not taken, but the record stays closed where the
+    teardown closed it. A fire two seconds after the clear's send may be the
+    fail-safe's or another stop's; one an hour later is no fail-safe's.
+    """
+    base_ms = int(time.time() * 1000) - 900_000
+    clock = [base_ms]
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: clock[0] / 1000)
+    plugin = __test_helper_plugin(tmp_path, "lost-clear-closed", [
+        __test_helper_position(seq=50), {}])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    plugin.during['/v5/position/trading-stop'] = lambda _body: clock.__setitem__(0, base_ms + 300)
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    clock[0] = base_ms + 300_000
+    plugin.responses = [__test_helper_position(sl='90000', seq=51),
+                        BybitConnectionError("HTTP 503")]
+
+    def position_gone_meanwhile(_body) -> None:
+        clock[0] = base_ms + 300_500
+        plugin._drop_trading_stop_layers(0)
+        clock[0] = base_ms + 301_000
+
+    plugin.during['/v5/position/trading-stop'] = position_gone_meanwhile
+    with pytest.raises(OrderDispositionUnknownError):
+        __test_helper_publish(plugin, __test_helper_snapshot(None, generation=2))
+
+    assert __test_helper_stand_until(plugin, 'entry-1') == [base_ms + 300_500]
+    labels = []
+    for rel in (302_000, 3_600_000):
+        fire = __test_helper_fire(f"fs-lost-{rel}")
+        fire['execTime'] = str(base_ms + rel)
+        labels.append(plugin._failsafe_stop_label_at(fire, 'sell'))
+    assert labels == [(None, True), (None, False)]
+
+
+@pytest.mark.parametrize('bound', [None, 650])
+@pytest.mark.parametrize('settled', ['retry-landed', 'retry-34040', 'rearm-landed', 'restart'])
+def __test_a_settled_lost_clear_leaves_its_window_ambiguous__(
+        tmp_path, monkeypatch, settled, bound):
+    """A stop fired after a clear of unknown outcome is no fail-safe's once a later write ends the stand.
+
+    The fail-safe stop lands at ``base``; its clear leaves at ``base + 300 s``
+    and its answer is lost, so the venue may have taken the stop off right
+    then, and a stop someone set afterwards may have fired at
+    ``base + 350 s``. A later write settles the stand at ``base + 400 s``:
+    the retried clear lands or is answered "not modified", or the parent's
+    stop is armed again (``rearm-landed``), also after a restart
+    (``restart``). The fire, delivered after that, may be the fail-safe's
+    or another stop's: it is ambiguous. One past the later write's answer is
+    external after a clear, and the fail-safe's after the re-arm.
+    """
+    base_ms = int(time.time() * 1000) - 900_000
+    clock = [base_ms]
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: clock[0] / 1000)
+    plugin = __test_helper_plugin(tmp_path, f"settled-lost-clear-{settled}-{bound}", [
+        __test_helper_position(seq=50), {}])
+    plugin._process_started_ms = base_ms - 60_000
+    plugin.venue_clock_bound_ms = None if bound is None else lambda _from_ms, _to_ms: bound
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    plugin.during['/v5/position/trading-stop'] = lambda _body: clock.__setitem__(0, base_ms + 300)
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+
+    clock[0] = base_ms + 300_000
+    plugin.responses = [__test_helper_position(sl='90000', seq=51),
+                        BybitConnectionError("HTTP 503")]
+    plugin.during['/v5/position/trading-stop'] = (
+        lambda _body: clock.__setitem__(0, base_ms + 301_000))
+    with pytest.raises(OrderDispositionUnknownError):
+        __test_helper_publish(plugin, __test_helper_snapshot(None, generation=2))
+
+    if settled == 'restart':
+        plugin = __test_helper_restarted(plugin)
+        plugin._process_started_ms = base_ms + 350_000
+        plugin.venue_clock_bound_ms = None if bound is None else lambda _f, _t: bound
+    clock[0] = base_ms + 400_000
+    plugin.responses = [__test_helper_position(sl='0', seq=52), {
+        'retry-34040': BybitAPIError("not modified", ret_code=34040)}.get(settled, {})]
+    plugin.during['/v5/position/trading-stop'] = (
+        lambda _body: clock.__setitem__(0, base_ms + 401_000))
+    rearmed = settled in ('rearm-landed', 'restart')
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0 if rearmed else None,
+                                                         generation=3))
+
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+    fired = []
+    for rel in (350_000, 460_000):
+        fire = __test_helper_fire(f"fs-settled-{rel}")
+        fire['execTime'] = str(base_ms + rel)
+        fired.append([(e.leg_type, e.pine_id) for e in __test_helper_executions(plugin, fire)
+                      if e.leg_type in (LegType.STOP_LOSS, LegType.TRAILING_STOP)])
+    assert fired == [[], [(LegType.STOP_LOSS, 'SL-1')] if rearmed else []]
+    assert entered == ([True] if rearmed else [True, False])
+
+
+def __test_helper_armed_then_rearming(tmp_path, monkeypatch, name: str, during=None):
+    """A fail-safe stop armed at ``base`` (landed), then a tighter one refused at ``base + 300 s``.
+
+    ``during(plugin, clock, base)`` runs while the refused write is out. Returns
+    ``(plugin, base)``.
+    """
+    base_ms = int(time.time() * 1000) - 900_000
+    clock = [base_ms]
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: clock[0] / 1000)
+    plugin = __test_helper_plugin(tmp_path, name, [__test_helper_position(seq=50), {}])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    plugin.during['/v5/position/trading-stop'] = lambda _body: clock.__setitem__(0, base_ms + 300)
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    clock[0] = base_ms + 300_000
+    plugin.responses = [__test_helper_position(sl='90000', seq=51),
+                        BybitAPIError("params error", ret_code=10001)]
+
+    def request(_body) -> None:
+        if during is not None:
+            during(plugin, clock, base_ms)
+        clock[0] = base_ms + 301_000
+
+    plugin.during['/v5/position/trading-stop'] = request
+    with pytest.raises(ExchangeOrderRejectedError):
+        __test_helper_publish(plugin, __test_helper_snapshot(91000.0, generation=2))
+    return plugin, base_ms
+
+
+def __test_a_refused_arm_leaves_nothing_of_itself_in_the_stand_record__(tmp_path, monkeypatch):
+    """The stand record after a refused arm is the one before it: the open interval of the landed stop only."""
+    plugin, base_ms = __test_helper_armed_then_rearming(tmp_path, monkeypatch, "refused-arm")
+
+    record = plugin._failsafe_stop_records()['0:entry-1']
+    assert record['intervals'] == [[base_ms, None, 90000.0, None, 'SL-1', True]]
+    assert __test_helper_stand_until(plugin, 'entry-1') == [None]
+
+
+def __test_a_refused_first_arm_leaves_no_stand_record__(tmp_path, monkeypatch):
+    """A first arm the venue refused leaves no stand record behind."""
+    plugin = __test_helper_plugin(tmp_path, "refused-first-arm", [
+        __test_helper_position(seq=50), BybitAPIError("params error", ret_code=10001)])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    with pytest.raises(ExchangeOrderRejectedError):
+        __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+
+    assert plugin._failsafe_stop_records() == {}
+
+
+def __test_a_refused_arm_keeps_a_stand_record_that_closed_while_it_was_out__(
+        tmp_path, monkeypatch):
+    """A refused arm undoes only the interval it opened, never what was journalled meanwhile.
+
+    The landed stop's record is closed by the teardown of the position half
+    a second into the refused write's request: it stays closed there, and
+    the refused write's interval is gone. A fire an hour later is no
+    fail-safe's.
+    """
+
+    def position_gone_meanwhile(gone: _FailsafeFake, clock: list[int], base_ms: int) -> None:
+        clock[0] = base_ms + 300_500
+        gone._drop_trading_stop_layers(0)
+
+    plugin, base_ms = __test_helper_armed_then_rearming(
+        tmp_path, monkeypatch, "refused-arm-closed", during=position_gone_meanwhile)
+
+    record = plugin._failsafe_stop_records()['0:entry-1']
+    assert [item[:2] for item in record['intervals']] == [[base_ms, base_ms + 300_500]]
+    fire = __test_helper_fire('fs-refused-closed')
+    fire['execTime'] = str(base_ms + 3_600_000)
+    assert plugin._failsafe_stop_label_at(fire, 'sell') == (None, False)
+
+
+def __test_helper_frozen_clock_plugin(tmp_path, monkeypatch, name: str, responses: list):
+    """A fail-safe fake whose wall clock stands still: every write of it leaves in the same millisecond."""
+    base_ms = int(time.time() * 1000) - 900_000
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: base_ms / 1000)
+    plugin = __test_helper_plugin(tmp_path, name, responses)
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    return plugin, base_ms
+
+
+def __test_stand_intervals_of_one_millisecond_keep_their_own_times__(tmp_path, monkeypatch):
+    """Two intervals of the same levels whose writes left in the same millisecond keep apart.
+
+    The stop lands, the position is gone (the teardown closes the
+    interval) and the same stop is armed again and lands, all in one
+    millisecond: each interval keeps its own landing time.
+    """
+    plugin, base_ms = __test_helper_frozen_clock_plugin(tmp_path, monkeypatch, "same-ms", [
+        __test_helper_position(seq=50), {}])
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    plugin._drop_trading_stop_layers(0)
+    plugin.responses = [__test_helper_position(seq=51), {}]
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0, generation=2))
+
+    intervals = failsafe_module._stand_intervals(plugin._failsafe_stop_records()['0:entry-1'])
+    assert len(intervals) == 2
+    assert len({(item[0], item[2], item[3]) for item in intervals}) == 2
+    assert [item[6] for item in intervals] == [base_ms, base_ms]
+
+
+def __test_a_refused_arm_removes_only_the_interval_it_opened__(tmp_path, monkeypatch):
+    """A refused arm takes out its own interval only, not a pending one of the same levels and millisecond.
+
+    An arm of unknown outcome leaves a pending interval; the position is
+    gone (the teardown closes it); the same stop is armed again in the same
+    millisecond and refused: the earlier, closed pending interval stays.
+    """
+    plugin, base_ms = __test_helper_frozen_clock_plugin(tmp_path, monkeypatch, "refused-same-ms", [
+        __test_helper_position(seq=50), BybitConnectionError("HTTP 503")])
+    with pytest.raises(OrderDispositionUnknownError):
+        __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    plugin._drop_trading_stop_layers(0)
+    before = plugin._failsafe_stop_records()['0:entry-1']['intervals']
+    assert before == [[base_ms, base_ms, 90000.0, None, 'SL-1', False]]
+    plugin.responses = [__test_helper_position(seq=51),
+                        BybitAPIError("params error", ret_code=10001)]
+    with pytest.raises(ExchangeOrderRejectedError):
+        __test_helper_publish(plugin, __test_helper_snapshot(90000.0, generation=2))
+
+    assert plugin._failsafe_stop_records()['0:entry-1']['intervals'] == before
+
+
+def __test_stand_records_keep_the_six_field_intervals__(tmp_path, monkeypatch):
+    """The journalled stand intervals keep their six fields, so a reader of that form loses nothing.
+
+    The landing and leaving times live beside them in the record; this
+    version reads them back: a fire reaching into the arm's request is
+    ambiguous, one after its answer the fail-safe's.
+    """
+    plugin, base_ms = __test_helper_armed_and_cleared(
+        tmp_path, monkeypatch, "six-field", arm_rtt_ms=2_000, bound=None)
+
+    records = plugin._failsafe_stop_records()
+    assert records and all(len(item) == 6 for record in records.values()
+                           for item in record['intervals'])
+    labels = []
+    for exec_ms in (base_ms + VENUE_CLOCK_LEAD_MAX_MS + 500,
+                    base_ms + 2_000 + VENUE_CLOCK_LEAD_MAX_MS):
+        fire = __test_helper_fire(f"fs-six-{exec_ms}")
+        fire['execTime'] = str(exec_ms)
+        labels.append(plugin._failsafe_stop_label_at(fire, 'sell'))
+    assert labels == [(None, True), (('SL-1', 'Long'), False)]
 
 
 # === Suspended stops: every writer, every outcome ==========================
@@ -3139,3 +3581,418 @@ def __test_stop_fire_of_a_row_without_journalled_writes_beside_a_failsafe_stop__
     owned = verdict == 'owned'
     assert [event.pine_id for event in events] == (['N-X'] if owned else [])
     assert entered == ([] if owned else [True])
+
+
+def __test_late_refusal_of_a_gone_positions_write_leaves_the_new_positions_owner_levels__(
+        tmp_path):
+    """An exit's write of a position that went flat while it was out is refused after the next position's write.
+
+    The old write asked for a 93,000 stop; the position is gone, the next
+    one's exit writes 95,000. The old write's refusal arrives last: it
+    belongs to a position that no longer exists, and the new position's
+    owner layer keeps 95,000.
+    """
+    plugin = __test_helper_plugin(tmp_path, "refused-after-flat", [])
+    old = plugin._owner_trading_stop(0, plugin._market, (None, 93000.0, None), protects='buy',
+                                     row_coid=None)
+    plugin._drop_trading_stop_layers(0)
+    plugin._owner_trading_stop(0, plugin._market, (None, 95000.0, None), protects='buy',
+                               row_coid=None)
+
+    plugin._owner_trading_stop_refused(0, old)
+
+    assert plugin._owner_layer_levels(0) == (None, 95000.0, None)
+
+
+@pytest.mark.parametrize('refusal', [
+    BybitAPIError("TakeProfit set for Buy position should higher than base_price",
+                  ret_code=10001),
+    BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001),
+])
+def __test_late_refusal_of_a_gone_positions_write_leaves_the_new_positions_guard__(
+        tmp_path, refusal):
+    """A gone position's write refused while the next position's first write is out.
+
+    The old write asked for a 93,000 stop; the position went flat and the
+    guard forgot its key, then the next position's write of 95,000 left.
+    The old write's refusal arrives first: it answers a write of a position
+    that no longer exists, so the new write stays in flight, and once it
+    lands the guard holds and persists 95,000 for the new position.
+    """
+    plugin = __test_helper_plugin(tmp_path, "guard-refused-after-flat", [])
+    __test_helper_entry(plugin, 'entry-2')
+    key = trading_stop_key(0)
+    old_levels = trading_stop_levels(None, 93000.0, None)
+    new_levels = trading_stop_levels(None, 95000.0, None)
+    old = plugin._expect_protection(key, old_levels, row_coid=None, protects='buy')
+    plugin._forget_protection(key)
+    new = plugin._expect_protection(key, new_levels, row_coid='entry-2', protects='buy')
+
+    plugin._settle_trading_stop_write(key, old_levels, refusal, write=old)
+
+    assert plugin._protection_writes[key][0] == 1
+    plugin._settle_trading_stop_write(key, new_levels, None, write=new)
+    assert plugin._protection_writes[key][0] == 0
+    saved = (plugin.store_ctx.get_order('entry-2').extras or {})[POSITION_PROTECTION_LEVELS_EXTRA]
+    assert saved['key'] == key
+    assert dict(saved['writes'])[saved['confirmed']] == new_levels.as_list()
+    assert saved['unresolved'] == []
+
+
+@pytest.mark.parametrize('write', ['arm', 'clear'])
+def __test_late_zero_position_reject_of_a_gone_positions_failsafe_write_proves_nothing_bare__(
+        tmp_path, write):
+    """A fail-safe write of a gone position is refused as a zero position after the next one's write landed.
+
+    While the fail-safe write (arming the stop, or clearing it) is out, the
+    run sees the position go (a flat view: bare, the guard forgets the key)
+    and the next position's stop-loss write lands. The zero-position refusal
+    arrives last: it proves the old position gone, nothing of the trading
+    stop the venue holds now, so the position's write history still ends
+    with the landed write.
+    """
+    zero = BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001)
+    responses = ([__test_helper_position(), zero] if write == 'arm'
+                 else [__test_helper_position(), {}, __test_helper_position(sl='90000', seq=11),
+                       zero])
+    plugin = __test_helper_plugin(tmp_path, f"late-zero-failsafe-{write}", responses)
+    __test_helper_entry(plugin)
+    if write == 'clear':
+        __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+
+    def position_went_and_the_next_one_got_a_stop(_body: dict) -> None:
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        plugin._answer_trading_stop_write(
+            plugin._open_trading_stop_write(0, (False, True, False), ()))
+
+    plugin.during['/v5/position/trading-stop'] = position_went_and_the_next_one_got_a_stop
+    with pytest.raises(BybitError):
+        __test_helper_publish(plugin, __test_helper_snapshot(
+            90000.0 if write == 'arm' else None, generation=2))
+
+    newest = plugin._trading_stop_write_records()['0']['writes'][-1]
+    assert newest[3:6] == [False, True, False]
+
+
+# === Late answers of writes the position no longer holds ===================
+
+_ZERO_POSITION = "can not set tp/sl/ts for zero position"
+
+
+def __test_helper_late_answer(answer: str) -> Exception | dict:
+    """The answer a write gets after the position moved on: taken, "not modified", or refused."""
+    if answer == 'landed':
+        return {}
+    if answer == 'not_modified':
+        return BybitAPIError("not modified", ret_code=34040)
+    if answer == 'zero_position':
+        return BybitAPIError(_ZERO_POSITION, ret_code=10001)
+    return BybitAPIError("StopLoss set for Buy position should lower than base_price",
+                         ret_code=10001)
+
+
+def __test_helper_next_positions_exit_stop(plugin, idx: int, stop: float) -> None:
+    """The next position's exit write of ``stop`` lands while a fail-safe write is out.
+
+    Seeded the way an exit's writer records it: the plugin's own exit
+    writers wait for the fail-safe write, so only a write the lock does not
+    order (a re-drive racing the lock's release) gets here in practice.
+    """
+    key = trading_stop_key(idx)
+    owner = (None, stop, None)
+    update = plugin._owner_trading_stop(idx, plugin._market, owner, protects='buy',
+                                        row_coid='entry-next')
+    levels = trading_stop_levels(*update.merged)
+    write = plugin._expect_protection(key, levels, row_coid=update.row_coid, protects='buy')
+    assert plugin._settle_protection(key, levels, write=write)
+    plugin._trading_stop_landed(idx, update.merged, key, owner)
+
+
+def __test_helper_assert_next_positions_stop(plugin, idx: int, stop: float) -> None:
+    """The next position's layers and guard hold its exit's stop alone, nothing left in flight."""
+    key = trading_stop_key(idx)
+    layers = plugin._trading_stop_layers_map()[idx]
+    assert layers.owner == (None, stop, None)
+    assert layers.failsafes == {} and layers.clearing == {}
+    assert layers.landed is None or layers.landed[1] == stop
+    assert layers.owner_refused == {}
+    guarded = plugin._protection_guard()._entries[key].confirmed_levels()
+    assert guarded is not None and guarded.stop == stop
+    assert plugin._protection_write_ids == {}
+    assert plugin._protection_writes[key][0] == 0
+
+
+@pytest.mark.parametrize('answer', ['landed', 'not_modified', 'refused', 'zero_position'])
+def __test_late_answer_of_a_gone_positions_failsafe_write_keeps_the_next_positions_state__(
+        tmp_path, answer):
+    """A fail-safe move of a gone position is answered after the next position's exit stop landed.
+
+    The fail-safe stop at 90,000 moves to 88,000; while the write is out the
+    position goes (a flat view: bare, the guard forgets the key) and the next
+    position's exit sets 95,000. The old write's answer arrives last: taken
+    or "not modified", the venue took it on either position, so what the
+    position carries is not known; refused, the old components do not come
+    back into the next position's layers; a zero-position refusal does not
+    forget the next position's guard.
+    """
+    plugin = __test_helper_plugin(tmp_path, f"late-failsafe-{answer}", [
+        __test_helper_position(), {}, __test_helper_position(sl='90000', seq=11),
+        __test_helper_late_answer(answer)])
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin)
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+
+    def position_went_and_the_next_one_got_a_stop(_body: dict) -> None:
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        __test_helper_entry(plugin, 'entry-next', pine_id='Long2')
+        __test_helper_next_positions_exit_stop(plugin, 0, 95000.0)
+
+    plugin.during['/v5/position/trading-stop'] = position_went_and_the_next_one_got_a_stop
+    if answer in ('refused', 'zero_position'):
+        with pytest.raises(Exception):
+            __test_helper_publish(plugin, __test_helper_snapshot(88000.0, generation=2))
+    else:
+        __test_helper_publish(plugin, __test_helper_snapshot(88000.0, generation=2))
+
+    assert __test_helper_levels(plugin)[-1] == ('0', '88000', '0')
+    __test_helper_assert_next_positions_stop(plugin, 0, 95000.0)
+
+
+@pytest.mark.parametrize('answer', ['landed', 'not_modified', 'refused', 'zero_position'])
+def __test_late_answer_of_a_gone_positions_orphan_removal_keeps_the_next_positions_state__(
+        tmp_path, answer):
+    """The reconcile pass's removal of a gone position's orphan is answered after the next position's exit stop landed.
+
+    entry-2's fail-safe outlived its stop legs; the removal (the merge of
+    entry-1's 90,000 alone) is out when the position goes and the next
+    position's exit sets 95,000. The removal's answer arrives last: it
+    changes nothing of the next position's layers or guard, and the
+    removed component does not come back as clearing there.
+    """
+    plugin = __test_helper_two_parents(tmp_path, f"late-orphan-{answer}")
+    plugin.responses = [__test_helper_late_answer(answer)]
+
+    def position_went_and_the_next_one_got_a_stop(_body: dict) -> None:
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        __test_helper_entry(plugin, 'entry-next', pine_id='Long3')
+        __test_helper_next_positions_exit_stop(plugin, 0, 95000.0)
+
+    plugin.during['/v5/position/trading-stop'] = position_went_and_the_next_one_got_a_stop
+    asyncio.run(plugin._retire_orphan_failsafe_components(
+        plugin._market, [__test_helper_view(size='0.04')]))
+
+    assert __test_helper_levels(plugin)[-1] == ('0', '90000', '0')
+    __test_helper_assert_next_positions_stop(plugin, 0, 95000.0)
+
+
+async def __test_helper_hedge_amend(plugin, stop: float, coid: str) -> None:
+    await plugin.amend_bracket('BTCUSDT', '1', side='sell', tp_price=None, sl_price=stop,
+                                trail_offset=None, qty=0.02, coid=coid)
+
+
+@pytest.mark.parametrize('gone', [True, False], ids=['gone', 'same_position'])
+@pytest.mark.parametrize('answer', ['landed', 'not_modified', 'refused', 'zero_position'])
+def __test_late_answer_of_an_overtaken_leg_amend_keeps_the_later_stop__(
+        tmp_path, monkeypatch, answer, gone):
+    """A hedge leg's bracket write is answered after a later write of the leg landed.
+
+    The amend to 90,000 is out when the 95,000 amend of the leg lands, on
+    the next position once the first went flat (``gone``), or on the same
+    one. The old write's answer arrives last: what the leg carries stays the
+    later write's in the layers and the guard, a refusal neither puts the
+    old levels back nor stays noted, and a zero-position refusal does not
+    forget the guard of the leg the later write found.
+    """
+    plugin = __test_helper_plugin(tmp_path, f"late-amend-{answer}-{gone}",
+                                  mode=POSITION_MODE_HEDGE)
+    __test_helper_entry(plugin)
+    stops: list[str] = []
+
+    async def race() -> object:
+        landed = asyncio.Event()
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            assert endpoint == '/v5/position/trading-stop'
+            stops.append(str((body or {}).get('stopLoss')))
+            if len(stops) == 1:
+                await landed.wait()
+                answered = __test_helper_late_answer(answer)
+                if isinstance(answered, Exception):
+                    raise answered
+                return answered
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def first_amend() -> object:
+            try:
+                return await __test_helper_hedge_amend(plugin, 90000.0, 'sl-old')
+            except Exception as exc:  # noqa: BLE001 - the refusal is the answer under test
+                return exc
+
+        first = asyncio.create_task(first_amend())
+        while not stops:
+            await asyncio.sleep(0)
+        if gone:
+            plugin._venue_proved_bare(1)
+            plugin._forget_protection(trading_stop_key(1))
+        await __test_helper_hedge_amend(plugin, 95000.0, 'sl-new')
+        return await first
+
+    result = asyncio.run(race())
+    assert stops == ['90000', '95000']
+    assert (isinstance(result, Exception)) == (answer == 'refused' and not gone)
+    __test_helper_assert_next_positions_stop(plugin, 1, 95000.0)
+
+
+@pytest.mark.parametrize('answer', ['refused', 'expired_timestamp'])
+def __test_refusal_of_a_leg_amend_whose_leg_went_is_a_benign_no_op__(
+        tmp_path, monkeypatch, answer):
+    """A hedge leg's bracket write is refused after the run saw the leg go while it was out.
+
+    The write changed nothing, and the refusal proves nothing of the
+    position the venue holds on the leg now: like the zero-position refusal
+    of a vanished leg, it is a benign no-op, never a reject the emulator
+    answers with a defensive close of the exit's position. An expired
+    timestamp is not signed anew for the gone leg, and ends the same way.
+    """
+    refusal = (BybitAPIError("invalid request timestamp", ret_code=10002)
+               if answer == 'expired_timestamp' else __test_helper_late_answer('refused'))
+    plugin = __test_helper_plugin(tmp_path, f"gone-leg-amend-{answer}", [refusal, {}],
+                                  mode=POSITION_MODE_HEDGE)
+    __test_helper_entry(plugin)
+
+    def leg_went(_body: dict) -> None:
+        if len(plugin.calls) == 1:
+            plugin._venue_proved_bare(1)
+            plugin._forget_protection(trading_stop_key(1))
+
+    plugin.during['/v5/position/trading-stop'] = leg_went
+    asyncio.run(__test_helper_hedge_amend(plugin, 90000.0, 'sl-gone'))
+    assert [body['stopLoss'] for _endpoint, _params, body in plugin.calls] == ['90000']
+    # The refused write is taken out of the leg's history; the bare leg stays.
+    assert [write.fields for write in trading_stop_writes(
+        plugin._trading_stop_write_records().get('1'))] == [(False, False, False)]
+
+
+@pytest.mark.parametrize('order', ['later_lands_first', 'earlier_refused_first'])
+def __test_refusals_of_overtaken_leg_amends_are_not_kept__(tmp_path, monkeypatch, order):
+    """Refusals of leg amends a later amend took over leave nothing behind once no write is out.
+
+    Three times over, an amend is out when a later amend of the leg goes
+    out; the later one lands and the earlier one is refused, in either
+    order. Each refusal is put back only by a refusal of the later write,
+    which landed: once neither is out, the layers keep none of them, so a
+    position held for long does not accumulate them.
+    """
+    plugin = __test_helper_plugin(tmp_path, f"refusals-not-kept-{order}",
+                                  mode=POSITION_MODE_HEDGE)
+    __test_helper_entry(plugin)
+    refusal = BybitAPIError("StopLoss set for Buy position should lower than base_price",
+                            ret_code=10001)
+
+    async def pair(earlier: float, later: float) -> None:
+        later_out = asyncio.Event()
+        earlier_answered = asyncio.Event()
+        later_answered = asyncio.Event()
+        stops: list[str] = []
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            stops.append(str((body or {}).get('stopLoss')))
+            if len(stops) == 1:
+                await later_out.wait()
+                if order == 'later_lands_first':
+                    await later_answered.wait()
+                earlier_answered.set()
+                raise refusal
+            later_out.set()
+            if order == 'earlier_refused_first':
+                await earlier_answered.wait()
+                assert plugin._trading_stop_layers_map()[1].owner_refused
+            later_answered.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def earlier_amend() -> None:
+            with pytest.raises(Exception):
+                await __test_helper_hedge_amend(plugin, earlier, f'sl-{earlier:g}')
+
+        first = asyncio.create_task(earlier_amend())
+        while not stops:
+            await asyncio.sleep(0)
+        await __test_helper_hedge_amend(plugin, later, f'sl-{later:g}')
+        await first
+
+    for older, newer in ((90000.0, 91000.0), (92000.0, 93000.0), (94000.0, 95000.0)):
+        asyncio.run(pair(older, newer))
+        layers = plugin._trading_stop_layers_map()[1]
+        assert layers.owner == (None, newer, None)
+        assert layers.owner_refused == {}
+
+
+def __test_refusals_of_overtaken_leg_amends_are_not_kept_while_another_write_stays_out__(
+        tmp_path, monkeypatch):
+    """Refusals a landed later amend made unreachable go, though another write of the leg is out.
+
+    An amend of the leg stays out throughout. Three times over, an amend is
+    out when a later amend goes out; the later one lands, then the earlier
+    one is refused. A refusal is put back only by a refusal of a write that
+    took the leg over after it, along writes refused in turn; the later write
+    landed, so none of these refusals is ever put back, and the layers keep
+    none of them even while a write is still out.
+    """
+    plugin = __test_helper_plugin(tmp_path, "refusals-not-kept-overlap",
+                                  mode=POSITION_MODE_HEDGE)
+    __test_helper_entry(plugin)
+    refusal = BybitAPIError("StopLoss set for Buy position should lower than base_price",
+                            ret_code=10001)
+
+    async def run() -> None:
+        never = asyncio.Event()
+        stops: list[str] = []
+        pair_state: dict = {}
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            stop = str((body or {}).get('stopLoss'))
+            stops.append(stop)
+            if stop == '89000':
+                await never.wait()
+                return {}
+            if not pair_state.get('earlier_sent'):
+                pair_state['earlier_sent'] = True
+                await pair_state['later_answered'].wait()
+                raise refusal
+            pair_state['later_answered'].set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+        hanging = asyncio.create_task(__test_helper_hedge_amend(plugin, 89000.0, 'sl-89000'))
+        while not stops:
+            await asyncio.sleep(0)
+
+        async def earlier_amend(level: float) -> None:
+            with pytest.raises(Exception):
+                await __test_helper_hedge_amend(plugin, level, f'sl-{level:g}')
+
+        for older, newer in ((90000.0, 91000.0), (92000.0, 93000.0), (94000.0, 95000.0)):
+            pair_state.clear()
+            pair_state['later_answered'] = asyncio.Event()
+            sent = len(stops)
+            first = asyncio.create_task(earlier_amend(older))
+            while len(stops) == sent:
+                await asyncio.sleep(0)
+            await __test_helper_hedge_amend(plugin, newer, f'sl-{newer:g}')
+            await first
+            layers = plugin._trading_stop_layers_map()[1]
+            assert layers.owner == (None, newer, None)
+            assert layers.owner_refused == {}
+        hanging.cancel()
+        with contextlib.suppress(BaseException):
+            await hanging
+
+    asyncio.run(run())

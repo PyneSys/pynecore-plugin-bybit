@@ -51,7 +51,7 @@ from abc import ABC
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from decimal import Decimal
-from time import time as epoch_time
+from time import monotonic, time as epoch_time
 from typing import TYPE_CHECKING, NamedTuple
 
 from pynecore.core.broker.exceptions import BrokerManualInterventionError
@@ -113,8 +113,11 @@ from .helpers import (
     RECONCILE_CADENCE_S,
     VENUE_CLOCK_LEAD_MAX_MS,
     VENUE_CLOCK_TRAIL_MAX_MS,
+    VENUE_CLOCK_WIDE_BOUNDS,
     TradingStopWrite,
+    VenueClockBounds,
     trading_stop_writes,
+    venue_clock_bounds,
     bracket_lifetime_key,
     bracket_stood_since_ms,
     bracket_stood_until_ms,
@@ -271,12 +274,22 @@ def _stand_order(row: 'OrderRow') -> tuple[int, int]:
     return bracket_stood_since_ms(row), row.created_ts_ms
 
 
+#: How far past this process's start an instant an earlier process of the run
+#: recorded can lie (local clock): that process's clock led the venue's by
+#: less than :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS` (the
+#: venue refuses a request signed further ahead), it recorded the instant
+#: before this process started, and the venue's clock then led this
+#: process's by no more than :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`.
+_EARLIER_PROCESS_REACH_MS = VENUE_CLOCK_TRAIL_MAX_MS + VENUE_CLOCK_LEAD_MAX_MS
+
 #: The trading-stop field of a fired leg type, as the
 #: :data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT` writes list them.
 _LEG_FIELD = {LegType.TAKE_PROFIT: 0, LegType.STOP_LOSS: 1, LegType.TRAILING_STOP: 2}
 
 
-def _bracket_end(row: 'OrderRow', handover: dict | None) -> tuple[int, int | None] | None:
+def _bracket_end(
+        row: 'OrderRow', handover: dict | None, bounds: VenueClockBounds,
+) -> tuple[int, int | None] | None:
     """Until when the bracket of a released row can own a fire, on the venue clock.
 
     ``(released, possibly)``: the row's bracket stood until its release
@@ -284,8 +297,7 @@ def _bracket_end(row: 'OrderRow', handover: dict | None) -> tuple[int, int | Non
     row put back released keeps that end), and an execution up to
     ``possibly`` may have fired while the venue still carried it (``None``:
     no bound). The venue took the write that took the bracket off no later
-    than its local answer plus
-    :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`. A row a modify
+    than its local answer plus the lead bound of ``bounds``. A row a modify
     superseded was released right before its replacement's write left: while
     the handover (:data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`) is
     pending that write may still be taken, and once it is settled, its
@@ -301,8 +313,8 @@ def _bracket_end(row: 'OrderRow', handover: dict | None) -> tuple[int, int | Non
     if handover is not None and handover.get('replacement'):
         if _handover_pending(handover):
             return until, None
-        return until, int(handover['until_ms']) + VENUE_CLOCK_LEAD_MAX_MS
-    return until, until + VENUE_CLOCK_LEAD_MAX_MS
+        return until, int(handover['until_ms']) + bounds.lead_ms
+    return until, until + bounds.lead_ms
 
 
 class _BracketStand(NamedTuple):
@@ -371,8 +383,8 @@ class _Boundary(NamedTuple):
         declaration, the one taking the row's bracket off; ``None`` when the
         journal does not show it.
     :ivar answered: Whether that write was answered: the venue took it no
-        later than its answer plus
-        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`.
+        later than its answer plus the lead bound of the judgement
+        (:class:`~pynecore_bybit.helpers.VenueClockBounds`).
     :ivar declared: For :data:`_BOUNDARY_DECLARE`, whether the row's own
         levels declare the fired field past it.
     """
@@ -476,7 +488,7 @@ class _StopVerdict(NamedTuple):
 
 
 def _stop_reading(
-        rows: 'list[OrderRow]', field: int, exec_ms: int,
+        rows: 'list[OrderRow]', field: int, exec_ms: int, bounds: VenueClockBounds,
         handovers: dict[str, dict], histories: dict[int, list[TradingStopWrite]],
         legacy_answers: dict[str, int] | None = None,
 ) -> _StopReading:
@@ -493,10 +505,10 @@ def _stop_reading(
 
     ``execTime`` is a venue-clocked stamp and the rows' writing, their
     writes and their release are local instants: the venue clock trails the
-    local one by up to :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`
-    and leads it by up to :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`.
-    So an execution within those bounds of a boundary lies on either side
-    of it (:class:`_Boundary`):
+    local one by up to the trail bound of ``bounds`` and leads it by up to
+    its lead bound (:class:`~pynecore_bybit.helpers.VenueClockBounds`). So
+    an execution within those bounds of a boundary lies on either side of
+    it (:class:`_Boundary`):
 
     * a row's writing: from the writing minus the trail bound on (the row is
       written before its attach leaves, and the venue takes that no earlier);
@@ -518,6 +530,9 @@ def _stop_reading(
     (within the attach band) and not otherwise, uncertain when they may or
     when a released row's handover is pending.
 
+    :param bounds: The venue clock bounds of the judgement: the wide ones,
+        or those the core proved for the local moments ``exec_ms`` can stand
+        for (:meth:`~_EventStreamMixin._venue_clock_bounds`).
     :param histories: The journalled writes of every position, by
         ``positionIdx``.
     :param legacy_answers: By lifetime key, the latest time the venue answered
@@ -546,10 +561,10 @@ def _stop_reading(
         key = bracket_lifetime_key(row)
         since = bracket_stood_since_ms(row)
         handover = handovers.get(key) if row.closed_ts_ms is not None else None
-        end = None if row.closed_ts_ms is None else _bracket_end(row, handover)
+        end = None if row.closed_ts_ms is None else _bracket_end(row, handover, bounds)
         if row.closed_ts_ms is not None and end is None:
             continue
-        if exec_ms < since - VENUE_CLOCK_TRAIL_MAX_MS:
+        if exec_ms < since - bounds.trail_ms:
             continue
         if end is not None and end[1] is not None and exec_ms > end[1]:
             continue
@@ -585,19 +600,19 @@ def _stop_reading(
             fields, at_ms = held[key]
             sent_ms = min(at_ms, max(since, at_ms - BRACKET_ATTACH_ANSWER_MAX_MS))
             if fields[field] != declared:
-                if exec_ms > at_ms + VENUE_CLOCK_LEAD_MAX_MS:
+                if exec_ms > at_ms + bounds.lead_ms:
                     declared = fields[field]
-                elif exec_ms >= sent_ms - VENUE_CLOCK_TRAIL_MAX_MS:
+                elif exec_ms >= sent_ms - bounds.trail_ms:
                     changes.append(_Boundary(sent_ms, key, _BOUNDARY_DECLARE,
                                              _prior_write_id(at_ms), True, fields[field]))
         for write in writes:
             value = write.owner_fields(key)[field]
             if value == (changes[-1].declared if changes else declared):
                 continue
-            if exec_ms < write.sent_ms - VENUE_CLOCK_TRAIL_MAX_MS:
+            if exec_ms < write.sent_ms - bounds.trail_ms:
                 break
             if write.answered_ms is not None and \
-                    exec_ms > write.answered_ms + VENUE_CLOCK_LEAD_MAX_MS:
+                    exec_ms > write.answered_ms + bounds.lead_ms:
                 declared = value
                 changes = []
                 continue
@@ -609,7 +624,7 @@ def _stop_reading(
         known[key] = _RowReading(joined, released, declared, changes, attach)
     boundaries.sort(key=lambda boundary: (boundary.at_ms, boundary.key, boundary.kind))
     worlds = [_stop_world(considered, known, boundaries[:passed], boundaries[passed:], field,
-                          exec_ms, histories, own, legacy_answers)
+                          exec_ms, bounds, histories, own, legacy_answers)
               for passed in range(len(boundaries) + 1)]
     return _StopReading(
         worlds, any(boundary.kind == _BOUNDARY_JOIN for boundary in boundaries),
@@ -675,8 +690,8 @@ def _writing_may_have_declared(
 def _stop_world(
         rows: 'list[OrderRow]', known: dict[str, _RowReading],
         passed: list[_Boundary], ahead: list[_Boundary], field: int, exec_ms: int,
-        histories: dict[int, list[TradingStopWrite]], own: dict[str, list[TradingStopWrite]],
-        legacy_answers: dict[str, int],
+        bounds: VenueClockBounds, histories: dict[int, list[TradingStopWrite]],
+        own: dict[str, list[TradingStopWrite]], legacy_answers: dict[str, int],
 ) -> _StopWorld:
     """The reading of a fired stop with the boundaries ``passed`` behind the execution and those ``ahead`` not.
 
@@ -724,7 +739,7 @@ def _stop_world(
         hold = _position_hold(
             standing or [row for row in rows if _row_position_idx(row) == idx],
             [row for row in rows if _row_position_idx(row) == idx], histories.get(idx, []),
-            own, field, exec_ms, legacy_answers, taken, untaken)
+            own, field, exec_ms, bounds, legacy_answers, taken, untaken)
         if hold is None:
             continue
         possible = True
@@ -751,7 +766,8 @@ def _undated_reading(
     for idx in sorted({_row_position_idx(row) for row in live + pending}):
         standing = [row for row in live + pending if _row_position_idx(row) == idx]
         hold = _position_hold(standing, [row for row in rows if _row_position_idx(row) == idx],
-                              histories.get(idx, []), own, field, 0, legacy_answers)
+                              histories.get(idx, []), own, field, 0, VENUE_CLOCK_WIDE_BOUNDS,
+                              legacy_answers)
         if hold is None:
             continue
         certain = hold != _HOLD_AMBIGUOUS and not any(
@@ -857,12 +873,14 @@ def _row_position_idx(row: 'OrderRow') -> int:
 def _position_hold(
         standing: 'list[OrderRow]', rows: 'list[OrderRow]', history: list[TradingStopWrite],
         own: dict[str, list[TradingStopWrite]], field: int, exec_ms: int,
-        legacy_answers: dict[str, int], taken: frozenset[tuple[int, int]] = frozenset(),
+        bounds: VenueClockBounds, legacy_answers: dict[str, int],
+        taken: frozenset[tuple[int, int]] = frozenset(),
         untaken: frozenset[tuple[int, int]] = frozenset(),
 ) -> str | None:
     """How the run's trading stop of one position held the fired ``field`` at ``exec_ms``.
 
-    Judged by :func:`_field_stand` over the position's writes from the time
+    Judged by :func:`_field_stand` with the venue clock ``bounds`` over the
+    position's writes from the time
     the oldest ``standing`` row's bracket has stood since. What the history
     does not show counts as one write each: a row without a journalled
     write adds the write its bracket stood by (:func:`_legacy_write`). When
@@ -913,11 +931,11 @@ def _position_hold(
             _PRIOR_WRITE_ID, sent, prior.at_ms, prior.fields, sent,
             tuple(key for key, _ in prior.holders)))
     if exec_ms <= 0:
-        newest = _field_stand(writes, field, 2 ** 62)
+        newest = _field_stand(writes, field, 2 ** 62, bounds)
         if newest == _HOLD_SURE:
             return _HOLD_BANDED
         return _HOLD_AMBIGUOUS if any(write.fields[field] for write in writes) else None
-    return _field_stand(writes, field, exec_ms, taken, untaken)
+    return _field_stand(writes, field, exec_ms, bounds, taken, untaken)
 
 
 def _row_fields(row: 'OrderRow') -> tuple[bool, bool, bool]:
@@ -972,16 +990,16 @@ def _legacy_write_answers(rows: 'list[OrderRow]') -> dict[str, int]:
 
 
 def _field_stand(
-        writes: list[TradingStopWrite], field: int, exec_ms: int,
+        writes: list[TradingStopWrite], field: int, exec_ms: int, bounds: VenueClockBounds,
         taken: frozenset[tuple[int, int]] = frozenset(),
         untaken: frozenset[tuple[int, int]] = frozenset(),
 ) -> str | None:
     """What a position's writes left in ``field`` on the venue when a fire executed at ``exec_ms``.
 
     The venue may have taken the writes sent no later than ``exec_ms`` plus
-    :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`, and surely took
-    those answered no later than ``exec_ms`` minus
-    :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`. The position
+    the trail bound of ``bounds``, and surely took those answered no later
+    than ``exec_ms`` minus its lead bound
+    (:class:`~pynecore_bybit.helpers.VenueClockBounds`). The position
     then carried the newest write it surely took or one taken after that;
     with none surely taken, possibly still what stood before the first one.
 
@@ -1019,14 +1037,14 @@ def _field_stand(
                 write = write._replace(answered_ms=min(later))
         settled.append(write)
     writes = settled
-    window = [write for write in writes if write.sent_ms <= exec_ms + VENUE_CLOCK_TRAIL_MAX_MS]
+    window = [write for write in writes if write.sent_ms <= exec_ms + bounds.trail_ms]
     ids = [_prior_write_id(write.answered_ms or 0) if write.write_id == _PRIOR_WRITE_ID
            else (write.sent_ms, write.write_id) for write in window]
     if any(write not in ids for write in taken):
         return None
     surely = [position for position, write in enumerate(window)
               if write.answered_ms is not None
-              and write.answered_ms + VENUE_CLOCK_LEAD_MAX_MS <= exec_ms]
+              and write.answered_ms + bounds.lead_ms <= exec_ms]
     starts = [*surely[-1:], *(ids.index(write) for write in taken)]
     start = max(starts) if starts else None
     end = min((ids.index(write) for write in untaken if write in ids), default=len(window))
@@ -1043,6 +1061,25 @@ def _field_stand(
             return _HOLD_AMBIGUOUS
         return _HOLD_ALONE
     return _HOLD_SURE if start is not None else _HOLD_BANDED
+
+
+def _unproven_stop_replaced(
+        writes: 'list[TradingStopWrite]', start_ms: int, exec_ms: int, bounds: VenueClockBounds,
+) -> bool:
+    """Whether one of a position's ``writes`` replaced its stop of unproven origin by the fire.
+
+    One the venue answered that left late enough to be taken after the
+    share started at the venue time ``start_ms`` (its send minus the trail
+    bound of ``bounds`` no earlier than it) and was answered early enough
+    to be taken by the venue-clocked ``exec_ms`` (its answer plus the lead
+    bound). Narrower bounds keep every write the wider ones count.
+    """
+    return any(
+        write.answered_ms is not None
+        and write.sent_ms - bounds.trail_ms >= start_ms
+        and write.answered_ms + bounds.lead_ms <= exec_ms
+        for write in writes
+    )
 
 
 class _EventStreamMixin(_BybitBase, ABC):
@@ -1871,26 +1908,76 @@ class _EventStreamMixin(_BybitBase, ABC):
         what the rest book alike is the booking; otherwise ambiguous. The live
         attribution and the restart adoption both read a fire through here, so
         they agree on it.
+
+        The fire is read with the wide venue clock bounds first, and a
+        verdict they decide is the verdict. Only a fire they leave ambiguous
+        is read again with the bounds the core proved for it
+        (:meth:`_venue_clock_bounds`), the checks for something else carrying
+        the field and the fail-safe's label included, and that reading
+        decides it. Except when a wide reading had the run's writes possibly
+        carry the fired field, and with the proven bounds no reading has them
+        carry it while nothing else can have carried it either: by the
+        elimination above the fire would be impossible, and it stays
+        ambiguous. So the proven bounds only ever decide a fire the wide ones
+        leave open.
         """
         side_rows = [row for row in rows
                      if (row.side or '').lower() == exec_side and row.pine_entry_id is not None]
-        reading = _stop_reading(
-            side_rows, _LEG_FIELD[leg], exec_ms, self._bracket_handover_records(),
-            self._trading_stop_histories(), _legacy_write_answers(side_rows),
-        )
+        field = _LEG_FIELD[leg]
+        handovers = self._bracket_handover_records()
+        histories = self._trading_stop_histories()
+        legacy_answers = _legacy_write_answers(side_rows)
+        wide_reading = _stop_reading(side_rows, field, exec_ms, VENUE_CLOCK_WIDE_BOUNDS,
+                                     handovers, histories, legacy_answers)
+        wide = self._reading_verdict(entry, market, exec_side, leg, exec_ms, wide_reading,
+                                     VENUE_CLOCK_WIDE_BOUNDS)
+        if not wide.ambiguous:
+            return wide
+        bounds = self._venue_clock_bounds(exec_ms)
+        if bounds == VENUE_CLOCK_WIDE_BOUNDS:
+            return wide
+        reading = _stop_reading(side_rows, field, exec_ms, bounds, handovers, histories,
+                                legacy_answers)
+        if any(world.possible for world in wide_reading.worlds) \
+                and not any(world.possible for world in reading.worlds) \
+                and not self._others_may_stand(entry, exec_side, leg, exec_ms, bounds):
+            return wide
+        return self._reading_verdict(entry, market, exec_side, leg, exec_ms, reading, bounds)
+
+    def _others_may_stand(
+            self, entry: dict, exec_side: str, leg: LegType, exec_ms: int,
+            bounds: VenueClockBounds,
+    ) -> bool:
+        """Whether something beside the run's brackets may have carried the field a fired stop executed on.
+
+        A native fail-safe stop (:meth:`~_FailsafeMixin._failsafe_stop_may_stand`)
+        or a stop of unproven origin (:meth:`_unproven_stop_may_stand`), by
+        the venue clock ``bounds`` of the judgement.
+        """
+        return (self._failsafe_stop_may_stand(entry, exec_side, leg, bounds)
+                or self._unproven_stop_may_stand(self._closed_leg(exec_side), exec_ms,
+                                                 bounds != VENUE_CLOCK_WIDE_BOUNDS))
+
+    def _reading_verdict(
+            self, entry: dict, market: 'InstrumentInfo', exec_side: str, leg: LegType,
+            exec_ms: int, reading: '_StopReading', bounds: VenueClockBounds,
+    ) -> '_StopVerdict':
+        """What a fired trading stop books over the readings of one :func:`_stop_reading` (:meth:`_venue_stop_verdict`).
+
+        :param bounds: The venue clock bounds the reading was made with; the
+            checks for something else carrying the field use them too.
+        """
         others: list[bool] = []
 
         def others_may_stand() -> bool:
             if not others:
-                others.append(self._failsafe_stop_may_stand(entry, exec_side, leg)
-                              or self._unproven_stop_may_stand(self._closed_leg(exec_side),
-                                                               exec_ms))
+                others.append(self._others_may_stand(entry, exec_side, leg, exec_ms, bounds))
             return others[0]
 
         if reading.unwritten:
             return _StopVerdict([], True, [], None, 0.0, _VERDICT_BAND, '')
         verdicts = [self._world_verdict(entry, market, exec_side, leg, world.groups,
-                                        others_may_stand)
+                                        others_may_stand, bounds)
                     for world in reading.worlds]
         if all(verdict.booking == verdicts[0].booking for verdict in verdicts):
             return verdicts[0]
@@ -1904,6 +1991,7 @@ class _EventStreamMixin(_BybitBase, ABC):
     def _world_verdict(
             self, entry: dict, market: 'InstrumentInfo', exec_side: str, leg: LegType,
             groups: list[_BracketStand], others_may_stand: Callable[[], bool],
+            bounds: VenueClockBounds,
     ) -> '_StopVerdict':
         """What one reading of a fired trading stop books (:meth:`_venue_stop_verdict`).
 
@@ -1915,7 +2003,9 @@ class _EventStreamMixin(_BybitBase, ABC):
         (:meth:`~_FailsafeMixin._failsafe_stop_label_at`). A bracket held only
         within the attach band or around a write that changed the fired field
         holds the fire when nothing else can have carried the fired field
-        there (``others_may_stand``), else the reading is ambiguous.
+        there (``others_may_stand``), else the reading is ambiguous. The
+        fail-safe's label is read with the venue clock ``bounds`` of the
+        reading (:meth:`~_FailsafeMixin._failsafe_stop_label_within`).
         """
         exec_qty = float(entry.get('execQty') or 0.0)
         exec_price = float(entry.get('execPrice') or 0.0)
@@ -1924,8 +2014,13 @@ class _EventStreamMixin(_BybitBase, ABC):
         # stood on the position names the parent it protected. An exit's stop
         # field wins the merged trading stop, so the fire is the fail-safe's
         # only when no row of the position puts the fired field there.
-        failsafe, failsafe_ambiguous = (self._failsafe_stop_label_at(entry, exec_side)
-                                        if not candidates else (None, False))
+        if candidates:
+            failsafe, failsafe_ambiguous = None, False
+        elif bounds == VENUE_CLOCK_WIDE_BOUNDS:
+            failsafe, failsafe_ambiguous = self._failsafe_stop_label_at(entry, exec_side)
+        else:
+            failsafe, failsafe_ambiguous = self._failsafe_stop_label_within(
+                entry, exec_side, bounds)
         if not candidates and failsafe_ambiguous:
             return _StopVerdict([], True, [], None, 0.0, _VERDICT_FAILSAFE_BAND, '')
         if not candidates and failsafe is None:
@@ -2028,7 +2123,49 @@ class _EventStreamMixin(_BybitBase, ABC):
             histories[idx] = trading_stop_writes(record)
         return histories
 
-    def _unproven_stop_may_stand(self, idx: int, exec_ms: int) -> bool:
+    def _venue_clock_bounds(self, *venue_ms: int) -> VenueClockBounds:
+        """The venue clock bounds of a judgement placing the venue-clocked times ``venue_ms`` against local instants.
+
+        The attribution compares a venue time ``v`` (an ``execTime``) with
+        local instants ``t`` (a row's writing, a write's send or answer, a
+        release, a fail-safe stand's edge) through how far the venue clock
+        can trail and lead the local one. By the wide bounds the local
+        moment ``v`` stands for lies in ``[v - lead, v + trail]``
+        (:data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`,
+        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`). Only a
+        comparison with a ``t`` inside that span can come out differently
+        under narrower bounds: one further away the wide bounds decide
+        already, the same way, and a narrower bound decides at least what a
+        wider one does. A fail-safe stand is placed against that very span.
+        So the core's clock hook
+        (:attr:`~BrokerPlugin.venue_clock_bound_ms`)
+        is asked for the span of every time in ``venue_ms`` together: from
+        the earliest minus the lead bound to the latest plus the trail bound,
+        cut at now, as the hook proves no span reaching past now. The cut
+        drops nothing: every instant the judgement reads was recorded by now,
+        a bound derived from one (a legacy write's latest answer) stands for
+        an instant that was, and the fire was delivered after it executed. A
+        bound ``B`` the hook proves narrows both wide bounds to it
+        (:func:`~pynecore_bybit.helpers.venue_clock_bounds`).
+
+        The hook proves this process's clock only, and the journal does not
+        say which process recorded an instant: writes, rows and handovers
+        are scoped to the logical run. An instant an earlier process
+        recorded lies before this process's start plus
+        :data:`_EARLIER_PROCESS_REACH_MS`, so a span starting before that
+        keeps the wide bounds, without asking. So does a judgement without
+        the hook wired or without a readable venue time.
+        """
+        hook = self.venue_clock_bound_ms
+        if hook is None or not venue_ms or min(venue_ms) <= 0:
+            return VENUE_CLOCK_WIDE_BOUNDS
+        from_ms = min(venue_ms) - VENUE_CLOCK_LEAD_MAX_MS
+        to_ms = min(max(venue_ms) + VENUE_CLOCK_TRAIL_MAX_MS, int(epoch_time() * 1000))
+        if from_ms < self._process_started_ms + _EARLIER_PROCESS_REACH_MS or to_ms < from_ms:
+            return VENUE_CLOCK_WIDE_BOUNDS
+        return venue_clock_bounds(hook(from_ms, to_ms))
+
+    def _unproven_stop_may_stand(self, idx: int, exec_ms: int, proven: bool) -> bool:
         """Whether a stop of unproven origin may still have stood on position ``idx`` at ``exec_ms``.
 
         The position carried a stop the bot never set when the run's share
@@ -2037,25 +2174,30 @@ class _EventStreamMixin(_BybitBase, ABC):
         trading-stop write the venue took replaces the position's whole
         trading stop: once one of the run's journalled writes of the position
         (:data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`) left late
-        enough to be taken after the share started (its send minus
-        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS` no earlier
-        than that start) and was answered early enough for the venue to have
-        taken it by the venue-clocked ``exec_ms`` (its answer plus
-        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`), that stop is
-        gone. Without the share's start (a restart) or the execution's time
-        nothing proves it.
+        enough to be taken after the share started (its send minus the trail
+        bound no earlier than that start) and was answered early enough for
+        the venue to have taken it by the venue-clocked ``exec_ms`` (its
+        answer plus the lead bound), that stop is gone. Without the share's
+        start (a restart) or the execution's time nothing proves it. Both
+        venue times are placed against the writes' local instants
+        (:func:`_unproven_stop_replaced`): with the wide bounds, and in a
+        ``proven`` judgement (:meth:`_venue_stop_verdict`) a stop they leave
+        standing again with the bounds proven for the local moments either
+        time can stand for (:meth:`_venue_clock_bounds`).
         """
         if not self._trading_stop_origin_unproven(idx):
             return False
         start = self._share_start.get(idx)
         if start is None or exec_ms <= 0:
             return True
-        return not any(
-            write.answered_ms is not None
-            and write.sent_ms - VENUE_CLOCK_TRAIL_MAX_MS >= start[1]
-            and write.answered_ms + VENUE_CLOCK_LEAD_MAX_MS <= exec_ms
-            for write in self._trading_stop_histories().get(idx, ())
-        )
+        writes = self._trading_stop_histories().get(idx, [])
+        if _unproven_stop_replaced(writes, start[1], exec_ms, VENUE_CLOCK_WIDE_BOUNDS):
+            return False
+        if not proven:
+            return True
+        bounds = self._venue_clock_bounds(start[1], exec_ms)
+        return bounds == VENUE_CLOCK_WIDE_BOUNDS or not _unproven_stop_replaced(
+            writes, start[1], exec_ms, bounds)
 
     def _leg_share_proven(self, side: str, market: 'InstrumentInfo') -> bool:
         """Whether the journal share of the leg a reduce on ``side`` closes is proven.
@@ -2167,7 +2309,10 @@ class _EventStreamMixin(_BybitBase, ABC):
             for row in owners:
                 if row.side not in ('buy', 'sell') or row.closed_ts_ms is None:
                     continue
-                end = _bracket_end(row, handovers.get(bracket_lifetime_key(row)))
+                # The read window reaches every fire any process of the run
+                # may judge the row's: the wide bounds.
+                end = _bracket_end(row, handovers.get(bracket_lifetime_key(row)),
+                                   VENUE_CLOCK_WIDE_BOUNDS)
                 if end is not None and (end[1] is None or end[1] >= held_since):
                     starts.append(max(bracket_stood_since_ms(row), held_since))
         starts.extend(
@@ -3309,6 +3454,7 @@ class _EventStreamMixin(_BybitBase, ABC):
         await self._settle_cancelled_entries(market, events)
         rows: list[dict] | None
         read_started_at = epoch_time()
+        read_started_mono = monotonic()
         try:
             rows = await self._fetch_position_rows(market)
         except Exception as exc:  # noqa: BLE001 - the reconcile pass must not kill the stream
@@ -3321,7 +3467,8 @@ class _EventStreamMixin(_BybitBase, ABC):
             self._ingest_position_sizes(rows)
             self._close_entry_rows_when_flat(market)
             self._observe_position_rows(rows, market,
-                                        read_started_at=read_started_at)
+                                        read_started_at=read_started_at,
+                                        read_started_mono=read_started_mono)
             self._feed_native_failsafe_observations(rows, market,
                                                     read_started_at=read_started_at)
             await self._retire_orphan_failsafe_components(market, rows)

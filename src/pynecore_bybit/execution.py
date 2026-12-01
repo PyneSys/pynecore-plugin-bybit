@@ -73,7 +73,8 @@ import asyncio
 import logging
 import sqlite3
 from abc import ABC
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from decimal import ROUND_UP, Decimal, InvalidOperation
 from time import time as epoch_time
 from typing import TYPE_CHECKING
@@ -110,11 +111,13 @@ from pynecore.core.broker.protection_guard import (
     ProtectionLevels,
 )
 from pynecore.core.broker.store_helpers import (
+    BRACKET_OWN_STATE_ACTIVE,
     BRACKET_OWN_STATE_RELEASED,
     ENTRY_KIND_POSITION,
     ENTRY_KIND_WORKING,
     EXTRAS_KEY_BRACKET_OWN_LEG_ID,
     EXTRAS_KEY_BRACKET_OWN_SL,
+    EXTRAS_KEY_BRACKET_OWN_STATE,
     EXTRAS_KEY_BRACKET_OWN_TP,
     EXTRAS_KEY_BRACKET_OWN_TRAIL_OFFSET,
     EXTRAS_KEY_REJECTED_ON_ABSENCE,
@@ -135,6 +138,9 @@ from .exceptions import (
     AMBIGUOUS_DISPOSITION_CODES,
     BybitAPIError,
     BybitError,
+    BybitGonePositionWriteError,
+    BybitOvertakenTradingStopRefusalError,
+    BybitTradingStopWriteUnknownError,
     DUPLICATE_COID_CODES,
     ORDER_NOT_FOUND_CODES,
     is_benign_trading_stop_reject,
@@ -160,6 +166,7 @@ from .helpers import (
     TRIGGER_DIRECTION_FALL,
     TRIGGER_DIRECTION_RISE,
     VENUE_CLOCK_LEAD_MAX_MS,
+    VENUE_CLOCK_TRAIL_MAX_MS,
     TradingStopPrior,
     TradingStopWrite,
     base_to_contracts,
@@ -181,12 +188,13 @@ from .helpers import (
 )
 from .models import InstrumentInfo
 from .positions import HEDGE_IDX_BUY, HEDGE_IDX_SELL, POSITION_MODE_HEDGE
+from .rest import timestamp_retry_while
 from .state import _cum_exec_qty, _ended_cum_exec_qty
 
 if TYPE_CHECKING:
     from pynecore.core.broker.storage import OrderRow
 
-    from .failsafe import Triple
+    from .failsafe import OwnerWrite, Triple
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +263,9 @@ def _writes_still_needed(
     :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS` before the
     execution) or one sent after it: the writes before the newest one surely
     taken by the start of that reach stood on no execution inside it. Every
-    later write stays, answered or not.
+    later write stays, answered or not. The lead bound is the wide one, never
+    one the core proved for this process: the journal outlives the process,
+    and a later process judges what this one kept with the wide bounds.
     """
     reach = now_ms - _HANDOVER_RECORD_RETENTION_MS
     surely = [position for position, write in enumerate(writes)
@@ -1606,6 +1616,20 @@ class _ExecutionMixin(_BybitBase, ABC):
         the position carries the stop that stood before until then. A write
         that never took effect is taken out again.
 
+        An answer can come after the run saw the position go, or after a later
+        exit write took the position's trading stop over: the venue may hold
+        the next position or the later write's stop by then. A write taken
+        then is answered in the history, but settles none of the handovers; a
+        write of unknown outcome is neither read back nor sent again, and
+        raises no reject: what the later write or the next position carries
+        decides, and the attach returns with its outcome unknown. A refusal of
+        a write whose row a later attach under another dispatch id took over
+        puts nothing back while that attach is out: refused too, it puts its
+        own rows back first and then these; landed or of unknown outcome, the
+        rows stay as it left them. A gone position's refusal leaves the row
+        live when a later attach of the same row is out or landed: that
+        attach's row it is now.
+
         :param supersedes: Active ownership rows of the trading stop this
             attach replaces under another dispatch id than its own (a modify
             re-attaches its own row in place, which is not among them). They
@@ -1672,6 +1696,7 @@ class _ExecutionMixin(_BybitBase, ABC):
             int(_NETTING_LEG_ID), (tp_price is not None, sl_price is not None,
                                    trail_distance is not None),
             () if own_row is None else (own_row,), prior)
+        attempt = self._open_netting_attach(own_coid)
 
         def attach_reject(
                 msg: str, *, moot: bool, level_crossed: bool = False,
@@ -1689,32 +1714,85 @@ class _ExecutionMixin(_BybitBase, ABC):
                 level_crossed=level_crossed,
             )
 
+        def put_back(peer_landed: bool) -> None:
+            deferred = self._netting_deferred_put_backs.pop(own_coid, [])
+            # A later write of the row the venue answered stands: its rows
+            # stay as it left them.
+            if self._later_trading_stop_write_landed(attach, own_row):
+                return
+            handover = (self._bracket_handover_records().get(bracket_lifetime_key(own_row))
+                        if own_row is not None else None)
+            if handover is not None and handover.get('replacement') != own_coid:
+                # A later attach under another dispatch id took the row over:
+                # what stands is its write. Refused, it puts its rows back
+                # first, then these; landed or of unknown outcome, it leaves
+                # them as it left them.
+                receiver = (self._netting_put_back_receiver(str(handover.get('replacement')))
+                            if handover.get('until_ms') is None else None)
+                if receiver is not None:
+                    self._netting_deferred_put_backs.setdefault(receiver, []).extend(
+                        [lambda: put_back(peer_landed), *deferred])
+                return
+            self._restore_netting_ownership(own_coid, prior_owner,
+                                            keep_guard_record=peer_landed)
+            for superseded_row, until_ms in self._restore_bracket_handovers(
+                    superseded, own_coid):
+                self._restore_netting_ownership(
+                    superseded_row.client_order_id, superseded_row)
+                if until_ms is not None:
+                    self._release_netting_ownership(
+                        superseded_row.client_order_id, stood_until_ms=until_ms)
+            for earlier in deferred:
+                earlier()
+
+        def end_attach(refused: bool) -> None:
+            # An identical re-drive of the row still out may land, and one
+            # that left later and may have landed stands: the rows are put
+            # back once the attaches of the row settle, if at all.
+            rollback = self._end_netting_attach(
+                own_coid, attempt, put_back if refused else None)
+            if rollback is not None and self.store_ctx is not None:
+                with self._journal_transaction():
+                    rollback()
+
+        refusal_ended = False
+
         def restore_ownership() -> None:
+            nonlocal refusal_ended
+            refusal_ended = True
             if self.store_ctx is None:
                 return
-            with self._journal_transaction():
-                self._restore_netting_ownership(own_coid, prior_owner)
-                for superseded_row in superseded:
-                    self._restore_netting_ownership(
-                        superseded_row.client_order_id, superseded_row)
-                self._restore_bracket_handovers(superseded)
+            end_attach(True)
             self._drop_trading_stop_write(attach)
 
-        def release_ownership_on_flat() -> None:
+        def release_ownership_on_flat(proved_bare: bool) -> None:
             if self.store_ctx is None:
                 return
+            # The attaches whose rows this one took over end with the
+            # position: none of their stops stands on it either.
+            self._netting_deferred_put_backs.pop(own_coid, None)
+            # A position gone while the write was out may be followed by the
+            # next one, on which a later attach of the same row may stand.
+            reused = not proved_bare and (
+                bool(self._netting_attaches_out.get(own_coid, set()) - {attempt})
+                or self._netting_attach_landed.get(own_coid, 0) > attempt)
             with self._journal_transaction():
                 restore_ownership()
-                for coid in (own_coid, *(row.client_order_id for row in superseded)):
+                for coid in ((() if reused else (own_coid,))
+                             + tuple(row.client_order_id for row in superseded)):
                     row = self.store_ctx.get_order(coid)
                     if row is not None and row.closed_ts_ms is None:
                         self._release_netting_ownership(coid)
-            # A flat position carries no trading stop.
-            self._venue_proved_bare(int(_NETTING_LEG_ID))
+            if proved_bare:
+                # A flat position carries no trading stop.
+                self._venue_proved_bare(int(_NETTING_LEG_ID))
 
         protects = 'buy' if intent.side == 'sell' else 'sell'
+        # Whether the venue took the write on the position the run holds;
+        # ``None`` once a later write or the next position decides.
+        current: bool | None = True
         try:
-            await self._post_trading_stop(
+            current = await self._post_trading_stop(
                 market, tp_price=tp_price, sl_price=sl_price,
                 trail_distance=trail_distance, row_coid=own_coid,
                 protects=protects,
@@ -1722,6 +1800,33 @@ class _ExecutionMixin(_BybitBase, ABC):
         except VenueWritesQuarantinedError:
             restore_ownership()
             raise
+        except BybitGonePositionWriteError as e:
+            # The position went while the write was out, as below, but the
+            # venue may hold the next position by now: nothing of its trading
+            # stop is proven.
+            release_ownership_on_flat(False)
+            raise attach_reject("found the position already flat", moot=True) from e
+        except BybitTradingStopWriteUnknownError as e:
+            current = None if e.superseded else await self._resolve_ambiguous_trading_stop(
+                market, tp_price=tp_price, sl_price=sl_price,
+                trail_distance=trail_distance, row_coid=own_coid,
+                protects=protects, owner_write=e.owner_write)
+            if current is False:
+                # Undecided after readback + one retry. The attach may
+                # have landed, so the ownership row stays ACTIVE; the
+                # defensive flatten below resolves the exposure and a
+                # landed attach becomes moot on the flat position.
+                raise attach_reject(
+                    f"stayed unresolved after a server-side failure (retCode={e.ret_code})"
+                    if e.ret_code is not None
+                    else f"stayed unresolved after a transport failure: {e}",
+                    moot=False) from e
+        except BybitOvertakenTradingStopRefusalError:
+            # The write changed nothing, and the later exit write that took
+            # the trading stop over decides whether the position is
+            # protected: no defensive close.
+            restore_ownership()
+            current = None
         except BybitAPIError as e:
             if e.ret_code == 34040:
                 # "Not modified": the values are already attached — an
@@ -1734,41 +1839,38 @@ class _ExecutionMixin(_BybitBase, ABC):
                 # write never took effect: the stop the venue carried until
                 # the position vanished is the one the ownership held before
                 # the attach, so that ownership is put back and released now.
-                release_ownership_on_flat()
+                release_ownership_on_flat(True)
                 raise attach_reject(
                     "found the position already flat", moot=True) from e
-            elif e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
-                if not await self._resolve_ambiguous_trading_stop(
-                        market, tp_price=tp_price, sl_price=sl_price,
-                        trail_distance=trail_distance, row_coid=own_coid,
-                        protects=protects):
-                    # Undecided after readback + one retry. The attach may
-                    # have landed, so the ownership row stays ACTIVE; the
-                    # defensive flatten below resolves the exposure and a
-                    # landed attach becomes moot on the flat position.
-                    raise attach_reject(
-                        f"stayed unresolved after a server-side failure "
-                        f"(retCode={e.ret_code})", moot=False) from e
             else:
                 restore_ownership()
                 raise attach_reject(
                     f"rejected: {e}", moot=False,
                     level_crossed=is_trading_stop_level_crossed_reject(e),
                 ) from e
-        except BybitError as e:
-            if not await self._resolve_ambiguous_trading_stop(
-                    market, tp_price=tp_price, sl_price=sl_price,
-                    trail_distance=trail_distance, row_coid=own_coid,
-                    protects=protects):
-                raise attach_reject(
-                    f"stayed unresolved after a transport failure: {e}",
-                    moot=False) from e
-        # The venue carries this write: no stop of other owner levels stands,
-        # and none this row took over.
-        self._settle_bracket_handovers_logged(
-            int(_NETTING_LEG_ID), owner_levels, replacement_coid=own_coid)
-        self._answer_trading_stop_write(attach)
-        if self.store_ctx is not None:
+        finally:
+            # Landed or of unknown outcome unless a refusal ended it already.
+            end_attach(False)
+            if not refusal_ended:
+                # Landed, of unknown outcome, or cut short (cancelled): the
+                # attaches whose rows this one took over put nothing back. A
+                # refusal's put-back takes them over itself.
+                self._netting_deferred_put_backs.pop(own_coid, None)
+        if current is None:
+            logger.warning(
+                "Bybit trading-stop attach of exit %r ended refused or of unknown outcome after "
+                "a later write of the position took its trading stop over, or the position "
+                "went: that write and the position the venue holds decide what stands",
+                intent.pine_id,
+            )
+        else:
+            if current:
+                # The venue carries this write: no stop of other owner levels
+                # stands, and none this row took over.
+                self._settle_bracket_handovers_logged(
+                    int(_NETTING_LEG_ID), owner_levels, replacement_coid=own_coid)
+            self._answer_trading_stop_write(attach)
+        if current is not None and self.store_ctx is not None:
             self.store_ctx.log_event(
                 'trading_stop_attached', client_order_id=own_coid,
                 intent_key=intent.intent_key,
@@ -1842,7 +1944,8 @@ class _ExecutionMixin(_BybitBase, ABC):
             tp_price: Decimal | None, sl_price: Decimal | None,
             trail_distance: Decimal | None,
             row_coid: str | None, protects: str | None = None,
-    ) -> None:
+            resend_of: int | None = None,
+    ) -> bool:
         """Write the one-way position's trading-stop attributes verbatim.
 
         Full-replacement semantics: every field is sent on every call and
@@ -1853,7 +1956,30 @@ class _ExecutionMixin(_BybitBase, ABC):
 
         The write is recorded with the protection guard around the request
         (:meth:`_settle_trading_stop_write`), so its own echo is never judged
-        as an external edit.
+        as an external edit. A zero-position refusal proves the position bare
+        (:meth:`_venue_proved_bare`).
+
+        The run may see the position go while the write is out: the venue
+        may hold the next position by the answer, whose state the answer
+        says nothing of. Any refusal then raises
+        :class:`~pynecore_bybit.exceptions.BybitGonePositionWriteError` and
+        proves nothing; a write the venue took leaves what the position
+        carries unknown (:meth:`~_FailsafeMixin._trading_stop_outcome_unknown`)
+        instead of landed, and a refusal leaves the owner layer to the next
+        position's writes. A later exit write of the position may take its
+        trading stop over while the write is out
+        (:meth:`~_FailsafeMixin._owner_write_holds`): the venue may then apply
+        the two in either order, so a write it took, or found "not modified",
+        leaves what the position carries unknown as well, a zero-position
+        refusal raises :class:`~pynecore_bybit.exceptions.BybitGonePositionWriteError`
+        without proving anything of the position the later write found, and
+        any other refusal raises
+        :class:`~pynecore_bybit.exceptions.BybitOvertakenTradingStopRefusalError`:
+        the later write decides whether the position is protected. A
+        server-side or transport failure raises
+        :class:`~pynecore_bybit.exceptions.BybitTradingStopWriteUnknownError`,
+        which tells whether the write still decides what the position
+        carries.
 
         The position's trading stop also carries the native fail-safe stop of
         a parent whose partial bracket protects the same position: the write
@@ -1868,6 +1994,14 @@ class _ExecutionMixin(_BybitBase, ABC):
         :param row_coid: The ownership row the levels persist on.
         :param protects: The position side the stop protects (``None`` on
             a clear).
+        :param resend_of: For a resend of an exit write of unknown outcome,
+            that write's id (:attr:`~OwnerWrite.write`):
+            nothing is sent once it no longer holds the owner layer after the
+            wait for a fail-safe write.
+        :return: Whether the venue took the write and it still decides what
+            the position carries; ``False`` when the run saw that position go
+            while the write was out, a later exit write took the trading stop
+            over (a "not modified" answer included), or a resend was dropped.
         """
         idx = int(_NETTING_LEG_ID)
         key = trading_stop_key(idx)
@@ -1880,6 +2014,10 @@ class _ExecutionMixin(_BybitBase, ABC):
             return format_decimal(level) if level is not None else None
 
         await self._await_failsafe_writes(idx)
+        if resend_of is not None and not self._owner_write_holds(idx, resend_of):
+            # A later exit write took the trading stop over, or the position
+            # went, while the resend waited: it would send obsolete levels.
+            return False
         update = self._owner_trading_stop(idx, market, owner, protects=protects,
                                           row_coid=row_coid)
         merged = update.merged
@@ -1889,35 +2027,87 @@ class _ExecutionMixin(_BybitBase, ABC):
         body = self._trading_stop_body(
             market, idx, merged, owner=owner,
             owner_wire=(wire(tp_price), wire(sl_price), wire(trail_distance)))
+        refused = False
         try:
-            await self._call('/v5/position/trading-stop', method='post', body=body, auth=True)
+            # Signed anew after an expired timestamp only while no later exit
+            # write took the trading stop over.
+            with timestamp_retry_while(lambda: self._owner_write_holds(idx, update.write)):
+                await self._call('/v5/position/trading-stop', method='post', body=body,
+                                 auth=True)
         except BybitAPIError as e:
-            self._settle_trading_stop_write(key, levels, e, write=write)
-            if e.ret_code == 34040:
-                self._trading_stop_landed(idx, merged, key, owner)
-            elif e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
+            # Read before the settlement: a zero-position refusal of the
+            # position forgets its layers.
+            holds = self._owner_write_holds(idx, update.write)
+            settled = self._settle_trading_stop_write(key, levels, e, write=write,
+                                                      decides=holds)
+            if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 self._trading_stop_outcome_unknown(idx)
+                raise self._trading_stop_write_unknown(e, idx, update, ret_code=e.ret_code) from e
+            if e.ret_code == 34040:
+                if not settled:
+                    raise BybitGonePositionWriteError(
+                        str(e), ret_code=e.ret_code, status_code=e.status_code) from e
+                self._trading_stop_taken(idx, merged, key, owner, holds)
+                if not holds:
+                    # Taken before or after the later write: that write decides.
+                    return False
             elif is_trading_stop_zero_position_reject(e):
+                if not (settled and holds):
+                    # The position the venue holds by now may have opened
+                    # after the refusal: nothing of its trading stop is proven.
+                    if settled:
+                        self._trading_stop_outcome_unknown(idx)
+                    raise BybitGonePositionWriteError(
+                        str(e), ret_code=e.ret_code, status_code=e.status_code) from e
                 # A flat position carries no trading stop, a handed-over one neither.
                 self._venue_proved_bare(idx)
+            elif not settled:
+                raise BybitGonePositionWriteError(
+                    str(e), ret_code=e.ret_code, status_code=e.status_code) from e
             else:
+                refused = True
                 self._owner_trading_stop_refused(idx, update)
+                if not holds:
+                    raise BybitOvertakenTradingStopRefusalError(
+                        str(e), ret_code=e.ret_code, status_code=e.status_code) from e
             raise
         except VenueWritesQuarantinedError:
+            refused = True
             self._settle_protection(key, None, write=write)
             self._owner_trading_stop_refused(idx, update)
             raise
-        except BaseException:
+        except BaseException as e:
             self._settle_protection(key, None, write=write)
             self._trading_stop_outcome_unknown(idx)
+            if isinstance(e, BybitError):
+                raise self._trading_stop_write_unknown(e, idx, update) from e
             raise
-        self._settle_trading_stop_write(key, levels, None, write=write)
-        self._trading_stop_landed(idx, merged, key, owner)
+        finally:
+            if not refused:
+                self._owner_write_ended(idx, update.write)
+        holds = self._owner_write_holds(idx, update.write)
+        current = self._settle_trading_stop_write(key, levels, None, write=write) and holds
+        self._trading_stop_taken(idx, merged, key, owner, current)
+        return current
+
+    def _trading_stop_write_unknown(
+            self, error: BybitError, idx: int, update: 'OwnerWrite', *,
+            ret_code: int | None = None,
+    ) -> BybitTradingStopWriteUnknownError:
+        """The error :meth:`_post_trading_stop` raises for a write of unknown outcome.
+
+        Built once the guard settled the write: the write is superseded when
+        it no longer holds the owner layer of position ``idx``
+        (:meth:`~_FailsafeMixin._owner_write_holds`).
+        """
+        return BybitTradingStopWriteUnknownError(
+            str(error), owner_write=update.write,
+            superseded=not self._owner_write_holds(idx, update.write), ret_code=ret_code)
 
     def _settle_trading_stop_write(
             self, key: str, levels: ProtectionLevels,
-            error: BybitAPIError | None, *, write: int,
-    ) -> None:
+            error: BybitAPIError | None, *, write: int, decides: bool = True,
+    ) -> bool:
         """Settle one trading-stop write with the protection guard.
 
         A success or a "not modified" reject means the venue carries
@@ -1928,40 +2118,67 @@ class _ExecutionMixin(_BybitBase, ABC):
         run holds it (:meth:`~_FailsafeMixin._trading_stop_landed`).
 
         :param write: The id :meth:`_expect_protection` returned for the write.
+        :param decides: Whether the write still holds the owner layer
+            (:meth:`~_FailsafeMixin._owner_write_holds`): a zero-position
+            refusal of a write a later one took over says nothing of the
+            position that write found, which stays guarded.
+        :return: Whether the write still belonged to the guarded position;
+            ``False`` for a write of a position the run saw go while it was
+            out (:meth:`_settle_protection`).
         """
         if error is None or error.ret_code == 34040:
-            self._settle_protection(key, levels, write=write)
-            return
+            return self._settle_protection(key, levels, write=write)
         if error.ret_code in AMBIGUOUS_DISPOSITION_CODES:
-            self._settle_protection(key, None, write=write)
-        else:
-            self._settle_protection(key, None, rejected=levels, write=write)
-        if is_trading_stop_zero_position_reject(error):
+            return self._settle_protection(key, None, write=write)
+        current = self._settle_protection(key, None, rejected=levels, write=write)
+        if current and decides and is_trading_stop_zero_position_reject(error):
+            # A write of a position gone since says nothing of the next one's.
             self._forget_protection(key)
+        return current
 
     async def _resolve_ambiguous_trading_stop(
             self, market: InstrumentInfo, *,
             tp_price: Decimal | None, sl_price: Decimal | None,
             trail_distance: Decimal | None,
-            row_coid: str | None, protects: str | None,
-    ) -> bool:
+            row_coid: str | None, protects: str | None, owner_write: int,
+    ) -> bool | None:
         """Resolve an ambiguous trading-stop write: readback, retry, readback.
 
         ``True`` when the position's attributes verifiably show the
         intended values (the write landed, or the bounded retry landed
         it); ``False`` when the outcome stays unknown — the caller
         escalates to the defensive flatten.
+
+        The write resolves only while it still decides what the position
+        carries (:meth:`~_FailsafeMixin._owner_write_holds`), checked again
+        after every venue read and before the resend leaves, and the resend's
+        own write after the final read: once a later exit write took the
+        owner layer over, or the position went, a resend would replace the
+        stop the venue holds now with obsolete levels, and a defensive
+        flatten would close a position the later write protects.
+
+        :param owner_write: The id of the ambiguous exit write
+            (:attr:`~BybitTradingStopWriteUnknownError.owner_write`).
+        :return: As above; ``None`` when the write no longer decides what the
+            position carries, its outcome left unknown.
         """
-        if await self._trading_stop_attached(
-                market, tp_price=tp_price, sl_price=sl_price,
-                trail_distance=trail_distance):
+        idx = int(_NETTING_LEG_ID)
+        attached = await self._trading_stop_attached(
+            market, tp_price=tp_price, sl_price=sl_price, trail_distance=trail_distance)
+        if not self._owner_write_holds(idx, owner_write):
+            return None
+        if attached:
             return True
         try:
-            await self._post_trading_stop(
-                market, tp_price=tp_price, sl_price=sl_price,
-                trail_distance=trail_distance, row_coid=row_coid,
-                protects=protects,
-            )
+            if not await self._post_trading_stop(
+                    market, tp_price=tp_price, sl_price=sl_price,
+                    trail_distance=trail_distance, row_coid=row_coid,
+                    protects=protects, resend_of=owner_write):
+                return None
+        except (BybitGonePositionWriteError, BybitOvertakenTradingStopRefusalError):
+            return None
+        except BybitTradingStopWriteUnknownError as e:
+            return None if e.superseded else False
         except BybitAPIError as e:
             if e.ret_code != 34040:
                 return False
@@ -1970,9 +2187,14 @@ class _ExecutionMixin(_BybitBase, ABC):
             # unknown: report it unresolved, never as a request that did
             # not leave the client.
             return False
-        return await self._trading_stop_attached(
+        # The retry the venue took holds the owner layer until the next await.
+        retry = self._owner_layer_write(idx)
+        attached = await self._trading_stop_attached(
             market, tp_price=tp_price, sl_price=sl_price,
             trail_distance=trail_distance)
+        if not self._owner_write_holds(idx, retry):
+            return None
+        return attached
 
     async def _trading_stop_attached(
             self, market: InstrumentInfo, *,
@@ -2033,16 +2255,24 @@ class _ExecutionMixin(_BybitBase, ABC):
         except InvalidOperation:
             return False
 
-    def _release_netting_ownership(self, own_coid: str) -> None:
-        """Release + close one netting bracket-ownership row (no-op storeless)."""
+    def _release_netting_ownership(self, own_coid: str, *,
+                                   stood_until_ms: int | None = None) -> None:
+        """Release + close one netting bracket-ownership row (no-op storeless).
+
+        :param stood_until_ms: When the venue stopped carrying its bracket
+            (:data:`~pynecore_bybit.helpers.BRACKET_OWN_STOOD_UNTIL_EXTRA`),
+            if earlier than the release.
+        """
         if self.store_ctx is not None:
             update_bracket_ownership_state(
                 self.store_ctx, coid=own_coid,
                 new_state=BRACKET_OWN_STATE_RELEASED, close_row=True,
+                extras_patch=(None if stood_until_ms is None
+                              else {BRACKET_OWN_STOOD_UNTIL_EXTRA: stood_until_ms}),
             )
 
     def _restore_netting_ownership(
-            self, coid: str, snapshot: 'OrderRow | None',
+            self, coid: str, snapshot: 'OrderRow | None', *, keep_guard_record: bool = False,
     ) -> None:
         """Put one netting ownership row back to a pre-attach snapshot.
 
@@ -2058,6 +2288,12 @@ class _ExecutionMixin(_BybitBase, ABC):
         restore is still the row's. A released snapshot's row, closed again,
         keeps the lifetime its bracket stood in before the attach, start and
         end, as the venue carried nothing of it since.
+
+        :param keep_guard_record: Keep the protection guard's record
+            (:data:`~pynecore.core.broker.protection_guard.POSITION_PROTECTION_LEVELS_EXTRA`)
+            as the row holds it now: another write of the row landed, or
+            ended of unknown outcome, after the snapshot was read, and the
+            guard journalled its whole state of the key with that answer.
         """
         if self.store_ctx is None:
             return
@@ -2070,6 +2306,12 @@ class _ExecutionMixin(_BybitBase, ABC):
             return
         extras = dict(snapshot.extras or {})
         current = self.store_ctx.get_order(coid)
+        if keep_guard_record and current is not None:
+            record = (current.extras or {}).get(POSITION_PROTECTION_LEVELS_EXTRA)
+            if record is None:
+                extras.pop(POSITION_PROTECTION_LEVELS_EXTRA, None)
+            else:
+                extras[POSITION_PROTECTION_LEVELS_EXTRA] = record
         if snapshot.closed_ts_ms is not None:
             extras[BRACKET_OWN_STOOD_SINCE_EXTRA] = bracket_stood_since_ms(snapshot)
             extras[BRACKET_OWN_STOOD_UNTIL_EXTRA] = bracket_stood_until_ms(snapshot)
@@ -2167,18 +2409,155 @@ class _ExecutionMixin(_BybitBase, ABC):
                  if isinstance(offset, (int, float)) and not isinstance(offset, bool) else None)
         return level(EXTRAS_KEY_BRACKET_OWN_TP), level(EXTRAS_KEY_BRACKET_OWN_SL), trail
 
-    def _restore_bracket_handovers(self, superseded: 'Sequence[OrderRow]') -> None:
+    def _restore_bracket_handovers(
+            self, superseded: 'Sequence[OrderRow]', replacement_coid: str,
+    ) -> 'list[tuple[OrderRow, int | None]]':
         """Take back the handovers :meth:`_open_bracket_handovers` journalled: the write never took effect.
 
-        The superseded rows are live again, each in the lifetime it had.
-        Without a superseded row the handover journal is not touched.
+        Read again from the journal, only the handovers still naming the
+        replacement row go. A pending one leaves its superseded row to be
+        live again, in the lifetime it had: the venue still carries its stop.
+        One something settled while the request was out (a proof that the
+        position is bare, :meth:`_venue_proved_bare`, the zero-position
+        reject included) leaves its row to stand until the handover's
+        ``until_ms``, the moment the venue was proven to no longer carry its
+        levels: the venue carried that stop until then, not only until the
+        write left. Without a superseded row the handover journal is not
+        touched.
+
+        :return: Each superseded row whose handover it took back, with the
+            time its stop is proven gone (``None`` while it still stands).
         """
         if self.store_ctx is None or not superseded:
-            return
-        self.store_ctx.replace_keyed_events(
-            BRACKET_HANDOVERS_EVENT, {},
-            removed=[bracket_lifetime_key(row) for row in superseded],
-        )
+            return []
+        records = self._bracket_handover_records()
+        taken: list[tuple[OrderRow, int | None]] = []
+        for row in superseded:
+            record = records.get(bracket_lifetime_key(row)) or {}
+            if record.get('replacement') != replacement_coid:
+                continue
+            until = record.get('until_ms')
+            settled = isinstance(until, int) and not isinstance(until, bool)
+            taken.append((row, until if settled else None))
+        if taken:
+            self.store_ctx.replace_keyed_events(
+                BRACKET_HANDOVERS_EVENT, {},
+                removed=[bracket_lifetime_key(row) for row, _until in taken],
+            )
+        return taken
+
+    def _open_netting_attach(self, coid: str) -> int:
+        """Register a trading-stop attach of the netting ownership row ``coid`` as out.
+
+        :return: The attach's id, increasing in the order the attaches left.
+        """
+        self._netting_attach_seq += 1
+        self._netting_attaches_out.setdefault(coid, set()).add(self._netting_attach_seq)
+        return self._netting_attach_seq
+
+    def _end_netting_attach(
+            self, coid: str, attempt: int, put_back: 'Callable[[bool], None] | None',
+    ) -> 'Callable[[], None] | None':
+        """End the attach ``attempt`` of ``coid``'s ownership row; the put-back to run now.
+
+        Attaches of the row out at once (identical re-drives of one dispatch,
+        or a modify) settle together, once none of them is out: one still out
+        may land, and the venue then carries its stop with the rows it wrote.
+        What stands then is the newest attach (by the order they left) that
+        landed or whose outcome stays unknown: the attaches refused after it
+        put back the rows of the earliest of them, the state that attach left
+        (or the state before them all, when none may have landed). An attach
+        refused before it leaves its rows to it. An attach already ended is a
+        no-op.
+
+        :param put_back: Restores the rows as they were before this attach,
+            in the caller's journal transaction; ``None`` when it landed or
+            its outcome is unknown. Its argument tells whether an attach of
+            the row out at once landed or ended of unknown outcome: the
+            protection guard's record of that write, journalled after the
+            rows were read, then stays on them.
+        :return: The put-back to run now, in one journal transaction; ``None``
+            when nothing is put back. It may be another attach's, so the
+            caller runs it whether its own attach was refused or not.
+        """
+        out = self._netting_attaches_out.get(coid)
+        if out is None or attempt not in out:
+            return None
+        out.discard(attempt)
+        landed = self._netting_attach_landed.get(coid, 0)
+        held = self._netting_attach_rollbacks.get(coid)
+        if put_back is None:
+            if attempt > landed:
+                self._netting_attach_landed[coid] = attempt
+                if held is not None and held[0] < attempt:
+                    del self._netting_attach_rollbacks[coid]
+        elif attempt > landed and (held is None or attempt < held[0]):
+            self._netting_attach_rollbacks[coid] = (attempt, put_back)
+        if out:
+            return None
+        del self._netting_attaches_out[coid]
+        peer_landed = self._netting_attach_landed.pop(coid, 0) > 0
+        held = self._netting_attach_rollbacks.pop(coid, None)
+        if held is None:
+            return None
+        rollback = held[1]
+        return lambda: rollback(peer_landed)
+
+    def _netting_put_back_receiver(self, coid: str) -> str | None:
+        """The attach a put-back deferred to ``coid``'s attach waits for (:attr:`~_BybitBase._netting_deferred_put_backs`).
+
+        ``coid`` itself while an attach of its row is out: refused, its
+        put-back runs the deferred ones. Once none is out, its put-back (if
+        it was refused) waits for the attach its own row's pending handover
+        names, and so on along the chain. Without such an attach, ``coid``'s
+        write landed or its outcome is unknown, and nothing is put back: the
+        deferred put-back is dropped rather than kept for no one.
+
+        :return: The ownership row coid to defer to; ``None`` to drop it.
+        """
+        seen: set[str] = set()
+        while coid not in self._netting_attaches_out:
+            if coid in seen or self.store_ctx is None:
+                return None
+            seen.add(coid)
+            row = self.store_ctx.get_order(coid)
+            handover = (self._bracket_handover_records().get(bracket_lifetime_key(row))
+                        if row is not None else None)
+            if (handover is None or handover.get('until_ms') is not None
+                    or handover.get('replacement') == coid):
+                return None
+            coid = str(handover.get('replacement'))
+        return coid
+
+    def _later_trading_stop_write_landed(
+            self, opened: tuple[int, int] | None, owner: 'OrderRow | None',
+    ) -> bool:
+        """Whether the venue answered a write of ``owner``'s bracket that left after the write ``opened``.
+
+        Read from the position's journalled writes
+        (:data:`~pynecore_bybit.helpers.TRADING_STOP_WRITES_EVENT`). Such a
+        write (an identical re-drive of the same dispatch) is what the venue
+        carries, whatever became of ``opened``. A write left later when it
+        was sent in a later millisecond, or in the same one under a higher
+        id (ids grow in the order the writes are journalled). An answered
+        write joined into an earlier entry counts by its ``last_sent_ms``;
+        one sent in the millisecond of ``opened`` but after it never joins
+        an entry from before ``opened``, which lies between the two while it
+        is out, so such an entry sorts after ``opened`` itself.
+        """
+        if self.store_ctx is None or opened is None or owner is None:
+            return False
+        idx, write_id = opened
+        writes = trading_stop_writes(self._trading_stop_write_records().get(str(idx)))
+        mine = next((write for write in writes if write.write_id == write_id), None)
+        if mine is None:
+            return False
+        key = bracket_lifetime_key(owner)
+        return any(write.write_id != write_id and write.answered_ms is not None
+                   and key in write.owners
+                   and (write.last_sent_ms > mine.sent_ms
+                        or (write.sent_ms, write.write_id) > (mine.sent_ms, write_id))
+                   for write in writes)
 
     def _settle_bracket_handovers(
             self, idx: int, carried: 'Triple | None', *, until_ms: int | None = None,
@@ -2225,6 +2604,7 @@ class _ExecutionMixin(_BybitBase, ABC):
 
     def _settle_bracket_handovers_logged(
             self, idx: int, carried: 'Triple | None', *, replacement_coid: str | None = None,
+            until_ms: int | None = None,
     ) -> None:
         """:meth:`_settle_bracket_handovers` for a venue outcome that stands whatever the journal does.
 
@@ -2234,12 +2614,15 @@ class _ExecutionMixin(_BybitBase, ABC):
         position or a venue view settles.
 
         :param replacement_coid: The live ownership row whose write ``carried`` was.
+        :param until_ms: When the venue was known to no longer carry the
+            levels, if earlier than now.
         """
         try:
             replacement = (self.store_ctx.get_order(replacement_coid)
                            if self.store_ctx is not None and replacement_coid is not None
                            else None)
-            self._settle_bracket_handovers(idx, carried, replacement=replacement)
+            self._settle_bracket_handovers(idx, carried, until_ms=until_ms,
+                                           replacement=replacement)
         except sqlite3.Error as exc:
             logger.error(
                 "Bybit trading-stop handovers of position %s could not be settled (%s); "
@@ -2260,10 +2643,13 @@ class _ExecutionMixin(_BybitBase, ABC):
         :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS` (venue clock),
         whatever an earlier write of unknown outcome did. A position without
         a history gets none, and neither does one whose newest entry already
-        put no field on it and was answered: nothing new is proven. A failed
-        journal read or write is logged.
+        put no field on it and was answered: nothing new is proven. The
+        handovers end at the instant that entry records, so a superseded row
+        released at a handover's end finds the proof among the writes sent by
+        then. A failed journal read or write is logged.
         """
-        self._settle_bracket_handovers_logged(idx, None)
+        now_ms = int(epoch_time() * 1000)
+        self._settle_bracket_handovers_logged(idx, None, until_ms=now_ms)
         if self.store_ctx is None:
             return
         key = str(idx)
@@ -2272,7 +2658,6 @@ class _ExecutionMixin(_BybitBase, ABC):
             if not writes or (writes[-1].answered_ms is not None
                               and not any(writes[-1].fields) and not writes[-1].owners):
                 return
-            now_ms = int(epoch_time() * 1000)
             write_id = max(write.write_id for write in writes) + 1
             writes = _writes_still_needed(writes, now_ms)
             writes.append(TradingStopWrite(write_id, now_ms, now_ms, (False, False, False),
@@ -2501,6 +2886,7 @@ class _ExecutionMixin(_BybitBase, ABC):
 
     def _settle_bracket_handovers_by_view(
             self, idx: int, row: dict, gone: bool, market: InstrumentInfo,
+            read_started_at: float | None, read_started_mono: float | None,
     ) -> None:
         """Settle the pending handovers of position ``idx`` a venue view proves ended.
 
@@ -2509,14 +2895,20 @@ class _ExecutionMixin(_BybitBase, ABC):
         (:meth:`_position_row_carries`), not those of the row it superseded,
         shows that write landed: either
         way none of the superseded stops stands
-        (:meth:`_settle_bracket_handovers`). A view showing anything else
-        proves nothing: the write may not have landed, and the old stop may
-        still stand. The caller passes only views that postdate the bot's own
-        writes of the position. A failed journal write is logged
-        (:meth:`_settle_bracket_handovers_logged`).
+        (:meth:`_settle_bracket_handovers`). A snapshot showing the superseded
+        stop once the replacements' writes can no longer land gives the
+        position back to its exit (:meth:`_reconcile_handover_owner`). A view
+        showing anything else proves nothing: the write may not have landed,
+        and the old stop may still stand. The caller passes only views that postdate
+        the bot's own writes of the position. A failed journal write is
+        logged (:meth:`_settle_bracket_handovers_logged`).
 
         :param gone: Whether the view shows the position flat, or on the other
             side than the stop protects.
+        :param read_started_at: Wall-clock start of a REST snapshot read;
+            ``None`` for a push.
+        :param read_started_mono: Monotonic-clock start of that read; ``None``
+            for a push, or a read that took none (no stop is given back then).
         """
         pending = [
             record for record in self._bracket_handover_records().values()
@@ -2535,6 +2927,163 @@ class _ExecutionMixin(_BybitBase, ABC):
                     and not self._position_row_carries(row, idx, market, superseded)):
                 self._settle_bracket_handovers_logged(idx, levels)
                 return
+        if read_started_at is not None and read_started_mono is not None:
+            try:
+                self._reconcile_handover_owner(idx, row, market, read_started_at,
+                                               read_started_mono)
+            except sqlite3.Error as exc:
+                logger.error(
+                    "Bybit trading-stop handovers of position %s could not be reconciled with "
+                    "a position snapshot (%s); they stay pending until a later write or view "
+                    "settles them", idx, exc,
+                )
+
+    def _reconcile_handover_owner(
+            self, idx: int, row: dict, market: InstrumentInfo, read_started_at: float,
+            read_started_mono: float,
+    ) -> None:
+        """Give position ``idx``'s trading stop back to the exit whose stop a snapshot shows standing over its pending replacements.
+
+        A replacement's write of unknown outcome leaves its handover pending
+        and its rows as the write left them, and the owner layer asking for
+        its levels: the write may have landed. A restart makes every write it
+        cut short such a write, and loses the put-backs a refused write
+        deferred to it (:attr:`~_BybitBase._netting_deferred_put_backs`). A
+        position snapshot decides what stands now, though not what stood
+        before it: read once none of the run's unanswered writes of the
+        position can still reach the venue
+        (:data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS` plus
+        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS` after the
+        last moment one of them can have been signed: its last send, the
+        settlement of this process's last write of the position, and for a
+        write of an earlier process this process's start; by the wall clock
+        and by the monotonic clock alike, since a step of the wall clock
+        makes no time pass), with no write of the position out and none
+        answered for a replacement, it shows none of the levels a pending
+        replacement's write sends, and the levels the rows the handovers took
+        over from outside them (the oldest of each chain) stood with: their
+        stop stands now and no replacement's does. In one journal
+        transaction that re-reads every row, from the snapshot on:
+
+        - each live replacement row is released: its stop may have stood
+          until now, and its writes stay in the position's history;
+        - each oldest row's exit owns the position again, with a live row of
+          a new lifetime (the released one stays, a row of this process
+          rewritten under the same id kept by its writes and handover), and
+          without the protection guard's record when an earlier process
+          released it;
+        - every pending handover of the position ends now;
+        - the owner layer asks for the levels that stand
+          (:meth:`~_FailsafeMixin._put_back_owner_layer`).
+
+        Nothing changes while an attach of this process is out or has a
+        put-back deferred, or when a row is no longer as its handover left
+        it.
+
+        :param read_started_at: Wall-clock start of the snapshot read.
+        :param read_started_mono: Monotonic-clock start of the same read, taken
+            beside it: the wall clock may step while the read is out.
+        """
+        if self.store_ctx is None or self._netting_attaches_out or self._netting_deferred_put_backs:
+            return
+        store = self.store_ctx
+        stop_key = trading_stop_key(idx)
+        settled_write = self._protection_writes.get(stop_key)
+        if settled_write is not None and settled_write[0] > 0:
+            # A write of the position still out may land after the snapshot.
+            return
+        read_ms = int(read_started_at * 1000)
+        settled_ms = int(settled_write[1] * 1000) if settled_write is not None else 0
+        settled_mono = self._protection_writes_mono.get(stop_key)
+        bound_ms = VENUE_CLOCK_LEAD_MAX_MS + VENUE_CLOCK_TRAIL_MAX_MS
+
+        def passed_since(mono_s: float | None) -> bool:
+            # Whether the bound passed from ``mono_s`` to the read, by the
+            # monotonic clock (to within its rounding against the wall
+            # clock's milliseconds).
+            return mono_s is not None and (read_started_mono - mono_s) * 1000 >= bound_ms - 1
+
+        def lifetime_row(coid: str, lifetime: str) -> 'tuple[OrderRow, bool] | None':
+            # The row of ``lifetime``, and whether this process holds it.
+            row_here = store.get_order(coid)
+            if row_here is not None:
+                return (row_here, True) if bracket_lifetime_key(row_here) == lifetime else None
+            earlier = store.get_order_for_run_id(coid)
+            if (earlier is None or earlier.closed_ts_ms is None
+                    or bracket_lifetime_key(earlier) != lifetime):
+                return None
+            return earlier, False
+
+        def reconcile() -> 'Triple | None':
+            pending = {key: record for key, record in self._bracket_handover_records().items()
+                       if record.get('idx') == idx and record.get('until_ms') is None}
+            if not pending:
+                return None
+            replacements: dict[str, tuple[OrderRow, bool]] = {}
+            for record in pending.values():
+                levels = _handover_levels(record, 'levels')
+                if levels is None or self._position_row_carries(row, idx, market, levels):
+                    return None
+                coid = str(record.get('replacement'))
+                lifetime = f"{coid}@{record.get('replacement_since')}"
+                found = lifetime_row(coid, lifetime)
+                if found is None:
+                    return None
+                replacements[lifetime] = found
+            oldest: list[tuple[OrderRow, bool]] = []
+            stood: set[Triple] = set()
+            for key, record in pending.items():
+                if key in replacements:
+                    continue
+                superseded = _handover_levels(record, 'superseded')
+                found = lifetime_row(key.rpartition('@')[0], key)
+                if superseded is None or found is None or found[0].closed_ts_ms is None:
+                    return None
+                oldest.append(found)
+                stood.add(superseded)
+            if len(stood) != 1:
+                return None
+            base = next(iter(stood))
+            if not self._position_row_carries(row, idx, market, base):
+                return None
+            for write in trading_stop_writes(self._trading_stop_write_records().get(str(idx))):
+                if write.answered_ms is not None:
+                    if set(write.owners) & replacements.keys():
+                        return None
+                    continue
+                earlier = write.sent_ms < self._process_started_ms
+                signed_by = max(write.last_sent_ms, settled_ms,
+                                self._process_started_ms if earlier else 0)
+                if (read_ms < signed_by + bound_ms or not passed_since(
+                        self._process_started_mono if earlier else settled_mono)):
+                    return None
+            now_ms = int(epoch_time() * 1000)
+            for replaced, here in replacements.values():
+                if here and replaced.closed_ts_ms is None:
+                    self._release_netting_ownership(replaced.client_order_id)
+            for released, here in oldest:
+                # A row of this process keeps its record of the guard; a row
+                # of an earlier process's exit starts without one.
+                extras = {name: value for name, value in (released.extras or {}).items()
+                          if name not in (BRACKET_OWN_STOOD_SINCE_EXTRA,
+                                          BRACKET_OWN_STOOD_UNTIL_EXTRA,
+                                          POSITION_PROTECTION_LEVELS_EXTRA)}
+                extras[EXTRAS_KEY_BRACKET_OWN_STATE] = BRACKET_OWN_STATE_ACTIVE
+                self._restore_netting_ownership(
+                    released.client_order_id,
+                    replace(released, created_ts_ms=now_ms, closed_ts_ms=None, extras=extras),
+                    keep_guard_record=here)
+            store.replace_keyed_events(
+                BRACKET_HANDOVERS_EVENT,
+                {key: {**record, 'until_ms': now_ms} for key, record in pending.items()})
+            return base
+
+        owner = self._put_back_owner_layer(idx, reconcile)
+        if owner is not None:
+            logger.warning(
+                "Bybit trading-stop of position %s given back to the exit whose stop a position "
+                "snapshot shows standing: none of its pending replacements' writes stands", idx,
+            )
 
     def _owned_netting_stop_rows(self, pine_id: str, from_entry: str | None) -> list:
         """Active netting (leg id '0') ownership rows of one exit intent."""
@@ -2561,32 +3110,38 @@ class _ExecutionMixin(_BybitBase, ABC):
 
         :return: Whether the venue took the clear; ``False`` on a benign
             no-op, which changed nothing on the position.
+        :raises BybitGonePositionWriteError: The position the clear addressed
+            went while it was out, as the caller has to tell from a
+            vanished position the clear proves bare.
+        :raises BybitTradingStopWriteUnknownError: The clear's outcome is
+            unknown and a later write of the position took its trading stop
+            over, or the position went: nothing is left to retry.
         """
         try:
             await self._post_trading_stop(
                 market, tp_price=None, sl_price=None, trail_distance=None,
                 row_coid=row_coid,
             )
+        except BybitGonePositionWriteError:
+            raise
+        except BybitTradingStopWriteUnknownError as e:
+            if e.superseded:
+                raise
+            raise OrderDispositionUnknownError(
+                f"Bybit trading-stop clear server-side failure for "
+                f"{context_coid} (retCode={e.ret_code}); disposition unknown"
+                if e.ret_code is not None
+                else f"Bybit trading-stop clear transport failure for "
+                     f"{context_coid}; disposition unknown",
+                client_order_id=context_coid, cause=e.__cause__ or e,
+            ) from e
         except BybitAPIError as e:
             if is_benign_trading_stop_reject(e):
                 return False
-            if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
-                raise OrderDispositionUnknownError(
-                    f"Bybit trading-stop clear server-side failure for "
-                    f"{context_coid} (retCode={e.ret_code}); disposition "
-                    f"unknown",
-                    client_order_id=context_coid, cause=e,
-                ) from e
             mapped = map_broker_error(e)
             if mapped is not None:
                 raise mapped from e
             raise reject_error(e) from e
-        except BybitError as e:
-            raise OrderDispositionUnknownError(
-                f"Bybit trading-stop clear transport failure for "
-                f"{context_coid}; disposition unknown",
-                client_order_id=context_coid, cause=e,
-            ) from e
         return True
 
     async def _remove_owned_trading_stop(
@@ -2603,6 +3158,16 @@ class _ExecutionMixin(_BybitBase, ABC):
         an earlier clear of unknown outcome is settled too. A write that cannot
         have taken anything off (a refusal, or one the quarantine kept from
         leaving) is taken out again, one of unknown outcome stays unanswered.
+        A refusal of a position the run saw go while the clear was out (a
+        zero-position reject among them) took nothing off either, and proves
+        nothing of the position the venue holds now: the clear is taken out,
+        and there is nothing left
+        to clear. Neither is there once a clear of unknown outcome was
+        overtaken by a later write of the position, or by the position going:
+        it stays unanswered, and that write or the next position decides
+        what stands. A gone position's "not modified" answer proves nothing
+        either, and one the venue took is answered without proving anything
+        of the position it holds now.
         """
         cleared = self._open_trading_stop_write(
             int(_NETTING_LEG_ID), (False, False, False), (),
@@ -2614,6 +3179,11 @@ class _ExecutionMixin(_BybitBase, ABC):
             )
         except OrderDispositionUnknownError:
             raise
+        except BybitGonePositionWriteError:
+            self._drop_trading_stop_write(cleared)
+            return
+        except BybitTradingStopWriteUnknownError:
+            return
         except BaseException:
             self._drop_trading_stop_write(cleared)
             raise

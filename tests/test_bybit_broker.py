@@ -47,6 +47,10 @@ from pynecore.core.broker.storage import (
     FillReceipt,
 )
 from pynecore.core.broker.one_way_emulator import close_leg_attempt_client_order_id
+from pynecore.core.broker.protection_guard import (
+    POSITION_PROTECTION_LEVELS_EXTRA,
+    ProtectionLevels,
+)
 from pynecore.core.broker.parked_dispatch import (
     ParkedDispatchResolver, ParkedOutcome, ParkedVerdict,
 )
@@ -71,8 +75,10 @@ from pynecore.core.broker.sync_engine import OrderSyncEngine
 import pynecore_bybit.events as events_module
 import pynecore_bybit.execution as execution_module
 import pynecore_bybit.failsafe as failsafe_module
+import pynecore_bybit.plugin as plugin_module
 import pynecore_bybit.positions as positions_module
 import pynecore_bybit.protection as protection_module
+import pynecore_bybit.rest as rest_module
 from pynecore_bybit import Bybit, BybitConfig
 from pynecore_bybit.exceptions import (
     BybitAPIError, BybitConnectionError, BybitError, traceback_wanted,
@@ -98,6 +104,7 @@ from pynecore_bybit.helpers import (
     trading_stop_levels,
     trading_stop_writes,
     wire_link_id,
+    TradingStopWrite,
 )
 from pynecore_bybit.inventory import spot_port_for
 from pynecore_bybit.models import InstrumentInfo
@@ -4531,6 +4538,36 @@ def __test_helper_pin_clocks(monkeypatch, start_ms: int = _VENUE_STOP_EPOCH_MS) 
     return now
 
 
+def __test_helper_inline_market_lookups(monkeypatch) -> None:
+    """Run the plugin's worker-thread calls inline, so a race's tasks interleave only where its mock waits.
+
+    Every exit write first looks up the market in a worker thread, and two
+    tasks' lookups finish in any order: a race that orders its writes by
+    scheduling alone could send them the other way round. Inline, a task
+    runs up to the first await its ``_call`` mock suspends on.
+    """
+    async def inline(func, /, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', inline)
+
+
+def __test_helper_pin_monotonic(monkeypatch, now: list[int]) -> list[int]:
+    """Drive the plugin's monotonic clock from the fixture clock of :func:`__test_helper_pin_clocks`.
+
+    It follows ``now`` less the returned one-item list: a step of the wall
+    clock adds to it, so the monotonic clock does not move with the step.
+    """
+    stepped = [0]
+
+    def monotonic() -> float:
+        return (now[0] - stepped[0] + 0.5) / 1000
+
+    for module in (events_module, plugin_module, protection_module):
+        monkeypatch.setattr(module, 'monotonic', monotonic)
+    return stepped
+
+
 def __test_helper_handover_record(plugin, coid: str) -> dict:
     """The journalled handover of the ownership row ``coid`` (its newest lifetime in the run)."""
     row = plugin.store_ctx.get_order_for_run_id(coid)
@@ -4549,6 +4586,1538 @@ def __test_helper_netting_stop_fire(exec_id: str, exec_ms: int, *,
     return _venue_stop_execution(
         execId=exec_id, orderId=f"venue-{exec_id}", stopOrderType=stop_type, side='Sell',
         execQty='0.002', closedSize='0.002', execTime=str(exec_ms))
+
+
+def __test_bybit_refused_superseding_attach_keeps_a_handover_settled_while_it_was_out__(
+        tmp_path, monkeypatch):
+    """A refused attach leaves a row whose handover settled while it was out released at the proof.
+
+    The exit ``Trail-X`` stood under one dispatch id; a write under another
+    id supersedes its row (the handover of
+    :data:`~pynecore_bybit.helpers.BRACKET_HANDOVERS_EVENT`). While that
+    write is out, the position is proven bare (the flat sweep): the handover
+    settles, the superseded stop no longer stands. The write is then
+    refused: the superseded row stays released, rather than being put back
+    live from the state before the write, its stop standing until the proof
+    (:data:`~pynecore_bybit.helpers.BRACKET_OWN_STOOD_UNTIL_EXTRA`), and the
+    handover to a write that never took effect is gone.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, "refused-supersede-settled")
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    first = _active_netting_ownership_rows(plugin)[0]
+    now[0] += 600_000
+    original_call = plugin._call
+
+    proved: list[int] = []
+
+    async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+        if endpoint == '/v5/position/trading-stop':
+            proved.append(now[0])
+            plugin._venue_proved_bare(0)
+            now[0] += 1_000
+            raise BybitAPIError("params error", ret_code=10001)
+        return await original_call(endpoint, params, method=method, body=body, auth=auth)
+
+    monkeypatch.setattr(plugin, '_call', call)
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=None)))
+
+    released = plugin.store_ctx.get_order(first.client_order_id)
+    assert released is not None and released.closed_ts_ms is not None
+    assert _active_netting_ownership_rows(plugin) == []
+    assert bracket_stood_until_ms(released) == proved[0]
+    assert plugin.store_ctx.keyed_events_for_run_id(BRACKET_HANDOVERS_EVENT) == {}
+
+
+def __test_bybit_refused_superseding_attach_puts_the_superseded_row_back__(tmp_path, monkeypatch):
+    """Without anything journalled meanwhile, a refused superseding attach restores the row it superseded.
+
+    The venue still carries the old stop: the superseded row is live again
+    and its handover is gone.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, "refused-supersede-plain")
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    first = _active_netting_ownership_rows(plugin)[0]
+    now[0] += 600_000
+    original_call = plugin._call
+
+    async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+        if endpoint == '/v5/position/trading-stop':
+            raise BybitAPIError("params error", ret_code=10001)
+        return await original_call(endpoint, params, method=method, body=body, auth=auth)
+
+    monkeypatch.setattr(plugin, '_call', call)
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=None)))
+
+    assert [row.client_order_id for row in _active_netting_ownership_rows(plugin)] == [
+        first.client_order_id]
+    assert plugin.store_ctx.keyed_events_for_run_id(BRACKET_HANDOVERS_EVENT) == {}
+
+
+@pytest.mark.parametrize('order', ['landed_first', 'refused_first', 'both_refused'])
+def __test_bybit_refused_modify_overtaken_by_a_landed_modify_keeps_one_owner__(
+        tmp_path, monkeypatch, order):
+    """A modify refused while a later modify under another dispatch id is out puts nothing back once that lands.
+
+    ``Trail-X`` stands at 90,000. A modify to 93,000 (a new dispatch id)
+    supersedes its row; while that write is out, a second modify to 95,000
+    (another dispatch id) supersedes the 93,000 row. The first modify is
+    refused, before or after the second lands; the second lands. The venue
+    carries the 95,000 stop, so neither the 93,000 row's state before its
+    write nor the 90,000 row it superseded comes back, and the 95,000 row
+    stays the one live owner. When the second is refused too
+    (``both_refused``, after the first), the venue still carries the 90,000
+    stop, and its row is the live owner again.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, f"refused-modify-overtaken-{order}")
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    mid = _trail_exit_envelope(bar_ts_ms=1_752_600_060_000, sl_price=93000.0)
+    new = _trail_exit_envelope(bar_ts_ms=1_752_600_120_000, sl_price=95000.0)
+
+    async def race() -> list:
+        first_answered = asyncio.Event()
+        second_out = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await second_out.wait()
+                if order == 'landed_first':
+                    await first_answered.wait()
+                now[0] += 500
+                if order != 'landed_first':
+                    first_answered.set()
+                raise BybitAPIError("params error", ret_code=10001)
+            second_out.set()
+            if order != 'landed_first':
+                await first_answered.wait()
+            now[0] += 100
+            if order == 'landed_first':
+                first_answered.set()
+            if order == 'both_refused':
+                raise BybitAPIError("params error", ret_code=10001)
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive(before, after):
+            try:
+                return await plugin.modify_exit(before, after)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive(old, mid))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        second = asyncio.create_task(drive(mid, new))
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    owners = _active_netting_ownership_rows(plugin)
+    if order == 'both_refused':
+        assert isinstance(second, BracketAttachAfterFillRejectedError)
+        assert [(row.extras or {}).get('bracket_own_sl') for row in owners] == [90000.0]
+    else:
+        assert not isinstance(second, BaseException)
+        assert [(row.extras or {}).get('bracket_own_sl') for row in owners] == [95000.0]
+
+
+def __test_bybit_late_zero_position_reject_of_a_gone_positions_attach_keeps_its_reused_row__(
+        tmp_path, monkeypatch):
+    """A gone position's attach is refused as a zero position after a re-attach of its row landed.
+
+    ``Trail-X`` attaches; while its write is out the position goes flat and
+    an identical dispatch of the exit (the same ownership row) attaches on
+    the next position, which lands. The old write's zero-position refusal
+    arrives last: the row is the later write's now, so it stays live.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "late-zero-reject-reused-row")
+    envelope = _trail_exit_envelope()
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                now[0] += 500
+                raise BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001)
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive():
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive())
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        now[0] += 1_000
+        second = asyncio.create_task(drive())
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert isinstance(first, BracketAttachAfterFillRejectedError)
+    assert not isinstance(second, BaseException)
+    assert [row.pine_entry_id for row in _active_netting_ownership_rows(plugin)] == ['Trail-X']
+
+
+def __test_helper_superseding_fire_verdicts(plugin, t0_ms: int, offsets) -> dict:
+    """The verdict of a ``Trail-X`` stop-loss fire ``offset`` ms after ``t0_ms``, by offset.
+
+    ``'claimed'`` when the fire books ``Trail-X``, else the verdict's note.
+    """
+    rows = plugin._bracket_ownership_rows()
+    verdicts = {}
+    for offset in offsets:
+        fire = __test_helper_netting_stop_fire(f"fire-{offset}", t0_ms + offset)
+        verdict = plugin._venue_stop_verdict(fire, plugin._market, 'sell', LegType.STOP_LOSS,
+                                             t0_ms + offset, rows)
+        verdicts[offset] = ('claimed' if [claim[0] for claim in verdict.claims] == ['Trail-X']
+                            else verdict.note)
+    return verdicts
+
+
+def __test_bybit_zero_position_reject_of_a_superseding_attach_keeps_the_old_stop_until_the_reject__(
+        tmp_path, monkeypatch):
+    """A superseding attach the venue refuses as a zero position ends the old stop at the reject.
+
+    The venue answers three seconds after the write left that the position
+    is flat: until then it carried the old stop, so a fire of it while the
+    write was out (and within the venue clock bound after the reject) is
+    the exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[
+        {}, BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001)])
+    _attach_store(plugin, tmp_path, "zero-reject-superseding")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    t0_ms = now[0]
+    __test_helper_answer_trading_stop_after(plugin, monkeypatch, now, 3_000)
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=95000.0)))
+    monkeypatch.setattr(events_module, 'epoch_time', lambda: (t0_ms + 600_000) / 1000)
+
+    assert __test_helper_superseding_fire_verdicts(plugin, t0_ms, (1, 1_500, 2_999, 3_001, 8_000)) \
+        == {1: 'claimed', 1_500: 'claimed', 2_999: 'claimed', 3_001: 'claimed', 8_000: 'claimed'}
+
+
+def __test_bybit_bare_proof_during_a_refused_superseding_attach_ends_the_old_stop_at_the_proof__(
+        tmp_path, monkeypatch):
+    """A bare proof while a refused superseding attach was out ends the superseded stop at the proof.
+
+    The flat sweep proves the position bare 1.5 s after the write left; the
+    write is refused 1.5 s later. Fires before the proof are the old stop's,
+    and so are those within the venue clock lead bound after it: the venue
+    may have taken the bare position later, and no other stop could carry
+    the field. Fires past that bound are no stop of the run's, where the
+    state before the write would claim them forever.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "bare-race-superseding")
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    t0_ms = now[0]
+    original_call = plugin._call
+
+    proved: list[int] = []
+
+    async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+        if endpoint == '/v5/position/trading-stop':
+            now[0] += 1_500
+            proved.append(now[0])
+            plugin._venue_proved_bare(0)
+            now[0] += 1_500
+            raise BybitAPIError("params error", ret_code=10001)
+        return await original_call(endpoint, params, method=method, body=body, auth=auth)
+
+    monkeypatch.setattr(plugin, '_call', call)
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(old, _trail_exit_envelope(
+            bar_ts_ms=1_752_600_060_000, sl_price=95000.0)))
+    monkeypatch.setattr(events_module, 'epoch_time', lambda: (t0_ms + 600_000) / 1000)
+
+    assert __test_helper_superseding_fire_verdicts(plugin, t0_ms, (1, 1_000, 1_400)) == {
+        1: 'claimed', 1_000: 'claimed', 1_400: 'claimed'}
+    assert __test_helper_superseding_fire_verdicts(
+        plugin, proved[0], (1, 9_999, 10_000, 60_000)) == {
+        1: 'claimed', 9_999: 'claimed', 10_000: 'no_row', 60_000: 'no_row'}
+
+
+def __test_bybit_refused_attach_keeps_the_row_a_later_identical_attach_landed__(
+        tmp_path, monkeypatch):
+    """Two identical dispatches of an exit: the later one lands, then the earlier one is refused.
+
+    The venue carries the later write's stop: the refused write must not
+    release the ownership row that write landed, and a fire of the stop
+    afterwards is the exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "redrive-refused")
+    envelope = _trail_exit_envelope()
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                now[0] += 500
+                raise BybitAPIError("params error", ret_code=10001)
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive():
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive())
+        await asyncio.sleep(0)
+        second = asyncio.create_task(drive())
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    assert not isinstance(second, BaseException)
+    assert len(_active_netting_ownership_rows(plugin)) == 1
+    fire_ms = now[0] + 5_000
+    monkeypatch.setattr(events_module, 'epoch_time', lambda: (fire_ms + 1_000) / 1000)
+    assert __test_helper_superseding_fire_verdicts(plugin, fire_ms, (0,)) == {0: 'claimed'}
+
+
+def __test_bybit_landed_attach_keeps_the_row_an_earlier_identical_attach_refused__(
+        tmp_path, monkeypatch):
+    """Two identical dispatches of an exit: the earlier one is refused, then the later one lands.
+
+    The refusal arrives while the later write is still out: the venue
+    carries the later write's stop once it lands, so the ownership row must
+    be live afterwards, and a fire of the stop is the exit's own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "refused-then-landed")
+    envelope = _trail_exit_envelope()
+
+    async def race() -> list:
+        later_out = asyncio.Event()
+        refused = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await later_out.wait()
+                now[0] += 100
+                refused.set()
+                raise BybitAPIError("params error", ret_code=10001)
+            later_out.set()
+            await refused.wait()
+            now[0] += 500
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive():
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive())
+        await asyncio.sleep(0)
+        second = asyncio.create_task(drive())
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    assert not isinstance(second, BaseException)
+    assert len(_active_netting_ownership_rows(plugin)) == 1
+    fire_ms = now[0] + 5_000
+    monkeypatch.setattr(events_module, 'epoch_time', lambda: (fire_ms + 1_000) / 1000)
+    assert __test_helper_superseding_fire_verdicts(plugin, fire_ms, (0,)) == {0: 'claimed'}
+
+
+def __test_bybit_late_zero_position_reject_of_a_gone_positions_attach_keeps_the_next_stop__(
+        tmp_path, monkeypatch):
+    """A gone position's attach is refused as a zero position after the next position's attach landed.
+
+    ``Trail-X`` attaches on the first position; while its write is out the
+    position goes flat (a flat view: bare, the guard forgets the key) and
+    the next position's exit ``Trail-Y`` attaches its 95,000 stop, which
+    lands. The old write's zero-position refusal arrives last: it proves only
+    that the old position is gone, not that the position the venue holds now
+    is bare, so a later fire of the stop is ``Trail-Y``'s own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "late-zero-reject-next-attach")
+    old = _trail_exit_envelope()
+    new = _trail_exit_envelope(pine_id='Trail-Y', sl_price=95000.0,
+                               bar_ts_ms=1_752_600_060_000)
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                now[0] += 500
+                raise BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001)
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive(envelope):
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive(old))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        now[0] += 1_000
+        second = asyncio.create_task(drive(new))
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert isinstance(first, BracketAttachAfterFillRejectedError)
+    assert not isinstance(second, BaseException)
+    assert [row.pine_entry_id for row in _active_netting_ownership_rows(plugin)] == ['Trail-Y']
+    newest = plugin._trading_stop_write_records()['0']['writes'][-1]
+    assert newest[3:6] == [True, True, True]
+    fire_ms = now[0] + 60_000
+    monkeypatch.setattr(events_module, 'epoch_time', lambda: (fire_ms + 1_000) / 1000)
+    fire = __test_helper_netting_stop_fire("fire-next", fire_ms)
+    verdict = plugin._venue_stop_verdict(fire, plugin._market, 'sell', LegType.STOP_LOSS,
+                                         fire_ms, plugin._bracket_ownership_rows())
+    assert [claim[0] for claim in verdict.claims] == ['Trail-Y']
+
+
+def __test_bybit_late_zero_position_reject_of_a_gone_positions_clear_keeps_the_next_stop__(
+        tmp_path, monkeypatch):
+    """A gone position's clear is refused as a zero position after the next position's attach landed.
+
+    ``Trail-X`` stands on the first position and is cancelled; while the
+    clear is out the position goes flat (a flat view: bare, the guard forgets
+    the key) and the next position's exit ``Trail-Y`` attaches its 95,000
+    stop, which lands. The clear's zero-position refusal arrives last: the
+    cancel is done, the clear took nothing off and proves nothing of the
+    position the venue holds now, so a later fire of the stop is
+    ``Trail-Y``'s own.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "late-zero-reject-next-clear")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 600_000
+    new = _trail_exit_envelope(pine_id='Trail-Y', sl_price=95000.0,
+                               bar_ts_ms=1_752_600_120_000)
+    cancel = DispatchEnvelope(
+        intent=CancelIntent(pine_id='Trail-X', symbol='BTCUSDT', from_entry='Long'),
+        run_tag='t3st', bar_ts_ms=1_752_600_060_000, coid_max_len=36,
+    )
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                now[0] += 500
+                raise BybitAPIError("can not set tp/sl/ts for zero position", ret_code=10001)
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+        first = asyncio.create_task(plugin.execute_cancel(cancel))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        now[0] += 1_000
+        second = asyncio.create_task(plugin.execute_exit(new))
+        return await asyncio.gather(first, second)
+
+    cancelled, _ = asyncio.run(race())
+    assert cancelled is True
+    assert [row.pine_entry_id for row in _active_netting_ownership_rows(plugin)] == ['Trail-Y']
+    newest = plugin._trading_stop_write_records()['0']['writes'][-1]
+    assert newest[3:6] == [True, True, True]
+    fire_ms = now[0] + 60_000
+    monkeypatch.setattr(events_module, 'epoch_time', lambda: (fire_ms + 1_000) / 1000)
+    fire = __test_helper_netting_stop_fire("fire-next", fire_ms)
+    verdict = plugin._venue_stop_verdict(fire, plugin._market, 'sell', LegType.STOP_LOSS,
+                                         fire_ms, plugin._bracket_ownership_rows())
+    assert [claim[0] for claim in verdict.claims] == ['Trail-Y']
+
+
+@pytest.mark.parametrize('answer', ['not_modified', 'landed'])
+def __test_bybit_late_answer_of_a_gone_positions_clear_keeps_the_next_stop__(
+        tmp_path, monkeypatch, answer):
+    """A gone position's clear is answered after the next position's attach landed.
+
+    ``Trail-X`` stands on the first position and is cancelled; while the
+    clear is out the position goes flat (a flat view: bare, the guard forgets
+    the key) and the next position's exit ``Trail-Y`` attaches its 95,000
+    stop, which lands. The clear's answer ("not modified", or taken) arrives
+    last: it answers a write of the gone position, so the guard keeps the
+    ``Trail-Y`` stop as what the position carries, no bare proof follows the
+    ``Trail-Y`` write in the history, and the cancel is done.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, f"late-{answer}-next-clear")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 600_000
+    new = _trail_exit_envelope(pine_id='Trail-Y', sl_price=95000.0,
+                               bar_ts_ms=1_752_600_120_000)
+    cancel = DispatchEnvelope(
+        intent=CancelIntent(pine_id='Trail-X', symbol='BTCUSDT', from_entry='Long'),
+        run_tag='t3st', bar_ts_ms=1_752_600_060_000, coid_max_len=36,
+    )
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                now[0] += 500
+                if answer == 'not_modified':
+                    raise BybitAPIError("not modified", ret_code=34040)
+                return {}
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+        first = asyncio.create_task(plugin.execute_cancel(cancel))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        now[0] += 1_000
+        second = asyncio.create_task(plugin.execute_exit(new))
+        return await asyncio.gather(first, second)
+
+    cancelled, _ = asyncio.run(race())
+    assert cancelled is True
+    assert [row.pine_entry_id for row in _active_netting_ownership_rows(plugin)] == ['Trail-Y']
+    newest = plugin._trading_stop_write_records()['0']['writes'][-1]
+    assert newest[3:6] == [True, True, True]
+    guarded = plugin._protection_guard()._entries[trading_stop_key(0)].confirmed_levels()
+    assert guarded is not None and guarded.stop == 95000.0
+    if answer == 'not_modified':
+        fire_ms = now[0] + 60_000
+        monkeypatch.setattr(events_module, 'epoch_time', lambda: (fire_ms + 1_000) / 1000)
+        fire = __test_helper_netting_stop_fire("fire-next", fire_ms)
+        verdict = plugin._venue_stop_verdict(fire, plugin._market, 'sell', LegType.STOP_LOSS,
+                                             fire_ms, plugin._bracket_ownership_rows())
+        assert [claim[0] for claim in verdict.claims] == ['Trail-Y']
+
+
+def __test_bybit_late_landing_of_a_gone_positions_attach_keeps_the_next_positions_state__(
+        tmp_path, monkeypatch):
+    """A gone position's attach is answered as taken after the next position's attach landed.
+
+    ``Trail-X`` (stop 90,000) attaches on the first position; while its
+    write is out the position goes flat and the next position's ``Trail-Y``
+    attaches its 95,000 stop, which lands. The old write's success arrives
+    last: the venue took it on a position that may be either one, so the
+    position's trading stop is no longer known to be the old write's
+    levels, and the guard keeps ``Trail-Y``'s.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "late-landing-next-attach")
+    old = _trail_exit_envelope()
+    new = _trail_exit_envelope(pine_id='Trail-Y', sl_price=95000.0,
+                               bar_ts_ms=1_752_600_060_000)
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                now[0] += 500
+                return {}
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+        first = asyncio.create_task(plugin.execute_exit(old))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        plugin._venue_proved_bare(0)
+        plugin._forget_protection(trading_stop_key(0))
+        now[0] += 1_000
+        second = asyncio.create_task(plugin.execute_exit(new))
+        return await asyncio.gather(first, second)
+
+    asyncio.run(race())
+    layers = plugin._trading_stop_layers_map()[0]
+    assert layers.owner[1] == 95000.0
+    assert layers.landed is None or layers.landed[1] == 95000.0
+    guarded = plugin._protection_guard()._entries[trading_stop_key(0)].confirmed_levels()
+    assert guarded is not None and guarded.stop == 95000.0
+
+
+@pytest.mark.parametrize('case', ['gone', 'superseded'])
+def __test_bybit_ambiguous_attach_overtaken_by_a_later_attach_is_not_sent_again__(
+        tmp_path, monkeypatch, case):
+    """An attach of unknown outcome that a later attach overtook is neither resent nor defended.
+
+    ``Trail-X`` (stop 90,000) attaches; its write ends in a server-side
+    failure, answered only after ``Trail-Y``'s 95,000 attach landed — on
+    the next position once the first went flat (``gone``), or on the same
+    position (``superseded``). The later write decides what the position
+    carries: resending the old levels would replace the stop the venue
+    holds now, and a defensive close would close the position ``Trail-Y``
+    protects. So no third write leaves, and the old attach raises no
+    reject the engine answers with a close.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, f"ambiguous-overtaken-{case}")
+    old = _trail_exit_envelope()
+    new = _trail_exit_envelope(pine_id='Trail-Y', sl_price=95000.0,
+                               bar_ts_ms=1_752_600_060_000)
+    stops: list[str] = []
+
+    async def race() -> list:
+        landed = asyncio.Event()
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            stops.append(str((body or {}).get('stopLoss')))
+            if len(stops) == 1:
+                await landed.wait()
+                now[0] += 500
+                raise BybitAPIError("Server Timeout", ret_code=10000)
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive(envelope):
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive(old))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        if case == 'gone':
+            plugin._venue_proved_bare(0)
+            plugin._forget_protection(trading_stop_key(0))
+            now[0] += 1_000
+        second = asyncio.create_task(drive(new))
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert stops == ['90000', '95000']
+    assert not isinstance(second, BaseException)
+    assert not (isinstance(first, BracketAttachAfterFillRejectedError) and first.qty > 0)
+
+
+@pytest.mark.parametrize('answer', ['landed', 'not_modified'])
+def __test_bybit_late_answer_of_an_overtaken_clear_keeps_the_later_stop__(
+        tmp_path, monkeypatch, answer):
+    """A clear of the live position is answered after a later attach of the same position landed.
+
+    ``Trail-X`` stands at 90,000 and is cancelled; while the clear is out,
+    ``Trail-Y`` attaches its 95,000 stop on the same position, which lands.
+    The clear's answer (taken, or "not modified") arrives last: the venue
+    may have applied the two writes in either order, so the position is not
+    known to be bare. The guard keeps the ``Trail-Y`` stop as what the
+    position carries, the layers do not record a bare landing, and no bare
+    proof follows the ``Trail-Y`` write in the history.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, f"late-{answer}-overtaken-clear")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    now[0] += 600_000
+    new = _trail_exit_envelope(pine_id='Trail-Y', sl_price=95000.0,
+                               bar_ts_ms=1_752_600_120_000)
+    cancel = DispatchEnvelope(
+        intent=CancelIntent(pine_id='Trail-X', symbol='BTCUSDT', from_entry='Long'),
+        run_tag='t3st', bar_ts_ms=1_752_600_060_000, coid_max_len=36,
+    )
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                now[0] += 500
+                if answer == 'not_modified':
+                    raise BybitAPIError("not modified", ret_code=34040)
+                return {}
+            now[0] += 100
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+        first = asyncio.create_task(plugin.execute_cancel(cancel))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        second = asyncio.create_task(plugin.execute_exit(new))
+        return await asyncio.gather(first, second)
+
+    cancelled, _ = asyncio.run(race())
+    assert cancelled is True
+    assert [row.pine_entry_id for row in _active_netting_ownership_rows(plugin)] == ['Trail-Y']
+    guarded = plugin._protection_guard()._entries[trading_stop_key(0)].confirmed_levels()
+    assert guarded is not None and guarded.stop == 95000.0
+    landed_levels = plugin._trading_stop_layers_map()[0].landed
+    assert landed_levels is None or landed_levels[1] == 95000.0
+    newest = plugin._trading_stop_write_records()['0']['writes'][-1]
+    assert newest[3:6] == [True, True, True]
+
+
+def __test_bybit_attach_overtaken_during_its_final_readback_raises_no_defensive_reject__(
+        tmp_path, monkeypatch):
+    """An ambiguous attach whose retry landed is overtaken while its final readback is out.
+
+    ``Trail-X`` (stop 90,000) ends in a server-side failure; the readback
+    does not show it, so it is sent again and that retry lands. While the
+    final readback is out, ``Trail-Y`` attaches its 95,000 stop, which
+    lands, and the readback shows what ``Trail-Y`` left. The later write
+    decides what the position carries: the old attach raises no reject the
+    engine would answer with a defensive close of the position ``Trail-Y``
+    protects.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "overtaken-final-readback")
+    old = _trail_exit_envelope()
+    new = _trail_exit_envelope(pine_id='Trail-Y', sl_price=95000.0,
+                               bar_ts_ms=1_752_600_060_000)
+    stops: list[str] = []
+
+    async def race() -> list:
+        final_read = asyncio.Event()
+        landed = asyncio.Event()
+        reads = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint == '/v5/position/list':
+                reads[0] += 1
+                if reads[0] == 2:
+                    final_read.set()
+                    await landed.wait()
+                return {}
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            stops.append(str((body or {}).get('stopLoss')))
+            now[0] += 100
+            if len(stops) == 1:
+                raise BybitAPIError("Server Timeout", ret_code=10000)
+            if len(stops) == 3:
+                landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive(envelope):
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive(old))
+        await final_read.wait()
+        second = asyncio.create_task(drive(new))
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert stops == ['90000', '90000', '95000']
+    assert not isinstance(second, BaseException)
+    assert not (isinstance(first, BracketAttachAfterFillRejectedError) and first.qty > 0)
+
+
+def __test_bybit_attach_overtaken_before_its_resend_leaves_sends_nothing__(
+        tmp_path, monkeypatch):
+    """An ambiguous attach is overtaken while its resend waits for a fail-safe write.
+
+    ``Trail-X`` (stop 90,000) ends in a server-side failure and the readback
+    does not show it. Its resend waits for a fail-safe write of the position
+    in progress. A later exit write that found no fail-safe write in
+    progress (it started between the lock's release and the resend's
+    resumption) takes the owner layer over first, simulated here by its
+    merge. The resend leaves no request: it would replace the stop the later
+    write sets with obsolete levels.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "overtaken-before-resend")
+    stops: list[str] = []
+    lock = plugin._trading_stop_lock(0)
+
+    async def race() -> object:
+        read = asyncio.Event()
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint == '/v5/position/list':
+                if not read.is_set():
+                    # A fail-safe write of the position starts while the readback is out.
+                    await lock.acquire()
+                    read.set()
+                return {}
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            stops.append(str((body or {}).get('stopLoss')))
+            now[0] += 100
+            if len(stops) == 1:
+                raise BybitAPIError("Server Timeout", ret_code=10000)
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive():
+            try:
+                return await plugin.execute_exit(_trail_exit_envelope())
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive())
+        await read.wait()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        plugin._owner_trading_stop(0, plugin._market, (110000.0, 95000.0, 5.0),
+                                   protects='buy', row_coid=None)
+        lock.release()
+        return await first
+
+    first = asyncio.run(race())
+    assert stops == ['90000']
+    assert not (isinstance(first, BracketAttachAfterFillRejectedError) and first.qty > 0)
+
+
+@pytest.mark.parametrize('case', ['overtaken', 'position_went'])
+def __test_bybit_overtaken_trading_stop_write_is_not_re_signed_after_an_expired_timestamp__(
+        tmp_path, monkeypatch, case):
+    """An exit write overtaken while its timestamp was rejected is not sent again, nor defended.
+
+    ``Trail-X`` stands at 90,000. A modify to 93,000 is out when a second
+    modify to 95,000 (another dispatch id) takes the trading stop over and
+    lands (``overtaken``), or the run sees the position go
+    (``position_went``); then the venue answers the 93,000 write ``10002``
+    (timestamp outside the receive window: nothing processed). The
+    transport's re-sign would put 93,000 back over the landed 95,000 stop, or
+    on the next position, so the write's gate refuses the retry; the 95,000
+    write's own gate allowed one. The refusal of the old write decides
+    nothing of the position the venue holds now: it raises no reject the
+    engine would answer with a defensive close.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, f"expired-{case}")
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    mid = _trail_exit_envelope(bar_ts_ms=1_752_600_060_000, sl_price=93000.0)
+    new = _trail_exit_envelope(bar_ts_ms=1_752_600_120_000, sl_price=95000.0)
+    gates: dict[str, bool] = {}
+
+    async def race() -> object:
+        first_out = asyncio.Event()
+        decided = asyncio.Event()
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            gate = rest_module._TIMESTAMP_RETRY_GATE.get()
+            assert gate is not None
+            if (body or {}).get('stopLoss') == '93000':
+                first_out.set()
+                await asyncio.wait_for(decided.wait(), 5)
+                gates['vetoed'] = gate()
+                raise BybitAPIError("invalid request timestamp", ret_code=10002)
+            gates['newer'] = gate()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive():
+            try:
+                return await plugin.modify_exit(old, mid)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive())
+        await asyncio.wait_for(first_out.wait(), 5)
+        now[0] += 1_000
+        if case == 'overtaken':
+            await plugin.modify_exit(mid, new)
+        else:
+            plugin._venue_proved_bare(0)
+            plugin._forget_protection(trading_stop_key(0))
+        decided.set()
+        return await first
+
+    first = asyncio.run(race())
+    assert gates == ({'newer': True, 'vetoed': False} if case == 'overtaken'
+                     else {'vetoed': False})
+    assert not (isinstance(first, BracketAttachAfterFillRejectedError) and first.qty > 0)
+
+
+def __test_bybit_cancelled_takeover_drops_the_put_backs_deferred_to_it__(tmp_path, monkeypatch):
+    """A takeover whose attach is cancelled leaves no put-back deferred to it behind.
+
+    ``Trail-X`` stands at 90,000. A modify to 93,000 supersedes its row and
+    a second modify to 95,000 (another dispatch id) supersedes the 93,000
+    row while that write is out. The first modify is refused: its put-back
+    waits for the second's outcome. The second's attach is then cancelled
+    (its outcome unknown): nothing puts the rows back, and nothing of the
+    deferral stays behind.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, "cancelled-takeover")
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    now[0] += 600_000
+    mid = _trail_exit_envelope(bar_ts_ms=1_752_600_060_000, sl_price=93000.0)
+    new = _trail_exit_envelope(bar_ts_ms=1_752_600_120_000, sl_price=95000.0)
+
+    async def race() -> object:
+        second_out = asyncio.Event()
+        never = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await second_out.wait()
+                now[0] += 500
+                raise BybitAPIError("params error", ret_code=10001)
+            second_out.set()
+            await never.wait()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+        first = asyncio.create_task(plugin.modify_exit(old, mid))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        second = asyncio.create_task(plugin.modify_exit(mid, new))
+        await first
+        assert plugin._netting_deferred_put_backs
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        return None
+
+    asyncio.run(race())
+    assert plugin._netting_deferred_put_backs == {}
+    assert plugin._netting_attaches_out == {}
+
+
+def __test_helper_takeover_chain_race(plugin, monkeypatch, now, second_ends) -> tuple:
+    """``Trail-X`` at 90,000 superseded by a 93,000 and a 95,000 modify under other dispatch ids.
+
+    The 93,000 write is refused while the 95,000 one is out, so its
+    put-back waits for the 95,000 write; that write then ends as
+    ``second_ends`` raises (with every later request failing on the
+    transport). Returns the 90,000 row, its levels, the 95,000 envelope and
+    what the 95,000 modify raised.
+    """
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin._responses.append({})
+    old = _trail_exit_envelope()
+    asyncio.run(plugin.execute_exit(old))
+    base = _active_netting_ownership_rows(plugin)[0]
+    base_levels = plugin._sent_owner_levels(base, plugin._market)
+    now[0] += 600_000
+    mid = _trail_exit_envelope(bar_ts_ms=1_752_600_060_000, sl_price=93000.0)
+    new = _trail_exit_envelope(bar_ts_ms=1_752_600_120_000, sl_price=95000.0)
+
+    async def race() -> BaseException | None:
+        second_out = asyncio.Event()
+        first_refused = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if first_refused.is_set() and sent[0] >= 2:
+                now[0] += 2_000
+                raise BybitConnectionError("network down")
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await second_out.wait()
+                now[0] += 500
+                raise BybitAPIError("params error", ret_code=10001)
+            second_out.set()
+            await first_refused.wait()
+            raise second_ends()
+
+        monkeypatch.setattr(plugin, '_call', call)
+        first = asyncio.create_task(plugin.modify_exit(old, mid))
+        await asyncio.sleep(0)
+        now[0] += 1_000
+        second = asyncio.create_task(plugin.modify_exit(mid, new))
+        await first
+        assert plugin._netting_deferred_put_backs
+        first_refused.set()
+        try:
+            await second
+        except BaseException as exc:  # noqa: BLE001 - the caller judges the ending
+            return exc
+        return None
+
+    return base, base_levels, new, asyncio.run(race())
+
+
+def __test_helper_view_of_the_90000_stop(plugin, read_ms: int,
+                                         read_mono: float | None = None) -> None:
+    """A position snapshot read at ``read_ms`` showing the ``Trail-X`` stop at 90,000.
+
+    ``read_mono`` is the monotonic clock at the read's start; the clock's
+    current reading by default.
+    """
+    plugin._observe_position_rows(
+        [_position_row(size='0.002', side='Buy', takeProfit='110000', stopLoss='90000',
+                       trailingStop='5')],
+        plugin._market, read_started_at=read_ms / 1000,
+        read_started_mono=plugin_module.monotonic() if read_mono is None else read_mono)
+
+
+def __test_helper_assert_given_back(plugin, base, base_levels, replaced: str,
+                                    read_ms: int) -> None:
+    """``Trail-X``'s 90,000 stop owns the position from the snapshot on; nothing of the past is erased."""
+    rows = _active_netting_ownership_rows(plugin)
+    assert [row.client_order_id for row in rows] == [base.client_order_id]
+    assert bracket_stood_since_ms(rows[0]) >= read_ms
+    assert plugin._owner_layer_levels(0) == base_levels
+    records = plugin._bracket_handover_records()
+    assert len(records) == 2
+    assert all(record['until_ms'] >= read_ms for record in records.values())
+    assert any(write.answered_ms is None for write in trading_stop_writes(
+        plugin._trading_stop_write_records().get('0')))
+    row = plugin.store_ctx.get_order(replaced)
+    assert row is not None and bracket_stood_until_ms(row) >= read_ms
+
+
+@pytest.mark.parametrize(('read_after_ms', 'given_back'), [
+    (VENUE_CLOCK_LEAD_MAX_MS + VENUE_CLOCK_TRAIL_MAX_MS, True),
+    (VENUE_CLOCK_LEAD_MAX_MS, False),
+])
+def __test_bybit_snapshot_after_a_restart_gives_the_stop_back_over_a_crashed_takeover_chain__(
+        tmp_path, monkeypatch, read_after_ms, given_back):
+    """A snapshot showing the stop a crashed takeover chain replaced gives the position back to it.
+
+    The 93,000 modify is refused while the 95,000 one is out, so its
+    put-back waits for the 95,000 write, and the process dies with that
+    write in flight. After the restart the 95,000 re-drive is refused too:
+    that says nothing of the write the crash cut short, which may have
+    landed, so its row stays as that write left it. A position snapshot read
+    once that write can no longer reach the venue (the earlier process
+    signed nothing after the restart) shows the 90,000 stop and none of the
+    replacements' levels: that stop stands now and no replacement's does.
+    The 90,000 exit owns the position from then on, the owner layer asks for
+    its levels and the handovers end, while the crashed write stays in the
+    history (it may have stood before the snapshot). A snapshot read while
+    a write the earlier process signed could still land changes nothing.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    __test_helper_pin_monotonic(monkeypatch, now)
+    plugin, store, identity = __test_helper_open_probe_run(
+        tmp_path, f"crashed-takeover-chain-{given_back}")
+
+    class ProcessDied(BaseException):
+        """The process ended with a request in flight."""
+
+    base, base_levels, new, ended = __test_helper_takeover_chain_race(
+        plugin, monkeypatch, now, ProcessDied)
+    assert isinstance(ended, ProcessDied)
+    fresh = __test_helper_restart(plugin, store, identity)
+    now[0] += 3_000
+    fresh._process_started_ms = now[0]
+    fresh._process_started_mono = plugin_module.monotonic()
+
+    async def refused(endpoint, params=None, *, method='get', body=None, auth=False):
+        if endpoint == '/v5/position/trading-stop':
+            raise BybitAPIError("params error", ret_code=10001)
+        return {}
+
+    monkeypatch.setattr(fresh, '_call', refused)
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(fresh.execute_exit(new))
+    [crashed] = _active_netting_ownership_rows(fresh)
+    crashed_levels = fresh._sent_owner_levels(crashed, fresh._market)
+    assert crashed.client_order_id != base.client_order_id
+    assert fresh._owner_layer_levels(0) == crashed_levels
+
+    signed_by = max(fresh._process_started_ms,
+                    int(fresh._protection_writes[trading_stop_key(0)][1] * 1000))
+    read_ms = signed_by + read_after_ms
+    now[0] = read_ms
+    __test_helper_view_of_the_90000_stop(fresh, read_ms)
+
+    if given_back:
+        __test_helper_assert_given_back(fresh, base, base_levels, crashed.client_order_id,
+                                        read_ms)
+        return
+    assert [row.client_order_id for row in _active_netting_ownership_rows(fresh)] \
+        == [crashed.client_order_id]
+    assert fresh._owner_layer_levels(0) == crashed_levels
+    assert [record['until_ms'] for record in fresh._bracket_handover_records().values()] \
+        == [None, None]
+
+
+@pytest.mark.parametrize('read_from', ['last_settlement', 'first_send', 'wall_stepped',
+                                       'wall_stepped_back_in_read'])
+def __test_bybit_snapshot_gives_the_stop_back_over_a_takeover_chain_of_unknown_outcome__(
+        tmp_path, monkeypatch, read_from):
+    """A snapshot showing the stop a takeover chain of unknown outcome replaced gives the position back to it.
+
+    The 93,000 modify is refused while the 95,000 one is out; the 95,000
+    write, its readback and its resend all fail, so its outcome stays
+    unknown and nothing is put back. A position snapshot read once the
+    resend can no longer reach the venue shows the 90,000 stop and none of
+    the replacements' levels: the 90,000 exit owns the position from then
+    on, while the write of unknown outcome stays in the history. The resend
+    left after the write's first send: a snapshot read the venue clock
+    bound after that first send changes nothing. Nor does one whose read
+    the wall clock dates that late only because it stepped forward
+    (``wall_stepped``): no time passed, and the resend may still land. Nor
+    does it when the wall clock steps back while that read is out
+    (``wall_stepped_back_in_read``): the read started before the bound
+    passed, however late it ends.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    stepped = __test_helper_pin_monotonic(monkeypatch, now)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, f"unknown-takeover-chain-{read_from}")
+    plugin._process_started_ms = now[0]
+    plugin._process_started_mono = plugin_module.monotonic()
+    base, base_levels, _new, ended = __test_helper_takeover_chain_race(
+        plugin, monkeypatch, now, lambda: BybitAPIError("Server Timeout", ret_code=10000))
+    assert isinstance(ended, BracketAttachAfterFillRejectedError)
+    assert plugin._netting_deferred_put_backs == {}
+    [unknown] = _active_netting_ownership_rows(plugin)
+    assert unknown.client_order_id != base.client_order_id
+
+    bound = VENUE_CLOCK_LEAD_MAX_MS + VENUE_CLOCK_TRAIL_MAX_MS
+    if read_from == 'first_send':
+        read_ms = max(write.last_sent_ms for write in trading_stop_writes(
+            plugin._trading_stop_write_records().get('0')) if write.answered_ms is None) + bound
+    else:
+        read_ms = int(plugin._protection_writes[trading_stop_key(0)][1] * 1000) + bound
+    if read_from in ('wall_stepped', 'wall_stepped_back_in_read'):
+        stepped[0] += max(0, read_ms - now[0])
+    now[0] = max(now[0], read_ms)
+    read_mono = plugin_module.monotonic()
+    if read_from == 'wall_stepped_back_in_read':
+        # While the read is out, the time the forward step skipped passes and
+        # the wall clock steps back by as much: it shows the read's start
+        # again, and the monotonic clock the full bound since the settlement.
+        stepped[0] = 0
+    __test_helper_view_of_the_90000_stop(plugin, read_ms, read_mono)
+
+    if read_from == 'last_settlement':
+        __test_helper_assert_given_back(plugin, base, base_levels, unknown.client_order_id,
+                                        read_ms)
+        return
+    assert [row.client_order_id for row in _active_netting_ownership_rows(plugin)] \
+        == [unknown.client_order_id]
+
+
+def __test_bybit_two_refused_identical_attaches_put_back_the_state_before_both__(
+        tmp_path, monkeypatch):
+    """Two identical dispatches of a fresh exit, both refused, the earlier one first.
+
+    Neither write took effect: no ownership row of the exit stays live,
+    though the later attach found the row the earlier one wrote.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "both-refused")
+    envelope = _trail_exit_envelope()
+
+    async def race() -> list:
+        later_out = asyncio.Event()
+        refused = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await later_out.wait()
+                refused.set()
+                raise BybitAPIError("params error", ret_code=10001)
+            later_out.set()
+            await refused.wait()
+            raise BybitAPIError("params error", ret_code=10001)
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive():
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive())
+        await asyncio.sleep(0)
+        second = asyncio.create_task(drive())
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    assert isinstance(second, BracketAttachAfterFillRejectedError)
+    assert _active_netting_ownership_rows(plugin) == []
+    assert plugin._netting_attaches_out == {}
+    assert plugin._netting_attach_rollbacks == {}
+
+
+def __test_bybit_refused_attach_keeps_the_row_a_later_attach_of_unknown_outcome_wrote__(
+        tmp_path, monkeypatch):
+    """Two identical dispatches of a fresh exit: the later one ends of unknown outcome, then the earlier one is refused.
+
+    The later write, its readback and its retry all fail on the transport:
+    the venue may carry its stop. The earlier write's refusal arriving
+    afterwards must not put back the state before both, so the ownership row
+    stays live.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[])
+    _attach_store(plugin, tmp_path, "unknown-then-refused")
+    envelope = _trail_exit_envelope()
+
+    async def race() -> list:
+        later_done = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                raise BybitConnectionError("HTTP 503")
+            sent[0] += 1
+            if sent[0] == 1:
+                await later_done.wait()
+                raise BybitAPIError("params error", ret_code=10001)
+            raise BybitConnectionError("HTTP 503")
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive(done: asyncio.Event | None = None):
+            try:
+                return await plugin.execute_exit(envelope)
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+            finally:
+                if done is not None:
+                    done.set()
+
+        first = asyncio.create_task(drive())
+        await asyncio.sleep(0)
+        second = asyncio.create_task(drive(later_done))
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    assert isinstance(second, BracketAttachAfterFillRejectedError)
+    assert second.qty == 0.002
+    assert len(_active_netting_ownership_rows(plugin)) == 1
+    assert plugin._netting_attaches_out == {}
+    assert plugin._netting_attach_landed == {}
+    assert plugin._netting_attach_rollbacks == {}
+
+
+def __test_bybit_refused_modify_sent_in_the_millisecond_of_the_attach_keeps_the_old_levels__(
+        tmp_path, monkeypatch):
+    """A modify the venue refused, sent in the same millisecond as the attach it modifies.
+
+    The attach landed before the modify left: it is no later write of the
+    row, so the refusal puts the row and the owner layer back on the
+    attach's levels.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    sent_ms = now[0] + 1_000
+    monkeypatch.setattr(execution_module, 'epoch_time', lambda: (sent_ms + 0.5) / 1000)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "same-ms-refused-modify")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+    plugin._responses.append(BybitAPIError("params error", ret_code=10001))
+
+    with pytest.raises(BracketAttachAfterFillRejectedError):
+        asyncio.run(plugin.modify_exit(_trail_exit_envelope(),
+                                       _trail_exit_envelope(sl_price=93000.0)))
+
+    row = plugin.store_ctx.get_order(coid)
+    assert row is not None and row.closed_ts_ms is None
+    assert (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_SL) == 90000.0
+    assert plugin._owner_layer_levels(0)[1] == 90000.0
+
+
+def __test_bybit_late_refusal_of_a_modify_keeps_the_levels_an_identical_retry_landed__(
+        tmp_path, monkeypatch):
+    """Two identical modifies of a stop from 90,000 to 95,000: the later one lands, then the earlier one is refused.
+
+    The venue carries 95,000: the ownership row and the owner layer keep
+    it, so the next merged write of the position sends 95,000, not the
+    stop the refused modify replaced.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "refused-modify-after-retry")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+
+    async def race() -> list:
+        landed = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await landed.wait()
+                raise BybitAPIError("params error", ret_code=10001)
+            landed.set()
+            return {}
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive():
+            try:
+                return await plugin.modify_exit(_trail_exit_envelope(),
+                                                _trail_exit_envelope(sl_price=95000.0))
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive())
+        await asyncio.sleep(0)
+        second = asyncio.create_task(drive())
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    assert not isinstance(second, BaseException)
+    row = plugin.store_ctx.get_order(coid)
+    assert row is not None and row.closed_ts_ms is None
+    assert (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_SL) == 95000.0
+    assert plugin._owner_layer_levels(0)[1] == 95000.0
+
+
+def __test_bybit_refused_later_modify_gives_way_to_the_earlier_one_landing_after_it__(
+        tmp_path, monkeypatch):
+    """Two modifies of a 90,000 stop out at once: to 95,000 refused first, then to 93,000 landing.
+
+    The 93,000 modify left first and the venue carries it: once it lands,
+    the ownership row and the owner layer hold 93,000, not the 95,000 the
+    refused modify wrote.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "later-modify-refused-first")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+
+    async def race() -> list:
+        refused = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await refused.wait()
+                return {}
+            refused.set()
+            raise BybitAPIError("params error", ret_code=10001)
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive(sl_price: float):
+            try:
+                return await plugin.modify_exit(_trail_exit_envelope(),
+                                                _trail_exit_envelope(sl_price=sl_price))
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive(93000.0))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(drive(95000.0))
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    assert isinstance(second, BracketAttachAfterFillRejectedError)
+    row = plugin.store_ctx.get_order(coid)
+    assert row is not None and row.closed_ts_ms is None
+    assert (row.extras or {}).get(EXTRAS_KEY_BRACKET_OWN_SL) == 93000.0
+    assert plugin._owner_layer_levels(0)[1] == 93000.0
+    assert plugin._netting_attaches_out == {}
+    assert plugin._netting_attach_landed == {}
+    assert plugin._netting_attach_rollbacks == {}
+
+
+def __test_bybit_refused_later_modify_keeps_the_guard_record_of_the_earlier_one_landing__(
+        tmp_path, monkeypatch):
+    """Two modifies of a 90,000 stop out at once: to 95,000 refused first, then to 93,000 landing.
+
+    The refused modify's rows are put back once the 93,000 modify landed,
+    after the protection guard journalled that landing on the row: the
+    journalled guard record keeps 93,000 confirmed with nothing unresolved,
+    so a restart accepts no return to 90,000 as the run's own.
+    """
+    __test_helper_pin_clocks(monkeypatch)
+    __test_helper_inline_market_lookups(monkeypatch)
+    plugin = _linear_plugin(responses=[{}])
+    _attach_store(plugin, tmp_path, "later-modify-refused-guard-record")
+    asyncio.run(plugin.execute_exit(_trail_exit_envelope()))
+    coid = _active_netting_ownership_rows(plugin)[0].client_order_id
+
+    async def race() -> list:
+        refused = asyncio.Event()
+        sent = [0]
+
+        async def call(endpoint, params=None, *, method='get', body=None, auth=False):
+            if endpoint != '/v5/position/trading-stop':
+                return {}
+            sent[0] += 1
+            if sent[0] == 1:
+                await refused.wait()
+                return {}
+            refused.set()
+            raise BybitAPIError("params error", ret_code=10001)
+
+        monkeypatch.setattr(plugin, '_call', call)
+
+        async def drive(sl_price: float):
+            try:
+                return await plugin.modify_exit(_trail_exit_envelope(),
+                                                _trail_exit_envelope(sl_price=sl_price))
+            except BracketAttachAfterFillRejectedError as exc:
+                return exc
+
+        first = asyncio.create_task(drive(93000.0))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(drive(95000.0))
+        return await asyncio.gather(first, second)
+
+    first, second = asyncio.run(race())
+    assert not isinstance(first, BaseException)
+    assert isinstance(second, BracketAttachAfterFillRejectedError)
+    records = [(row.extras or {}).get(POSITION_PROTECTION_LEVELS_EXTRA)
+               for row in plugin.store_ctx.iter_live_orders()]
+    records = [record for record in records if record is not None]
+    assert len(records) == 1
+    record = records[0]
+    writes = {gen: ProtectionLevels.from_list(levels) for gen, levels in record['writes']}
+    assert writes[record['confirmed']].stop == 93000.0
+    assert record['unresolved'] == []
 
 
 def __test_helper_window_drain(fires: list[dict]):
@@ -5687,6 +7256,270 @@ def __test_bybit_stop_loss_fire_around_a_modify_changing_it_is_ambiguous_beside_
 
     assert events == []
     assert entered == [True]
+
+
+def __test_helper_proven_clock_fire(tmp_path, monkeypatch, name: str, *, change: str,
+                                    after_answer_ms: int, hook=None,
+                                    started_after_answer_ms: int | None = None):
+    """A stop-loss fire ``after_answer_ms`` after the answer of a modify changing it, judged with ``hook``.
+
+    The netting exit ``Trail-X``'s modify drops the stop-loss or puts it back
+    (:func:`__test_helper_stop_loss_modify`), and a stop of unproven origin
+    may carry a stop-loss beside it: inside the write's band the fire is
+    ambiguous. ``hook`` stands in for the core's clock bound
+    (``venue_clock_bound_ms``; ``None`` leaves it unwired). The fire is
+    delivered two seconds after it executed. The process started with the
+    fixture, or ``started_after_answer_ms`` after the write's answer (the
+    write was then an earlier process's). Returns ``(events, entered, asked,
+    exec_ms)``: the attribution's ``(pine_id, leg_type)`` events, the
+    ``ambiguous`` flags of executions it judged no own order's, and the spans
+    the hook was asked for.
+    """
+    plugin, fire, sent_ms, last_ms = __test_helper_stop_loss_modify(
+        tmp_path, monkeypatch, name, mode='netting', change=change)
+    __test_helper_other_stop(plugin, monkeypatch, 'unproven', sent_ms - 1)
+    answered_ms = last_ms - VENUE_CLOCK_LEAD_MAX_MS + 1
+    exec_ms = answered_ms + after_answer_ms
+    for module in (events_module, failsafe_module):
+        monkeypatch.setattr(module, 'epoch_time', lambda: (exec_ms + 2_000) / 1000)
+    plugin._process_started_ms = (_VENUE_STOP_EPOCH_MS if started_after_answer_ms is None
+                                  else answered_ms + started_after_answer_ms)
+    asked: list[tuple[int, int]] = []
+    if hook is not None:
+        def bound(from_ms: int, to_ms: int) -> int | None:
+            asked.append((from_ms, to_ms))
+            return hook(from_ms, to_ms)
+
+        plugin.venue_clock_bound_ms = bound
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(fire(exec_ms), plugin._market)
+
+    return [(event.pine_id, event.leg_type) for event in events], entered, asked, exec_ms
+
+
+@pytest.mark.parametrize('after_answer_ms', [2_000, 5_000])
+@pytest.mark.parametrize('change', ['drop', 'add'])
+def __test_bybit_stop_fire_seconds_after_a_write_is_ambiguous_without_a_clock_bound__(
+        tmp_path, monkeypatch, change, after_answer_ms):
+    """Without the core's clock bound a fire seconds after a write's answer lies in its band.
+
+    The venue may lead the local clock by up to the wide lead bound, so it
+    may not have taken the write yet: beside a stop of unproven origin the
+    fire is ambiguous.
+    """
+    events, entered, _asked, _exec_ms = __test_helper_proven_clock_fire(
+        tmp_path, monkeypatch, f"clock-unwired-{change}-{after_answer_ms}", change=change,
+        after_answer_ms=after_answer_ms)
+
+    assert events == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize('after_answer_ms', [2_000, 5_000])
+@pytest.mark.parametrize('change', ['drop', 'add'])
+def __test_bybit_stop_fire_seconds_after_a_write_is_decided_on_a_proven_clock__(
+        tmp_path, monkeypatch, change, after_answer_ms):
+    """With the clock proven within 650 ms, the venue surely took the write by its answer plus 650 ms.
+
+    A fire two to five seconds after the answer is past the write's band:
+    after a drop it is no stop of the exit's (external), after a put-back
+    the exit's own. The hook is asked for every local moment the fire's
+    ``execTime`` can stand for by the wide bounds: ``execTime`` minus the
+    lead bound to ``execTime`` plus the trail bound.
+    """
+    events, entered, asked, exec_ms = __test_helper_proven_clock_fire(
+        tmp_path, monkeypatch, f"clock-proven-{change}-{after_answer_ms}", change=change,
+        after_answer_ms=after_answer_ms, hook=lambda _from_ms, _to_ms: 650)
+
+    if change == 'add':
+        assert events == [('Trail-X', LegType.STOP_LOSS)]
+        assert entered == []
+    else:
+        assert events == []
+        assert entered == [False]
+    assert asked
+    assert set(asked) == {(exec_ms - VENUE_CLOCK_LEAD_MAX_MS, exec_ms + VENUE_CLOCK_TRAIL_MAX_MS)}
+
+
+@pytest.mark.parametrize('after_answer_ms', [1, 300, 649])
+@pytest.mark.parametrize('change', ['drop', 'add'])
+def __test_bybit_stop_fire_within_the_proven_bound_of_a_write_stays_ambiguous__(
+        tmp_path, monkeypatch, change, after_answer_ms):
+    """A fire less than the proven bound after the write's answer may still predate its taking.
+
+    The venue took the write no later than its answer plus the 650 ms bound.
+    """
+    events, entered, asked, _exec_ms = __test_helper_proven_clock_fire(
+        tmp_path, monkeypatch, f"clock-within-{change}-{after_answer_ms}", change=change,
+        after_answer_ms=after_answer_ms, hook=lambda _from_ms, _to_ms: 650)
+
+    assert asked
+    assert events == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize('started_after_answer_ms', [1, 2_000, -12_000])
+@pytest.mark.parametrize('change', ['drop', 'add'])
+def __test_bybit_stop_fire_after_an_earlier_process_write_keeps_the_wide_bounds__(
+        tmp_path, monkeypatch, change, started_after_answer_ms):
+    """A write an earlier process of the run made is judged with the wide bounds.
+
+    The core proves the clock for this process only; the journal does not
+    say which process made a write, so a fire whose local span starts
+    before this process could have made it keeps the wide bounds: the hook
+    is not asked, and the fire stays in the write's band. An earlier
+    process's instant can lie up to the wide trail plus lead bound past this
+    process's start by the local clock: a span starting within that
+    (``-12_000``: the process started twelve seconds before the answer,
+    the span seven seconds before it) keeps them too.
+    """
+    events, entered, asked, _exec_ms = __test_helper_proven_clock_fire(
+        tmp_path, monkeypatch, f"clock-earlier-{change}-{started_after_answer_ms}",
+        change=change, after_answer_ms=3_000, hook=lambda _from_ms, _to_ms: 650,
+        started_after_answer_ms=started_after_answer_ms)
+
+    assert asked == []
+    assert events == []
+    assert entered == [True]
+
+
+@pytest.mark.parametrize('change', ['drop', 'add'])
+def __test_bybit_stop_fire_keeps_todays_verdict_when_the_span_is_not_proven__(
+        tmp_path, monkeypatch, change):
+    """A hook answering ``None`` for the fire's span leaves the wide bounds: the fire stays ambiguous."""
+    events, entered, asked, _exec_ms = __test_helper_proven_clock_fire(
+        tmp_path, monkeypatch, f"clock-unproven-{change}", change=change,
+        after_answer_ms=3_000, hook=lambda _from_ms, _to_ms: None)
+
+    assert asked
+    assert events == []
+    assert entered == [True]
+
+
+def __test_bybit_stop_fire_decided_by_elimination_keeps_its_verdict_on_a_proven_clock__(
+        tmp_path, monkeypatch):
+    """A fire the wide bounds decide keeps that verdict with the clock bound.
+
+    At the end of a stop-loss drop's band the wide bounds leave two readings:
+    the venue had not taken the drop (the exit's stop-loss fired) or it had
+    (no stop of the run's carried a stop-loss, and nothing else can have).
+    The second is impossible, so the fire is the exit's. With the clock
+    proven within 650 ms only the impossible reading is left: the bound
+    decides nothing here, and the wide verdict stands.
+    """
+    plugin, fire, sent_ms, last_ms = __test_helper_stop_loss_modify(
+        tmp_path, monkeypatch, "clock-elimination", mode='netting', change='drop')
+    plugin.venue_clock_bound_ms = lambda _from_ms, _to_ms: 650
+    plugin._process_started_ms = 0
+    entered = __test_helper_record_verdicts(plugin, monkeypatch)
+
+    events = plugin._backfill_one_execution(
+        fire(__test_helper_write_offset_ms('band_end', sent_ms, last_ms)), plugin._market)
+
+    assert [(event.pine_id, event.leg_type) for event in events] == [
+        ('Trail-X', LegType.STOP_LOSS)]
+    assert entered == []
+
+
+def __test_bybit_stop_fire_impossible_on_a_proven_clock_stays_ambiguous__(tmp_path, monkeypatch):
+    """A fire the proven bounds leave nothing to carry stays ambiguous, not external.
+
+    The exit puts its stop-loss back with a write sent at ``s``; a native
+    fail-safe stop stands from ``s - 1 ms``. A stop-loss fire stamped 950 ms
+    before ``s`` lies in the write's wide band, beside the fail-safe's: the
+    wide bounds leave it ambiguous. With the clock proven within 650 ms the
+    venue had not taken the write, the exit had no stop-loss on, and the
+    fail-safe did not stand yet: no stop can have fired. The bound decides
+    nothing then.
+    """
+    plugin, fire, sent_ms, _last_ms = __test_helper_stop_loss_modify(
+        tmp_path, monkeypatch, "clock-impossible", mode='netting', change='add')
+    __test_helper_other_stop(plugin, monkeypatch, 'failsafe_journalled', sent_ms - 1)
+    exec_ms = sent_ms - 950
+    for module in (events_module, failsafe_module):
+        monkeypatch.setattr(module, 'epoch_time', lambda: (exec_ms + 200) / 1000)
+    plugin._process_started_ms = 0
+    entry = fire(exec_ms)
+    verdicts = []
+    for hook in (None, lambda _from_ms, _to_ms: 650):
+        plugin.venue_clock_bound_ms = hook
+        verdicts.append(plugin._venue_stop_verdict(
+            entry, plugin._market, 'sell', LegType.STOP_LOSS, exec_ms,
+            plugin._bracket_ownership_rows()))
+
+    assert [(verdict.booking, verdict.note) for verdict in verdicts] == [
+        (((), True, None), 'band'), (((), True, None), 'band')]
+
+
+@pytest.mark.parametrize(('mode', 'change', 'carrier'), [
+    ('netting', 'drop', None), ('netting', 'add', None), ('hedge', 'drop', None),
+    ('hedge', 'add', None), ('netting', 'drop', 'failsafe_journalled'),
+    ('netting', 'add', 'unproven_journalled'),
+])
+def __test_bybit_a_proven_clock_never_changes_a_definite_stop_verdict__(
+        tmp_path, monkeypatch, mode, change, carrier):
+    """Over fires around a modify's send and answer, the clock bound changes no definite verdict.
+
+    The bound may only decide a fire the wide bounds leave ambiguous.
+    """
+    plugin, fire, sent_ms, last_ms = __test_helper_stop_loss_modify(
+        tmp_path, monkeypatch, f"clock-grid-{mode}-{change}-{carrier}", mode=mode,
+        change=change)
+    if carrier is not None:
+        __test_helper_other_stop(plugin, monkeypatch, carrier, sent_ms - 1)
+    answered_ms = last_ms - VENUE_CLOCK_LEAD_MAX_MS + 1
+    plugin._process_started_ms = 0
+    deltas = (-10_001, -1_001, -1_000, -651, -650, -1, 0, 1, 649, 650, 651, 2_000, 9_999,
+              10_000, 10_001)
+    decided = 0
+    for anchor in (sent_ms, answered_ms):
+        for delta in deltas:
+            exec_ms = anchor + delta
+            entry = fire(exec_ms)
+            side = str(entry['side']).lower()
+            for module in (events_module, failsafe_module):
+                monkeypatch.setattr(module, 'epoch_time',
+                                    lambda now_ms=exec_ms + 200: now_ms / 1000)
+            verdicts = []
+            for hook in (None, lambda _from_ms, _to_ms: 650):
+                plugin.venue_clock_bound_ms = hook
+                verdicts.append(plugin._venue_stop_verdict(
+                    entry, plugin._market, side, LegType.STOP_LOSS, exec_ms,
+                    plugin._bracket_ownership_rows()))
+            wide, narrow = verdicts
+            if not wide.ambiguous:
+                decided += 1
+                assert (narrow.booking, narrow.note) == (wide.booking, wide.note), (
+                    anchor - sent_ms, delta, wide, narrow)
+    assert decided
+
+
+@pytest.mark.parametrize(('bound', 'may_stand'), [(None, True), (650, False)])
+def __test_bybit_unproven_stop_is_gone_after_a_write_on_a_proven_clock__(
+        tmp_path, monkeypatch, bound, may_stand):
+    """A write sent 800 ms after the run's share started replaced a stop of unproven origin on a proven clock.
+
+    By the wide trail bound the venue may have taken the write before the
+    share started (800 ms is within 1 s), so the unproven stop may still
+    stand; with the clock proven within 650 ms it took it after, and the
+    write's answer is far enough before the fire.
+    """
+    now = __test_helper_pin_clocks(monkeypatch)
+    plugin = _linear_plugin()
+    _attach_store(plugin, tmp_path, f"unproven-proven-{bound}")
+    plugin._process_started_ms = _VENUE_STOP_EPOCH_MS
+    start_ms = now[0] + 600_000
+    __test_helper_other_stop(plugin, monkeypatch, 'unproven_journalled', start_ms)
+    write = TradingStopWrite(1, start_ms + 800, start_ms + 1_100, (False, True, False),
+                             start_ms + 800, ())
+    plugin.store_ctx.replace_keyed_events(TRADING_STOP_WRITES_EVENT, {
+        '0': {'idx': 0, 'writes': [write.as_list()]}})
+    exec_ms = start_ms + 4_000
+    monkeypatch.setattr(events_module, 'epoch_time', lambda: (exec_ms + 2_000) / 1000)
+    plugin.venue_clock_bound_ms = lambda _from_ms, _to_ms: bound
+
+    assert plugin._unproven_stop_may_stand(0, exec_ms, True) is may_stand
 
 
 @pytest.mark.parametrize('at', __test_helper_WRITE_OFFSETS)

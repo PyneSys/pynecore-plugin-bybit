@@ -80,7 +80,7 @@ import asyncio
 import copy
 import logging
 from abc import ABC
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -126,9 +126,11 @@ from .exceptions import (
 from .helpers import (
     CATEGORY_SPOT,
     CORE_CLIENT_ORDER_ID_EXTRA,
+    REST_TIMEOUT_S,
+    TIMESTAMP_RETRY_COUNT,
     TRADING_STOP_KEY_PREFIX,
-    VENUE_CLOCK_LEAD_MAX_MS,
-    VENUE_CLOCK_TRAIL_MAX_MS,
+    VENUE_CLOCK_WIDE_BOUNDS,
+    VenueClockBounds,
     format_decimal,
     round_price,
     trading_stop_key,
@@ -137,6 +139,7 @@ from .helpers import (
 )
 from .positions import HEDGE_IDX_BUY, HEDGE_IDX_SELL
 from .protection import _ProtectionMixin
+from .rest import timestamp_retry_while
 
 if TYPE_CHECKING:
     from pynecore.core.broker.storage import OrderRow
@@ -171,6 +174,12 @@ NATIVE_FAILSAFE_PUT_EVENT = 'native_failsafe_sl_put'
 #: has no live stop leg any more.
 NATIVE_FAILSAFE_ORPHAN_EVENT = 'native_failsafe_orphan_cleared'
 
+#: Key of a :data:`NATIVE_FAILSAFE_STOPS_EVENT` record holding the landing,
+#: leaving and doubted times of its stand intervals (:func:`_stand_intervals`),
+#: beside the six-field intervals themselves, so a reader of the six-field form
+#: reads and rewrites them unchanged.
+_STAND_TIMES_KEY = 'stand_times'
+
 #: Writes per position whose merged levels the venue may still show.
 _MAX_SENT = 16
 
@@ -183,6 +192,13 @@ _MAX_INTERVALS = 8
 #: How long the stand record of a fail-safe stop outlives its removal: a fired
 #: stop's execution can be delivered late (the backfill after an outage).
 _STOP_RECORD_RETENTION_MS = 7 * 86_400_000
+
+#: The latest after a fail-safe write left that the venue answers it: the
+#: request in up to the timestamp retries' attempts, each bounded by the
+#: per-phase timeouts (connect, write, read, pool) of :data:`REST_TIMEOUT_S`.
+#: Bounds the sure stand of an interval journalled without its landing and
+#: leaving times (:func:`_sure_stand`).
+_STAND_WRITE_ANSWER_MAX_MS = (TIMESTAMP_RETRY_COUNT + 1) * 4 * int(REST_TIMEOUT_S * 1000)
 
 #: ``stopOrderType`` of a fired position stop-loss and trailing stop.
 _STOP_FIRE_TYPES = frozenset({'StopLoss', 'TrailingStop'})
@@ -237,22 +253,140 @@ def _has_stop(component: Triple) -> bool:
 def _stand_intervals(record: dict) -> list[list]:
     """The readable stand intervals of a stand record, copied.
 
-    Each is ``[since, until, stop, trailing, exit id, effective]``:
-    ``since`` is when the write of the levels left, ``until`` is ``None``
-    while the stop may stand, and ``effective`` tells whether the venue is
-    known to have carried the levels (a landed write, or a view of the
-    merge); a write not yet known to have landed leaves its interval pending
-    (``False``).
+    Each is ``[since, until, stop, trailing, exit id, effective, landed,
+    leaving, doubted]``: ``since`` is when the write of the levels left,
+    ``until`` is ``None`` while the stop may stand, and ``effective`` tells
+    whether the venue is known to have carried the levels (a landed write,
+    or a view of the merge); a write not yet known to have landed leaves its
+    interval pending (``False``). ``landed`` is when the interval became
+    effective, and ``leaving`` when the first write that may have taken the
+    parent's stop off the position left (a clear, the orphan rule, a shared
+    position), unless its outcome turned out unknown: the venue may take a
+    write at any moment between its send and its answer, so the stop surely
+    stood only between the two (:func:`_sure_stand`). ``doubted`` is when
+    the first such write whose outcome turned out unknown left: the venue
+    may have taken the stop off then, which the end of the interval settles.
+
+    The record journals the first six fields as its ``intervals`` and the
+    three times apart (:data:`_STAND_TIMES_KEY`, by the interval's ``since``
+    and levels; :func:`_stand_record`). Times not journalled (a record
+    written before they were, an interval two of which share that key) read
+    ``None``.
     """
+    items = [item for item in record.get('intervals') or ()
+             if isinstance(item, list) and len(item) == 6 and isinstance(item[0], int)
+             and (item[1] is None or isinstance(item[1], int))]
+    keys = [(item[0], _float_or_none(item[2]), _float_or_none(item[3])) for item in items]
+    times: dict[tuple, tuple[int | None, int | None, int | None]] = {}
+    for entry in record.get(_STAND_TIMES_KEY) or ():
+        if isinstance(entry, list) and len(entry) == 6 and isinstance(entry[0], int):
+            times[(entry[0], _float_or_none(entry[1]), _float_or_none(entry[2]))] = (
+                entry[3] if isinstance(entry[3], int) else None,
+                entry[4] if isinstance(entry[4], int) else None,
+                entry[5] if isinstance(entry[5], int) else None)
     intervals: list[list] = []
-    for item in record.get('intervals') or ():
-        if (isinstance(item, list) and len(item) == 6 and isinstance(item[0], int)
-                and (item[1] is None or isinstance(item[1], int))):
-            intervals.append([item[0], item[1], _float_or_none(item[2]),
-                              _float_or_none(item[3]),
-                              item[4] if isinstance(item[4], str) and item[4] else None,
-                              item[5] is True])
+    for item, key in zip(items, keys):
+        landed, leaving, doubted = (times.get(key, (None, None, None)) if keys.count(key) == 1
+                                    else (None, None, None))
+        intervals.append([item[0], item[1], _float_or_none(item[2]),
+                          _float_or_none(item[3]),
+                          item[4] if isinstance(item[4], str) and item[4] else None,
+                          item[5] is True, landed, leaving, doubted])
     return intervals
+
+
+def _stand_record(record: dict, intervals: list[list]) -> dict:
+    """``record`` holding ``intervals`` (:func:`_stand_intervals`): the six-field lists and their times apart."""
+    keys = [(item[0], item[2], item[3]) for item in intervals]
+    return {
+        **{name: value for name, value in record.items()
+           if name not in ('intervals', _STAND_TIMES_KEY)},
+        'intervals': [item[:6] for item in intervals],
+        _STAND_TIMES_KEY: [[*key, *item[6:9]] for item, key in zip(intervals, keys)
+                           if keys.count(key) == 1
+                           and any(moment is not None for moment in item[6:9])],
+    }
+
+
+def _stand_key(interval: list) -> tuple[int, float | None, float | None]:
+    """The identity of a stand interval in its record: when its write left, and its levels.
+
+    Unique within a record this version writes: an interval appended in the
+    millisecond of another of the same levels is dated earlier
+    (:meth:`~_FailsafeMixin._open_failsafe_stop_record`).
+    """
+    return interval[0], _float_or_none(interval[2]), _float_or_none(interval[3])
+
+
+class _StandOpen(NamedTuple):
+    """What one :meth:`~_FailsafeMixin._open_failsafe_stop_record` changed in a stand record, for its undo.
+
+    :ivar created: Whether the record did not exist before.
+    :ivar appended: The key (:func:`_stand_key`) of the pending interval it
+        appended, ``None`` when it appended none.
+    :ivar relabelled: The key of the open interval whose exit id it set,
+        with the exit id before and the one it set; ``None`` when it set none.
+    :ivar trimmed: The oldest intervals it dropped to keep
+        :data:`_MAX_INTERVALS`.
+    :ivar fields: Record field -> ``(value before, value it set)``, for the
+        fields it changed.
+    """
+    created: bool
+    appended: tuple[int, float | None, float | None] | None
+    relabelled: tuple[tuple[int, float | None, float | None], str | None, str] | None
+    trimmed: tuple[list, ...]
+    fields: dict[str, tuple[object, object]]
+
+
+def _sure_stand(interval: list) -> tuple[int, int | None] | None:
+    """The local times an effective stand interval surely held its stop (:func:`_stand_intervals`).
+
+    From when it landed (the venue took the write by its answer) to right
+    before the first write that may have taken the stop off left (the venue
+    may take that write at once), or to its end when no such write left:
+    a replacement of the parent's levels ends it when the new levels landed,
+    which surely stand from then on. A clear of unknown outcome (no answer,
+    or a server-side failure) is judged as not taken until a later write or
+    view settles it (:meth:`~_FailsafeMixin._unleave_failsafe_stop_records`),
+    so the sure stand of an open interval runs past its send then; once the
+    interval ended, the venue took the stop off by then, maybe already at
+    that send, and the sure stand ends right before the first such send
+    (``doubted``). A process that ended with the clear out keeps its leaving
+    time, and the sure stand ends at its send.
+    An interval journalled without these
+    times is bounded by its write's latest answer
+    (:data:`_STAND_WRITE_ANSWER_MAX_MS`) on both edges: the write that put it
+    on was answered no later than that after it left, and the one that ended
+    it left no earlier than that before its end.
+
+    :return: ``(start, end)``, ``end`` ``None`` while open; ``None`` when it
+        surely held at no time.
+    """
+    since, until, landed, leaving, doubted = (interval[0], interval[1], *interval[6:9])
+    if landed is None:
+        start = since + _STAND_WRITE_ANSWER_MAX_MS
+        end = None if until is None else until - _STAND_WRITE_ANSWER_MAX_MS
+    else:
+        start = landed
+        end = until
+    if leaving is not None:
+        end = leaving - 1 if end is None else min(end, leaving - 1)
+    if end is not None and until is not None and doubted is not None:
+        end = min(end, doubted - 1)
+    if end is not None and end < start:
+        return None
+    return start, end
+
+
+def _fire_reach(exec_ms: int, bounds: VenueClockBounds) -> tuple[int, int]:
+    """The local times a fire at the venue-clocked ``exec_ms`` can have happened at.
+
+    The venue clock leads the local one by up to the lead bound of
+    ``bounds`` and trails it by up to its trail bound
+    (:class:`~pynecore_bybit.helpers.VenueClockBounds`): from ``exec_ms``
+    minus the lead bound to ``exec_ms`` plus the trail bound.
+    """
+    return exec_ms - bounds.lead_ms, exec_ms + bounds.trail_ms
 
 
 def _stand_reach(spans: list[tuple[int, int | None]], low: int, high: int) -> str:
@@ -337,6 +471,22 @@ class TradingStopLayers:
     :ivar landed: The merged triple the venue is known to carry in this
         process (a confirmed write, or a view of the merge), ``None`` when
         unknown.
+    :ivar owner_write: The id of the exit write whose levels :attr:`owner`
+        holds (:attr:`~_BybitBase._owner_writes_seq`),
+        ``0`` for levels this process did not write (none, or restored from
+        the journal).
+    :ivar owner_refused: Exit writes the venue refused after a later one
+        took the owner layer over, by id. A refusal of that later write puts
+        back what stood before them all
+        (:meth:`_FailsafeMixin._owner_trading_stop_refused`). Kept only while
+        a write of the position is in flight
+        (:meth:`_FailsafeMixin._forget_unreachable_owner_refusals`), and none
+        older than :attr:`owner_ended`.
+    :ivar owner_ended: The id of the newest exit write that ended without a
+        refusal (landed, or of unknown outcome; ``0`` for none in this
+        process): a refusal is put back only along writes refused in turn,
+        so none older than it is ever put back
+        (:meth:`_FailsafeMixin._owner_write_ended`).
     """
     owner: Triple = _NONE3
     side: str | None = None
@@ -346,9 +496,12 @@ class TradingStopLayers:
     refs: list[str] = field(default_factory=list)
     sent: list[tuple[Triple, dict[str, Triple]]] = field(default_factory=list)
     landed: Triple | None = None
+    owner_write: int = 0
+    owner_refused: dict[int, 'OwnerWrite'] = field(default_factory=dict)
+    owner_ended: int = 0
 
     def to_payload(self) -> dict:
-        """Serialize for the journal (everything except :attr:`landed`)."""
+        """Serialize for the journal (everything except :attr:`landed` and the owner writes' ids)."""
         return {
             'owner': list(self.owner),
             'side': self.side,
@@ -395,6 +548,9 @@ class TradingStopLayers:
     def reset(self) -> None:
         """Forget everything but the side: the position flipped."""
         self.owner = _NONE3
+        self.owner_write = 0
+        self.owner_refused.clear()
+        self.owner_ended = 0
         self.failsafes.clear()
         self.clearing.clear()
         self.suspended.clear()
@@ -412,6 +568,9 @@ class TradingStopLayers:
         self.refs = saved.refs
         self.sent = saved.sent
         self.landed = saved.landed
+        self.owner_write = saved.owner_write
+        self.owner_refused = saved.owner_refused
+        self.owner_ended = saved.owner_ended
 
     def take_off(self, removed: dict[str, Triple]) -> None:
         """Move ``removed`` from :attr:`failsafes` to :attr:`clearing`."""
@@ -473,11 +632,17 @@ class OwnerWrite:
     :ivar previous: The owner levels before the write.
     :ivar components: The fail-safe components the write carries.
     :ivar row_coid: The journal row the written levels persist on.
+    :ivar write: The write's id
+        (:attr:`~_BybitBase._owner_writes_seq`).
+    :ivar previous_write: The id of the write whose levels ``previous``
+        are (:attr:`TradingStopLayers.owner_write`).
     """
     merged: Triple
     previous: Triple
     components: dict[str, Triple]
     row_coid: str | None
+    write: int
+    previous_write: int
 
 
 class _FailsafeMixin(_ProtectionMixin, ABC):
@@ -659,7 +824,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         owner = layers.owner
         unchanged = merged == layers.landed
         written = (snapshot, *folded)
-        stands: dict[str, dict] = {}
+        stands: dict[str, _StandOpen | None] = {}
 
         def log_puts(*, sent: bool) -> None:
             for put in written:
@@ -668,6 +833,9 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         try:
             with self._journal_transaction():
                 self._audit_orphans(idx, orphaned)
+                # The write leaves every clearing component out of the merge.
+                left = list(layers.clearing)
+                left_ms = self._leave_failsafe_stop_records(idx, left)
                 for each in written:
                     each_ref = each.parent_entry_dispatch_ref
                     if _has_stop(_component_of(each)):
@@ -686,12 +854,16 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             self._note_failsafe_cover(idx, market)
             return
 
-        def refused() -> None:
-            self._failsafe_write_refused(idx, merged, components, restore, clearing,
-                                         suspended)
-            for stand_ref, saved in stands.items():
+        def refused(held: bool = True) -> None:
+            # The layers of a position gone since are gone with it: the next
+            # position's never held this write's components.
+            if held:
+                self._failsafe_write_refused(idx, merged, components, restore, clearing,
+                                             suspended)
+            for stand_ref, opened in stands.items():
                 # The stop standing is still the one before the write.
-                self._restore_failsafe_stop_record(idx, stand_ref, saved)
+                self._undo_failsafe_stop_open(idx, stand_ref, opened)
+            self._unleave_failsafe_stop_records(idx, left, left_ms, unknown=False)
 
         levels = trading_stop_levels(*merged)
         row_coid, _retiring = self._trading_stop_write_owner(str(idx), ref)
@@ -699,8 +871,15 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             key, levels, row_coid=self._trading_stop_record_row(idx, protects, row_coid),
             protects=protects)
         try:
-            await self._call('/v5/position/trading-stop', method='post',
-                             body=self._trading_stop_body(market, idx, merged), auth=True)
+            # The run may see the position go while the write is out (a
+            # reducing fill retires it without the trading-stop lock) and the
+            # next position open on the same index: a ``10002`` answer is
+            # signed anew only while the guard still holds the write, which
+            # it forgets with the position. Otherwise the refusal is the answer.
+            with timestamp_retry_while(lambda: write in self._protection_write_ids):
+                await self._call('/v5/position/trading-stop', method='post',
+                                 body=self._trading_stop_body(market, idx, merged),
+                                 auth=True)
         except VenueWritesQuarantinedError:
             # Refused before it left the client: the venue is as it was.
             self._settle_protection(key, None, rejected=levels, write=write)
@@ -709,24 +888,28 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         except BybitAPIError as e:
             if e.ret_code == 34040:
                 # "Not modified": the venue already carries the merge.
-                self._settle_protection(key, levels, write=write)
-                self._trading_stop_landed(idx, merged, key, owner)
+                self._trading_stop_taken(
+                    idx, merged, key, owner, self._settle_protection(key, levels, write=write))
                 log_puts(sent=True)
                 return
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 self._settle_protection(key, None, write=write)
                 self._trading_stop_outcome_unknown(idx)
+                self._unleave_failsafe_stop_records(idx, left, left_ms, unknown=True)
                 raise OrderDispositionUnknownError(
                     f"Bybit native fail-safe stop write on position {idx}: server-side "
                     f"failure (retCode={e.ret_code}); disposition unknown",
                     client_order_id=ref, cause=e,
                 ) from e
-            self._settle_protection(key, None, rejected=levels, write=write)
-            refused()
+            current = self._settle_protection(key, None, rejected=levels, write=write)
+            refused(current)
             if is_trading_stop_zero_position_reject(e):
-                self._forget_protection(key)
-                # A flat position carries no trading stop, a handed-over one neither.
-                self._venue_proved_bare(idx)
+                if current:
+                    # A write of a position gone since says nothing of the next one's,
+                    # nor its refusal of the trading stop the venue holds now.
+                    self._forget_protection(key)
+                    # A flat position carries no trading stop, a handed-over one neither.
+                    self._venue_proved_bare(idx)
                 raise BybitError(
                     f"native fail-safe stop refused for parent {ref!r}: position {idx} "
                     f"is flat on the venue ({e})") from e
@@ -737,6 +920,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         except BaseException as e:
             self._settle_protection(key, None, write=write)
             self._trading_stop_outcome_unknown(idx)
+            self._unleave_failsafe_stop_records(idx, left, left_ms, unknown=True)
             if isinstance(e, BybitError):
                 raise OrderDispositionUnknownError(
                     f"Bybit native fail-safe stop write on position {idx}: transport "
@@ -744,8 +928,8 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                     client_order_id=ref, cause=e,
                 ) from e
             raise
-        self._settle_protection(key, levels, write=write)
-        self._trading_stop_landed(idx, merged, key, owner)
+        self._trading_stop_taken(
+            idx, merged, key, owner, self._settle_protection(key, levels, write=write))
         log_puts(sent=True)
 
     @staticmethod
@@ -1318,14 +1502,17 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                 layers.landed = None
             if protects is not None:
                 layers.side = protects
-            previous = layers.owner
+            previous, previous_write = layers.owner, layers.owner_write
             layers.owner = owner
+            self._owner_writes_seq += 1
+            layers.owner_write = self._owner_writes_seq
             merged = self._merged_trading_stop(layers, market)
             components = layers.note_sent(merged)
             self._persist_trading_stop_layers(idx)
         return OwnerWrite(
             merged=merged, previous=previous, components=components,
             row_coid=self._trading_stop_record_row(idx, layers.side, row_coid),
+            write=layers.owner_write, previous_write=previous_write,
         )
 
     def _trading_stop_record_row(
@@ -1347,13 +1534,90 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         return self._bare_baseline_row_coid(side, trading_stop_key(idx)) or row_coid
 
     def _owner_trading_stop_refused(self, idx: int, write: OwnerWrite) -> None:
-        """Put the owner layer back after a write the venue never took."""
+        """Put the owner layer back after a write the venue never took.
+
+        Only while the owner layer still holds this write's levels: once a
+        later exit write took it over, that write decides what stands (it
+        landed, or its outcome is unknown, or its own refusal puts back what
+        stood before both), so this refusal is only noted for it. A refusal
+        that puts the layer back passes over the noted refusals before it,
+        their merges withdrawn with its own.
+        """
         layers = self._trading_stop_layers_map().get(idx)
         if layers is None:
             return
-        layers.owner = write.previous
+        if layers.owner_write != write.write:
+            if self._trading_stop_writes_out(idx) and write.write > layers.owner_ended:
+                layers.owner_refused[write.write] = write
+            else:
+                self._forget_unreachable_owner_refusals(idx)
+            return
         layers.drop_sent(write.merged, write.components)
+        previous, previous_write = write.previous, write.previous_write
+        while previous_write in layers.owner_refused:
+            refused = layers.owner_refused.pop(previous_write)
+            layers.drop_sent(refused.merged, refused.components)
+            previous, previous_write = refused.previous, refused.previous_write
+        layers.owner = previous
+        layers.owner_write = previous_write
+        self._forget_unreachable_owner_refusals(idx)
         self._persist_trading_stop_layers(idx)
+
+    def _trading_stop_writes_out(self, idx: int) -> bool:
+        """Whether a write of position ``idx``'s trading stop is in flight."""
+        return self._protection_writes.get(trading_stop_key(idx), (0, 0.0))[0] > 0
+
+    def _forget_unreachable_owner_refusals(self, idx: int) -> None:
+        """Drop the noted refusals of position ``idx`` once no write of it is in flight.
+
+        A noted refusal (:attr:`TradingStopLayers.owner_refused`) is put back
+        only by the refusal of a write that took the owner layer over after
+        it, which is in flight until answered; with none in flight, none is
+        ever read again. A position the run holds for long would otherwise
+        keep every refusal answered after a later write landed.
+        """
+        layers = self._trading_stop_layers_map().get(idx)
+        if layers is not None and layers.owner_refused and not self._trading_stop_writes_out(idx):
+            layers.owner_refused.clear()
+
+    def _owner_write_ended(self, idx: int, write: int) -> None:
+        """Exit write ``write`` of position ``idx`` ended without a refusal (landed, or of unknown outcome).
+
+        A noted refusal (:attr:`TradingStopLayers.owner_refused`) is put back
+        by the refusal of a write that took the owner layer over after it,
+        along writes refused in turn, and the ids grow in the order the writes
+        take the layer: no refusal older than a write that was not refused is
+        ever put back, whatever is still in flight, and those go.
+        """
+        layers = self._trading_stop_layers_map().get(idx)
+        if layers is None or write <= layers.owner_ended:
+            return
+        layers.owner_ended = write
+        for refused in [noted for noted in layers.owner_refused if noted < write]:
+            del layers.owner_refused[refused]
+
+    def _owner_layer_write(self, idx: int) -> int:
+        """The id of the exit write holding position ``idx``'s owner layer (:attr:`TradingStopLayers.owner_write`).
+
+        ``0`` when the position has no layers, or its owner levels were not
+        written in this process.
+        """
+        layers = self._trading_stop_layers_map().get(idx)
+        return 0 if layers is None else layers.owner_write
+
+    def _owner_write_holds(self, idx: int, write: int) -> bool:
+        """Whether exit write ``write`` still holds the owner layer of position ``idx``.
+
+        ``False`` once a later exit write took the layer over (until that
+        write's refusal puts it back, :meth:`_owner_trading_stop_refused`), or
+        once the position went: its layers went with it, and the next
+        position's never hold an earlier write (the ids are unique in the
+        process, :attr:`~_BybitBase._owner_writes_seq`).
+
+        :param write: :attr:`OwnerWrite.write` of the exit write.
+        """
+        layers = self._trading_stop_layers_map().get(idx)
+        return layers is not None and layers.owner_write == write
 
     def _owner_layer_levels(self, idx: int) -> Triple | None:
         """The owner levels the exits' writers asked position ``idx`` for last, as sent.
@@ -1366,6 +1630,31 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         if self._trading_stop_layers_legacy:
             return None
         return _NONE3 if layers is None else layers.owner
+
+    def _put_back_owner_layer(
+            self, idx: int, rows: Callable[[], Triple | None],
+    ) -> Triple | None:
+        """Give position ``idx`` back to an exit in the ownership rows (``rows``) and the owner layer.
+
+        One journal span: ``rows`` returns the owner levels the venue shows it
+        carries, or ``None`` having changed nothing. The owner layer then
+        asks for those levels, written by no exit write of this process
+        (:attr:`TradingStopLayers.owner_write` ``0``). A position without
+        layers, or whose trading stops predate them, keeps none. A span that
+        rolls back leaves the layers as they were in memory too
+        (:meth:`_layers_kept_on_failure`).
+
+        :return: What ``rows`` returned.
+        """
+        with self._layers_kept_on_failure(idx), self._journal_transaction():
+            owner = rows()
+            layers = self._trading_stop_layers_map().get(idx)
+            if owner is not None and layers is not None and not self._trading_stop_layers_legacy:
+                layers.owner = owner
+                layers.owner_write = 0
+                layers.owner_refused.clear()
+                self._persist_trading_stop_layers(idx)
+        return owner
 
     def _trading_stop_merged_with(
             self, idx: int, market: 'InstrumentInfo', owner: Triple,
@@ -1399,11 +1688,33 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             self._guard_cleared_trading_stop(key, idx)
         self._settle_bracket_handovers_logged(idx, owner)
 
+    def _trading_stop_taken(
+            self, idx: int, merged: Triple, key: str, owner: Triple, current: bool,
+    ) -> None:
+        """The venue took a write of ``merged`` on position ``idx`` (a success or "not modified").
+
+        :meth:`_trading_stop_landed` while the write belongs to the position
+        the run holds and still decides what it carries. A write of a
+        position the run saw go while it was out (``current`` ``False``,
+        :meth:`~_ProtectionMixin._settle_protection`) landed on that position
+        or on the one the venue holds now, and an exit write a later one took
+        the owner layer over from (:meth:`_owner_write_holds`) landed before
+        or after that one: what the position carries is not known
+        (:meth:`_trading_stop_outcome_unknown`), and its layers, guard and
+        handovers are not the write's to change.
+        """
+        if current:
+            self._trading_stop_landed(idx, merged, key, owner)
+            self._forget_unreachable_owner_refusals(idx)
+        else:
+            self._trading_stop_outcome_unknown(idx)
+
     def _trading_stop_outcome_unknown(self, idx: int) -> None:
         """A write of position ``idx`` may or may not have landed."""
         layers = self._trading_stop_layers_map().get(idx)
         if layers is not None:
             layers.landed = None
+        self._forget_unreachable_owner_refusals(idx)
 
     def _persist_trading_stop_layers(self, idx: int) -> None:
         """Journal the layers of position ``idx`` (a no-op without a journal).
@@ -1532,7 +1843,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
     def _open_failsafe_stop_record(
             self, idx: int, ref: str, protects: str, from_entry: str | None,
             component: Triple,
-    ) -> dict:
+    ) -> _StandOpen | None:
         """Record, before the write leaves, that the parent's fail-safe stop may stand.
 
         A stand interval is ``[since, until, stop, trailing, exit id,
@@ -1540,18 +1851,21 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         and trailing distance, and the exit of the parent's stop leg the level
         comes from (the worst one), the label a fired stop is booked under;
         the record names the parent's Pine entry. Levels that differ from
-        every interval still open start a pending interval beside them: the
+        every interval still open start a pending interval beside them (an
+        open interval a write that may have taken the stop off ended counts
+        as differing: its sure stand ended, or ends with the interval at that
+        write's send, :func:`_sure_stand`): the
         write may not land, and until the venue is known to carry it
         (:meth:`_failsafe_stops_landed`) the levels standing before stay open
         and effective, so a fired stop delivered late is ranked by the levels
         the venue carried when it executed. Records removed longer ago than
         :data:`_STOP_RECORD_RETENTION_MS` are purged.
 
-        :return: The record before this call (empty when there was none),
-            for :meth:`_restore_failsafe_stop_record`.
+        :return: What it changed, for :meth:`_undo_failsafe_stop_open`;
+            ``None`` without a journal.
         """
         if self.store_ctx is None:
-            return {}
+            return None
         now_ms = int(epoch_time() * 1000)
         records = self._failsafe_stop_records()
         key = f"{idx}:{ref}"
@@ -1560,16 +1874,24 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         stop, trailing = component[0], component[2]
         exit_id = self._failsafe_exit_id(ref, stop)
         current = next((item for item in reversed(intervals)
-                        if item[1] is None and (item[2], item[3]) == (stop, trailing)), None)
+                        if item[1] is None and item[7] is None and item[8] is None
+                        and (item[2], item[3]) == (stop, trailing)), None)
+        appended = relabelled = None
         if current is None:
-            intervals.append([now_ms, None, stop, trailing, exit_id, False])
-        elif exit_id is not None:
+            # A key of its own (:func:`_stand_key`): an interval of the same
+            # levels whose write left in the same millisecond moves this one's
+            # ``since`` earlier, which only widens the stand it may have held.
+            since = now_ms
+            keys = {_stand_key(item) for item in intervals}
+            while (since, _float_or_none(stop), _float_or_none(trailing)) in keys:
+                since -= 1
+            intervals.append([since, None, stop, trailing, exit_id, False, None, None, None])
+            appended = _stand_key(intervals[-1])
+        elif exit_id is not None and current[4] != exit_id:
+            relabelled = (_stand_key(current), current[4], exit_id)
             current[4] = exit_id
-        record = {
-            'idx': idx, 'ref': ref, 'side': protects,
-            'from_entry': from_entry or saved.get('from_entry'),
-            'intervals': intervals[-_MAX_INTERVALS:],
-        }
+        fields = {'side': protects, 'from_entry': from_entry or saved.get('from_entry')}
+        record = _stand_record({'idx': idx, 'ref': ref, **fields}, intervals[-_MAX_INTERVALS:])
         stale = [
             name for name, other in records.items()
             if name != key and all(
@@ -1578,18 +1900,118 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         ]
         self.store_ctx.replace_keyed_events(NATIVE_FAILSAFE_STOPS_EVENT, {key: record},
                                             removed=stale)
-        return saved
+        return _StandOpen(
+            not saved, appended, relabelled, tuple(intervals[:-_MAX_INTERVALS]),
+            {name: (saved.get(name), value) for name, value in fields.items()
+             if saved.get(name) != value})
 
-    def _restore_failsafe_stop_record(self, idx: int, ref: str, saved: dict) -> None:
-        """Put back the record :meth:`_open_failsafe_stop_record` found: the write never took effect."""
+    def _leave_failsafe_stop_records(self, idx: int, refs: Iterable[str]) -> int:
+        """Record, before the write leaves, that it may take these parents' fail-safe stops off.
+
+        Each open stand interval of the parents without one gets the write's
+        send as its ``leaving`` time (:func:`_stand_intervals`): from then on
+        the stop may be gone, and only stands until the venue is known to
+        carry the merge without it (:meth:`_failsafe_stops_landed` closes the
+        interval).
+
+        :return: The send time stamped, for :meth:`_unleave_failsafe_stop_records`.
+        """
+        now_ms = int(epoch_time() * 1000)
+        if self.store_ctx is None:
+            return now_ms
+        records = self._failsafe_stop_records()
+        for ref in refs:
+            key = f"{idx}:{ref}"
+            record = records.get(key)
+            if not record:
+                continue
+            intervals = _stand_intervals(record)
+            changed = False
+            for item in intervals:
+                if item[1] is None and item[7] is None:
+                    item[7] = now_ms
+                    changed = True
+            if changed:
+                self.store_ctx.replace_keyed_events(
+                    NATIVE_FAILSAFE_STOPS_EVENT, {key: _stand_record(record, intervals)})
+        return now_ms
+
+    def _unleave_failsafe_stop_records(self, idx: int, refs: Iterable[str],
+                                       left_ms: int, *, unknown: bool) -> None:
+        """Take back the ``leaving`` mark of a write that is not known to have left.
+
+        A refused write took nothing off. One of unknown outcome
+        (``unknown``) is judged as not taken until a later write or view
+        settles it, as the layers keep its components clearing (a later
+        write that leaves them out marks them again); its send stays as the
+        interval's ``doubted`` time, the earliest one kept
+        (:func:`_stand_intervals`): once the interval ends, the venue may
+        have taken the stop off from then on (:func:`_sure_stand`). Only the
+        mark this write set (``left_ms``,
+        :meth:`_leave_failsafe_stop_records`) goes, and only on an interval
+        still open: the records are read again, so whatever was journalled
+        while the request was out (a teardown closing them) stays.
+        """
         if self.store_ctx is None:
             return
+        with self._journal_transaction():
+            records = self._failsafe_stop_records()
+            for ref in refs:
+                key = f"{idx}:{ref}"
+                record = records.get(key)
+                if not record:
+                    continue
+                intervals = _stand_intervals(record)
+                changed = False
+                for item in intervals:
+                    if item[1] is None and item[7] == left_ms:
+                        item[7] = None
+                        if unknown and (item[8] is None or left_ms < item[8]):
+                            item[8] = left_ms
+                        changed = True
+                if changed:
+                    self.store_ctx.replace_keyed_events(
+                        NATIVE_FAILSAFE_STOPS_EVENT, {key: _stand_record(record, intervals)})
+
+    def _undo_failsafe_stop_open(self, idx: int, ref: str, opened: _StandOpen | None) -> None:
+        """Take back what :meth:`_open_failsafe_stop_record` changed: the write never took effect.
+
+        The record is read again in one journal transaction and only the
+        changes of that call go: the pending interval it appended (unless the
+        venue is known to carry its levels by now), the exit id it set (while
+        it is still the one it set), the intervals it trimmed, the record
+        fields it changed (while they still hold its values), and the record
+        it created, once nothing else is in it. Whatever was journalled while
+        the request was out (a teardown closing the intervals) stays.
+        """
+        if self.store_ctx is None or opened is None:
+            return
         key = f"{idx}:{ref}"
-        if saved:
-            self.store_ctx.replace_keyed_events(NATIVE_FAILSAFE_STOPS_EVENT, {key: saved})
-        else:
-            self.store_ctx.replace_keyed_events(NATIVE_FAILSAFE_STOPS_EVENT, {},
-                                                removed=[key])
+        with self._journal_transaction():
+            record = self._failsafe_stop_records().get(key)
+            if not record:
+                return
+            intervals = _stand_intervals(record)
+            appended = next((item for item in reversed(intervals)
+                             if not item[5] and _stand_key(item) == opened.appended), None)
+            intervals = [item for item in intervals if item is not appended]
+            if opened.relabelled is not None:
+                relabelled, before, after = opened.relabelled
+                for item in intervals:
+                    if _stand_key(item) == relabelled and item[4] == after:
+                        item[4] = before
+            present = {_stand_key(item) for item in intervals}
+            intervals = [*(item for item in opened.trimmed if _stand_key(item) not in present),
+                         *intervals][-_MAX_INTERVALS:]
+            if opened.created and not intervals:
+                self.store_ctx.replace_keyed_events(NATIVE_FAILSAFE_STOPS_EVENT, {},
+                                                    removed=[key])
+                return
+            fields = {name: before for name, (before, after) in opened.fields.items()
+                      if record.get(name) == after}
+            self.store_ctx.replace_keyed_events(
+                NATIVE_FAILSAFE_STOPS_EVENT,
+                {key: _stand_record({**record, **fields}, intervals)})
 
     def _close_failsafe_stop_record(
             self, idx: int, ref: str, *, until_ms: int | None = None,
@@ -1614,18 +2036,18 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                 changed = True
         if changed:
             self.store_ctx.replace_keyed_events(
-                NATIVE_FAILSAFE_STOPS_EVENT, {key: {**record, 'intervals': intervals}})
+                NATIVE_FAILSAFE_STOPS_EVENT, {key: _stand_record(record, intervals)})
 
     def _failsafe_stop_record_effective(self, idx: int, ref: str, component: Triple) -> None:
         """The venue carries ``component`` of the parent on position ``idx``.
 
-        The open interval of its levels becomes effective and every other
-        open interval of the parent ends now: the levels they recorded no
-        longer stand. The effective interval keeps its ``since``, the time
-        its write left: the venue may have carried the levels from any time
-        between the request and its answer, so a stop firing then may be
-        either (:meth:`_failsafe_stop_label_at` ranks such a fire by its
-        price).
+        The open interval of its levels becomes effective, landed now, and
+        every other open interval of the parent ends now: the levels they
+        recorded no longer stand. The effective interval keeps its ``since``,
+        the time its write left: the venue may have carried the levels from
+        any time between the request and its answer, so a stop firing then
+        may be either (:meth:`_failsafe_stop_label_at` ranks such a fire by
+        its price); they surely stand only from now on (:func:`_sure_stand`).
         """
         if self.store_ctx is None:
             return
@@ -1643,11 +2065,13 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         now_ms = int(epoch_time() * 1000)
         for item in intervals:
             if item is current:
-                item[5] = True
+                if not item[5]:
+                    item[5] = True
+                    item[6] = now_ms
             elif item[1] is None:
                 item[1] = now_ms
         self.store_ctx.replace_keyed_events(
-            NATIVE_FAILSAFE_STOPS_EVENT, {key: {**record, 'intervals': intervals}})
+            NATIVE_FAILSAFE_STOPS_EVENT, {key: _stand_record(record, intervals)})
 
     def _parent_stop_legs(self, ref: str) -> list['OrderRow']:
         """The parent's live stop-loss and trailing leg rows, oldest first."""
@@ -1691,15 +2115,25 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         venue clock trails the local one by no more than
         :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS` and leads
         it by no more than :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS`,
+        or both by the bound the core proved for every local moment between
+        (:meth:`~_EventStreamMixin._venue_clock_bounds`),
         so the fire happened at a local time between ``execTime`` minus the
-        lead bound and ``execTime`` plus the trail bound. A fire whose range
+        lead bound and ``execTime`` plus the trail bound (:func:`_fire_reach`).
+        A fire whose range
         misses the stand is not the fail-safe's, and stays external. A fire
         whose range only partly lies in it proves nothing, on either side of
         a boundary: a stop someone else set just after the fail-safe left
         (or just before it arrived) fires there as well, so it is ambiguous,
         judged by the disappearance reconcile without a claim. A boundary
         between two intervals of the run's own is none: both are the
-        fail-safe's. Each interval carries the levels that stood in it
+        fail-safe's. The stand an interval may have held reaches from its
+        write's send to its end; the one it surely held, from its landing to
+        right before a write that may have taken the stop off left
+        (:func:`_sure_stand`): the venue may take a write at any moment up to
+        its answer. A clear of unknown outcome is judged as not taken until a
+        later write or view settles it; once the interval ended, the stop
+        surely stood only until that clear's send. Each interval carries the levels that
+        stood in it
         (:meth:`_open_failsafe_stop_record`); only an interval with a level
         for the fired field (a stop level for a fired stop-loss, a trailing
         distance for a fired trailing stop) is part of the stand, so a fire
@@ -1726,9 +2160,24 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         as tight), a fired stop-loss is the one nearest its price. The known
         stop breaks a tie, then the looser, then the newer one.
 
+        Read with the wide bounds; a judgement the wide bounds leave
+        ambiguous reads it again with the bounds the core proved
+        (:meth:`_failsafe_stop_label_within`).
+
         :return: ``((exit id, parent Pine entry id), False)`` for a fire of
             a fail-safe stop, ``(None, True)`` for an ambiguous one, and
             ``(None, False)`` for an external one.
+        """
+        return self._failsafe_stop_label_within(entry, exec_side, VENUE_CLOCK_WIDE_BOUNDS)
+
+    def _failsafe_stop_label_within(
+            self, entry: dict, exec_side: str, bounds: VenueClockBounds,
+    ) -> tuple[tuple[str, str | None] | None, bool]:
+        """The labels of :meth:`_failsafe_stop_label_at` for the venue clock ``bounds``.
+
+        The fire's range for narrower bounds lies inside the one for wider
+        bounds, so a label the wide bounds decide (the range apart from the
+        stand, or inside its sure part whole) narrower ones decide the same.
         """
         stop_type = str(entry.get('stopOrderType') or '')
         if stop_type not in _STOP_FIRE_TYPES:
@@ -1753,14 +2202,16 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             from_entry = record.get('from_entry')
             parent_entry = from_entry if isinstance(from_entry, str) and from_entry else None
             held: list[_StandOption] = []
-            for since, until, stop, trailing, exit_id, effective in _stand_intervals(record):
+            for interval in _stand_intervals(record):
+                since, until, stop, trailing, exit_id, effective = interval[:6]
                 label = exit_id or parent_entry
                 level = trailing if trailing_fire else stop
                 if label is None or level is None:
                     continue
                 spans.append((since, until))
-                if effective:
-                    known.append((since, until))
+                sure = _sure_stand(interval) if effective else None
+                if sure is not None:
+                    known.append(sure)
                 if exec_ms <= 0:
                     holds = until is None
                 else:
@@ -1772,7 +2223,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             if held:
                 parents.append(held)
         if exec_ms > 0:
-            low, high = exec_ms - VENUE_CLOCK_LEAD_MAX_MS, exec_ms + VENUE_CLOCK_TRAIL_MAX_MS
+            low, high = _fire_reach(exec_ms, bounds)
             if _stand_reach(spans, low, high) == 'apart':
                 return None, False
             if _stand_reach(known, low, high) != 'covered':
@@ -1796,16 +2247,16 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                                             -o.looseness, -o.since))
         return best.labels, False
 
-    def _failsafe_stop_may_stand(self, entry: dict, exec_side: str, leg: LegType) -> bool:
+    def _failsafe_stop_may_stand(
+            self, entry: dict, exec_side: str, leg: LegType, bounds: VenueClockBounds,
+    ) -> bool:
         """Whether a native fail-safe stop may have carried the field a fired stop executed on.
 
         A fired stop-loss or trailing stop is the fail-safe's possibly when a
         journalled stand interval of a parent protecting the closed side, with
         a level for that field, reaches any local time the execution's
-        ``execTime`` can stand for (from ``execTime`` minus
-        :data:`~pynecore_bybit.helpers.VENUE_CLOCK_LEAD_MAX_MS` to ``execTime``
-        plus :data:`~pynecore_bybit.helpers.VENUE_CLOCK_TRAIL_MAX_MS`, as
-        :meth:`_failsafe_stop_label_at` reads it), a pending interval of a
+        ``execTime`` can stand for (:func:`_fire_reach`, as
+        :meth:`_failsafe_stop_label_within` reads it), a pending interval of a
         write that may never have landed included; without an ``execTime``,
         any journalled interval. The stand records hold no take-profit level,
         and the layers only what the position is made of now: a fired
@@ -1814,7 +2265,8 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         last started over (:attr:`TradingStopLayers.refs`, every component
         with a profit level among them, a suspended or cleared one included),
         or a stand record of a parent protecting that side reaches the
-        execution's time.
+        execution's time. ``bounds`` are the venue clock bounds of the
+        judgement (:meth:`~_EventStreamMixin._venue_stop_verdict`).
         """
         idx = self._closed_leg(exec_side)
         protected = 'buy' if exec_side == 'sell' else 'sell'
@@ -1831,33 +2283,28 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                             *layers.suspended.values()))):
                 return True
             profit_spans = [
-                (since, until)
+                (interval[0], interval[1])
                 for record in self._failsafe_stop_records().values()
                 if record.get('idx') == idx and record.get('side') == protected
-                for since, until, _stop, _trailing, _exit_id, _effective
-                in _stand_intervals(record)
+                for interval in _stand_intervals(record)
             ]
             if not profit_spans:
                 return False
             if exec_ms <= 0:
                 return True
-            return _stand_reach(profit_spans, exec_ms - VENUE_CLOCK_LEAD_MAX_MS,
-                                exec_ms + VENUE_CLOCK_TRAIL_MAX_MS) != 'apart'
+            return _stand_reach(profit_spans, *_fire_reach(exec_ms, bounds)) != 'apart'
         trailing_fire = leg is LegType.TRAILING_STOP
         spans: list[tuple[int, int | None]] = []
         for record in self._failsafe_stop_records().values():
             if record.get('idx') != idx or record.get('side') != protected:
                 continue
-            spans.extend((since, until)
-                         for since, until, stop, trailing, _exit_id, _effective
-                         in _stand_intervals(record)
-                         if (trailing if trailing_fire else stop) is not None)
+            spans.extend((interval[0], interval[1]) for interval in _stand_intervals(record)
+                         if interval[3 if trailing_fire else 2] is not None)
         if not spans:
             return False
         if exec_ms <= 0:
             return True
-        return _stand_reach(spans, exec_ms - VENUE_CLOCK_LEAD_MAX_MS,
-                            exec_ms + VENUE_CLOCK_TRAIL_MAX_MS) != 'apart'
+        return _stand_reach(spans, *_fire_reach(exec_ms, bounds)) != 'apart'
 
     @staticmethod
     def _row_owns_fired_field(row: 'OrderRow', leg: LegType) -> bool:
@@ -2134,6 +2581,9 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             suspended = dict(layers.suspended)
             layers.take_off(removed)
             layers.suspend(removed)
+            # The write leaves every clearing component out of the merge.
+            left = list(layers.clearing)
+            left_ms = self._leave_failsafe_stop_records(idx, left)
             merged = self._merged_trading_stop(layers, market)
             owner = layers.owner
             components = layers.note_sent(merged)
@@ -2149,36 +2599,51 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             key, levels, row_coid=self._trading_stop_record_row(idx, layers.side, row_coid),
             protects=layers.side)
         try:
-            await self._call('/v5/position/trading-stop', method='post',
-                             body=self._trading_stop_body(market, idx, merged), auth=True)
+            # The run may see the position go while the write is out (a
+            # reducing fill retires it without the trading-stop lock) and the
+            # next position open on the same index: a ``10002`` answer is
+            # signed anew only while the guard still holds the write, which
+            # it forgets with the position. Otherwise the refusal is the answer.
+            with timestamp_retry_while(lambda: write in self._protection_write_ids):
+                await self._call('/v5/position/trading-stop', method='post',
+                                 body=self._trading_stop_body(market, idx, merged),
+                                 auth=True)
         except BybitAPIError as e:
             if e.ret_code == 34040:
-                self._settle_protection(key, levels, write=write)
-                self._trading_stop_landed(idx, merged, key, owner)
+                self._trading_stop_taken(
+                    idx, merged, key, owner, self._settle_protection(key, levels, write=write))
                 return
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 # The components stay clearing: the next pass sends again.
                 self._settle_protection(key, None, write=write)
                 self._trading_stop_outcome_unknown(idx)
+                self._unleave_failsafe_stop_records(idx, left, left_ms, unknown=True)
                 raise
-            self._settle_protection(key, None, rejected=levels, write=write)
-            self._failsafe_write_refused(idx, merged, components, dict(removed), clearing,
-                                         suspended)
+            current = self._settle_protection(key, None, rejected=levels, write=write)
+            if current:
+                self._failsafe_write_refused(idx, merged, components, dict(removed), clearing,
+                                             suspended)
+            self._unleave_failsafe_stop_records(idx, left, left_ms, unknown=False)
             if is_trading_stop_zero_position_reject(e):
-                self._forget_protection(key)
-                self._venue_proved_bare(idx)
+                if current:
+                    # A write of a position gone since says nothing of the next one's,
+                    # nor its refusal of the trading stop the venue holds now.
+                    self._forget_protection(key)
+                    self._venue_proved_bare(idx)
             raise
         except VenueWritesQuarantinedError:
             self._settle_protection(key, None, rejected=levels, write=write)
             self._failsafe_write_refused(idx, merged, components, dict(removed), clearing,
                                          suspended)
+            self._unleave_failsafe_stop_records(idx, left, left_ms, unknown=False)
             raise
         except BaseException:
             self._settle_protection(key, None, write=write)
             self._trading_stop_outcome_unknown(idx)
+            self._unleave_failsafe_stop_records(idx, left, left_ms, unknown=True)
             raise
-        self._settle_protection(key, levels, write=write)
-        self._trading_stop_landed(idx, merged, key, owner)
+        self._trading_stop_taken(
+            idx, merged, key, owner, self._settle_protection(key, levels, write=write))
 
     # --- suspended components -----------------------------------------------------
 

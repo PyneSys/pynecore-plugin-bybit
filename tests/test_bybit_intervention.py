@@ -57,6 +57,7 @@ from pynecore_bybit.exceptions import BybitAPIError, BybitConnectionError
 from pynecore_bybit.helpers import (
     EXECUTION_CURSOR_OVERLAP_MS,
     VENUE_CLOCK_TRAIL_MAX_MS,
+    trading_stop_key,
     wire_link_id,
 )
 from pynecore_bybit.ledger import ORIGIN_USER, LegEvent, LegLedger
@@ -5178,3 +5179,95 @@ def __test_later_stop_execution_after_the_run_share_is_claimed_books_no_phantom_
     _push(plugin, __test_helper_view(size=0, seq=81))
     assert plugin.quarantines == []
     assert plugin._run_owned_signed_size() == 0.0
+
+
+def __test_hedge_gone_leg_answer_does_not_suppress_the_next_positions_stop__(tmp_path):
+    """The zero-position answer records nothing on a ``positionIdx`` the venue reuses.
+
+    The emulator read the Buy leg open, but it had closed by the time the
+    trading-stop write arrived. The next Buy position opens on the same
+    ``positionIdx`` (the leg reads exactly as before) and its exit asks for
+    the same stop: it must go out, the new position holds none.
+    """
+    plugin, emulator = __test_helper_hedge_leg_plugin(tmp_path, "hedge-gone-reused", [
+        BybitAPIError(
+            "Bybit API error on /v5/position/trading-stop: retCode=10001 "
+            "can not set tp/sl/ts for zero position", ret_code=10001),
+        {},
+    ])
+    _seed_long(plugin, qty=0.002, side='buy')
+    asyncio.run(emulator.run_exit_bracket(
+        __test_helper_exit_envelope('A', sl=90000.0), plugin))
+    asyncio.run(emulator.run_exit_bracket(
+        __test_helper_exit_envelope('A', sl=90000.0), plugin))
+    assert __test_helper_trading_stop_bodies(plugin) == [
+        ('0', '90000', '0'), ('0', '90000', '0')]
+
+
+def __test_hedge_gone_leg_answer_is_redriven_by_the_settle_pass_alone__(tmp_path):
+    """A zero-position answer leaves the exit unconfirmed until a settle pass decides it.
+
+    No second attach comes: the next settle pass re-reads the leg. A leg open
+    again (the next position on the same ``positionIdx``) gets the stop its
+    owner asks for; a leg still gone is dropped without a write.
+    """
+    plugin, emulator = __test_helper_hedge_leg_plugin(tmp_path, "hedge-gone-settled", [
+        BybitAPIError(
+            "Bybit API error on /v5/position/trading-stop: retCode=10001 "
+            "can not set tp/sl/ts for zero position", ret_code=10001),
+        {},
+    ])
+    _seed_long(plugin, qty=0.002, side='buy')
+    asyncio.run(emulator.run_exit_bracket(
+        __test_helper_exit_envelope('A', sl=90000.0), plugin))
+    assert emulator.needs_settling()
+    result = asyncio.run(emulator.settle_leg_writes('BTCUSDT', plugin, 0.0))
+    assert result.refused == ()
+    assert len(result.confirmed) == 1
+    assert __test_helper_trading_stop_bodies(plugin) == [
+        ('0', '90000', '0'), ('0', '90000', '0')]
+    assert not emulator.needs_settling()
+
+    plugin, emulator = __test_helper_hedge_leg_plugin(tmp_path, "hedge-gone-dropped", [
+        BybitAPIError(
+            "Bybit API error on /v5/position/trading-stop: retCode=10001 "
+            "can not set tp/sl/ts for zero position", ret_code=10001),
+    ])
+    _seed_long(plugin, qty=0.002, side='buy')
+    asyncio.run(emulator.run_exit_bracket(
+        __test_helper_exit_envelope('A', sl=90000.0), plugin))
+
+    async def no_legs(_symbol: str) -> list[PositionLeg]:
+        return []
+
+    plugin.fetch_raw_positions = no_legs
+    result = asyncio.run(emulator.settle_leg_writes('BTCUSDT', plugin, 0.0))
+    assert result.confirmed == frozenset() and result.refused == ()
+    assert __test_helper_trading_stop_bodies(plugin) == [('0', '90000', '0')]
+    assert not emulator.needs_settling()
+
+
+def __test_hedge_late_success_for_a_gone_position_does_not_suppress_the_next_stop__(tmp_path):
+    """A trading-stop write answered after the run saw its position go confirms nothing.
+
+    The venue took the stop, but the run saw the Buy position go while the
+    write was out: the answer may belong to that position, and the next one
+    on the same ``positionIdx`` holds nothing. Its identical exit goes out.
+    """
+    plugin, emulator = __test_helper_hedge_leg_plugin(
+        tmp_path, "hedge-late-success", [{}, {}])
+    _seed_long(plugin, qty=0.002, side='buy')
+    answered: list[bool] = []
+
+    def position_went(_body: dict) -> None:
+        if not answered:
+            answered.append(True)
+            plugin._forget_protection(trading_stop_key(1))
+
+    plugin.during['/v5/position/trading-stop'] = position_went
+    asyncio.run(emulator.run_exit_bracket(
+        __test_helper_exit_envelope('A', sl=90000.0), plugin))
+    asyncio.run(emulator.run_exit_bracket(
+        __test_helper_exit_envelope('A', sl=90000.0), plugin))
+    assert __test_helper_trading_stop_bodies(plugin) == [
+        ('0', '90000', '0'), ('0', '90000', '0')]

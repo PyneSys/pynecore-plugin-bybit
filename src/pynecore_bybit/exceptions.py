@@ -65,10 +65,19 @@ class BybitPositionDataError(BybitError):
     retryable = True
 
 
+class BybitVenueTimeError(BybitError):
+    """The venue's ``/v5/market/time`` answer holds no readable time.
+
+    Raised by :meth:`~_PositionsMixin.fetch_venue_time`;
+    the core counts it as a failed clock read, not as a transient fault.
+    """
+
+
 class BybitAPIError(BybitError):
     """The API answered with a non-zero ``retCode``.
 
     :ivar ret_code: The Bybit ``retCode`` value.
+    :ivar status_code: The HTTP status of the answer, ``None`` when not known.
     """
 
     #: ``retCode`` values that signal a transient server-side condition —
@@ -77,13 +86,64 @@ class BybitAPIError(BybitError):
     #: a permanent request problem.
     _RETRYABLE_CODES = frozenset({10000, 10002, 10006, 10016, 10018})
 
-    def __init__(self, message: str, *, ret_code: int):
+    def __init__(self, message: str, *, ret_code: int, status_code: int | None = None):
         super().__init__(message)
         self.ret_code = ret_code
+        self.status_code = status_code
 
     @property
     def retryable(self) -> bool:  # type: ignore[override]
         return self.ret_code in self._RETRYABLE_CODES
+
+
+class BybitGonePositionWriteError(BybitAPIError):
+    """A refusal of a trading-stop write whose position went while it was out.
+
+    Any answered refusal, a "not modified" one (``34040``) included. The run
+    saw the position the write addressed go before the answer came: the
+    answer proves nothing of the position the venue holds now, whose trading
+    stop may be a later write's, and the write changed nothing. Raised by
+    :meth:`~_ExecutionMixin._post_trading_stop` in place of the venue's
+    answer, with its ``retCode`` and message.
+    """
+
+
+class BybitOvertakenTradingStopRefusalError(BybitAPIError):
+    """A refusal of a trading-stop write a later exit write took over while it was out.
+
+    The refused write changed nothing, and the later write of the same
+    position decides what it carries: the refusal says nothing of whether
+    the position is protected. Among them a ``10002`` answer whose retry its
+    gate refused (:func:`~pynecore_bybit.rest.timestamp_retry_while`).
+    Raised by :meth:`~_ExecutionMixin._post_trading_stop` in place of the
+    venue's answer, with its ``retCode`` and message, after the refusal's
+    bookkeeping.
+    """
+
+
+class BybitTradingStopWriteUnknownError(BybitError):
+    """A trading-stop write whose outcome is unknown: a server-side or transport failure.
+
+    Raised by :meth:`~_ExecutionMixin._post_trading_stop` in place of the
+    failure (chained as its cause).
+
+    :ivar owner_write: The id of the exit write
+        (:meth:`~_FailsafeMixin._owner_trading_stop`), for the readback and
+        retry to tell whether it still holds the position's owner layer.
+    :ivar superseded: The write no longer decides what the position carries:
+        a later exit write took the owner layer over while it was out, or
+        its position went. Neither its readback nor a resend applies to
+        the position the venue holds now.
+    :ivar ret_code: The ``retCode`` of a server-side failure; ``None`` for
+        a transport failure.
+    """
+
+    def __init__(self, message: str, *, owner_write: int, superseded: bool,
+                 ret_code: int | None = None):
+        super().__init__(message)
+        self.owner_write = owner_write
+        self.superseded = superseded
+        self.ret_code = ret_code
 
 
 class BybitSymbolError(BybitError, ValueError):

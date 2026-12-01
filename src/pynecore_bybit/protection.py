@@ -89,7 +89,7 @@ import sqlite3
 from abc import ABC
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from time import time as epoch_time
+from time import monotonic, time as epoch_time
 from typing import TYPE_CHECKING
 
 from pynecore.core.broker.idempotency import (
@@ -361,19 +361,29 @@ class _ProtectionMixin(_BybitBase, ABC):
         :param protects: The position side (``'buy'`` / ``'sell'``) a
             trading stop protects; the venue clears the stop when that
             position closes or flips.
-        :return: The write's id, for :meth:`_settle_protection`'s ``write``.
+        :return: The write's id, for :meth:`_settle_protection`'s ``write``:
+            unique in the process, so it never names a write of the key's
+            next life (:attr:`~_BybitBase._protection_write_ids`).
         """
         if protects is not None:
             self._protected_sides[key] = protects
         in_flight, _ = self._protection_writes.get(key, (0, 0.0))
         self._protection_writes[key] = (in_flight + 1, epoch_time())
-        return self._protection_guard().expect(key, levels, row_coid=row_coid)
+        self._protection_writes_mono[key] = monotonic()
+        gen = self._protection_guard().expect(key, levels, row_coid=row_coid)
+        self._protection_writes_seq += 1
+        self._protection_write_ids[self._protection_writes_seq] = (key, gen)
+        return self._protection_writes_seq
 
     def _settle_protection(
             self, key: str, confirmed: ProtectionLevels | None, *,
             rejected: ProtectionLevels | None = None, write: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Close one write recorded by :meth:`_expect_protection`.
+
+        A write whose key was forgotten since it was sent addressed a
+        protection or position that is gone: its answer changes nothing, not
+        the in-flight count or the guard record of the key's next life.
 
         :param key: The guard key.
         :param confirmed: The levels the venue accepted; ``None`` when the
@@ -386,13 +396,23 @@ class _ProtectionMixin(_BybitBase, ABC):
         :param write: The id :meth:`_expect_protection` returned for this
             write, so the answer closes exactly that write even while other
             writes of the same levels are open.
+        :return: Whether the write still belonged to the guarded key; ``False``
+            for a write of a forgotten key's earlier life.
         """
+        gen: int | None = None
+        if write is not None:
+            recorded = self._protection_write_ids.pop(write, None)
+            if recorded is None:
+                return False
+            gen = recorded[1]
         in_flight = self._protection_writes.get(key)
         if in_flight is not None:
             self._protection_writes[key] = (max(0, in_flight[0] - 1), epoch_time())
+            self._protection_writes_mono[key] = monotonic()
             if in_flight[0] <= 1:
                 self._wake_protection_idle(key)
-        self._protection_guard().settle(key, confirmed, rejected=rejected, write=write)
+        self._protection_guard().settle(key, confirmed, rejected=rejected, write=gen)
+        return True
 
     async def _await_protection_idle(self, key: str) -> None:
         """Wait until no own write of ``key`` is in flight.
@@ -427,6 +447,10 @@ class _ProtectionMixin(_BybitBase, ABC):
         """
         self._protected_sides.pop(key, None)
         self._protection_writes.pop(key, None)
+        self._protection_writes_mono.pop(key, None)
+        for write in [write for write, (written, _) in self._protection_write_ids.items()
+                      if written == key]:
+            del self._protection_write_ids[write]
         self._wake_protection_idle(key)
         self._own_order_qtys.pop(key, None)
         self._qty_mismatches.pop(key, None)
@@ -1465,6 +1489,7 @@ class _ProtectionMixin(_BybitBase, ABC):
         if not flagged:
             return
         read_started_at = epoch_time()
+        read_started_mono = monotonic()
         try:
             orders, conclusive = await self._open_order_rows(market)
             if conclusive:
@@ -1473,7 +1498,8 @@ class _ProtectionMixin(_BybitBase, ABC):
             if market.category != CATEGORY_SPOT:
                 rows = await self._fetch_position_rows(market)
                 self._observe_position_rows(rows, market,
-                                            read_started_at=read_started_at)
+                                            read_started_at=read_started_at,
+                                            read_started_mono=read_started_mono)
         except BybitError as exc:
             logger.warning(
                 "Bybit resume baseline snapshot failed (the next view sets "
@@ -1484,7 +1510,7 @@ class _ProtectionMixin(_BybitBase, ABC):
 
     def _observe_position_rows(
             self, rows: list[dict], market: 'InstrumentInfo', *,
-            read_started_at: float | None,
+            read_started_at: float | None, read_started_mono: float | None = None,
     ) -> None:
         """Judge the trading stops a position push or snapshot shows.
 
@@ -1508,6 +1534,9 @@ class _ProtectionMixin(_BybitBase, ABC):
         :param rows: The symbol's position rows.
         :param read_started_at: Wall-clock start of a REST snapshot read;
             ``None`` for a push.
+        :param read_started_mono: Monotonic-clock start of that read, which
+            the handover settlement needs to give a stop back; ``None`` for a
+            push, or a read that took none.
         """
         if market.category == CATEGORY_SPOT:
             return
@@ -1533,7 +1562,8 @@ class _ProtectionMixin(_BybitBase, ABC):
                 protected = self._trading_stop_side(key, idx)
                 gone = size <= 0.0 or (protected is not None
                                        and str(row.get('side') or '').lower() != protected)
-                self._settle_bracket_handovers_by_view(idx, row, gone, market)
+                self._settle_bracket_handovers_by_view(idx, row, gone, market,
+                                                      read_started_at, read_started_mono)
             elif size <= 0.0 and self._view_postdates_own_writes(key, read_started_at):
                 self._venue_proved_bare(idx)
             first_view = idx in self._share_unviewed

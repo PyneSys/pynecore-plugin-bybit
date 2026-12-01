@@ -19,6 +19,7 @@ import asyncio
 import os
 import threading
 from pathlib import Path
+from time import monotonic, time as epoch_time
 
 from pynecore.core.broker.parked_dispatch import ParkedDispatchResolver
 
@@ -171,6 +172,13 @@ class Bybit(
         self._disappearance = None
         self._protected_sides = {}
         self._protection_writes = {}
+        self._protection_writes_mono = {}
+        self._protection_write_ids = {}
+        self._netting_attaches_out = {}
+        self._netting_attach_landed = {}
+        self._netting_attach_rollbacks = {}
+        self._netting_attach_seq = 0
+        self._netting_deferred_put_backs = {}
         self._own_order_qtys = {}
         self._qty_mismatches = {}
         self._qty_reported = set()
@@ -183,6 +191,8 @@ class Bybit(
         self._ledger_hold = 0
         self._reported_close_orders = set()
         self._share_start = {}
+        self._process_started_ms = int(epoch_time() * 1000)
+        self._process_started_mono = monotonic()
         self._share_held_since = {}
         self._pending_tpsl_orders = {}
         self._leg_view_at = {}

@@ -45,6 +45,7 @@ from time import time as epoch_time
 from typing import TYPE_CHECKING, Callable
 
 from pynecore.core.broker.exceptions import (
+    ExchangeConnectionError,
     ExchangeOrderRejectedError,
     OrderDispositionUnknownError,
     VenueWritesQuarantinedError,
@@ -57,6 +58,7 @@ from pynecore.core.broker.models import (
     LegType,
     OrderType,
     PositionLeg,
+    VenueTime,
 )
 from pynecore.core.broker.one_way_emulator import close_leg_row_client_order_id
 from pynecore.core.broker.store_helpers import (
@@ -66,6 +68,7 @@ from pynecore.core.broker.store_helpers import (
     PENDING_DISPATCH_STATES,
     iter_active_bracket_ownerships,
 )
+from pynecore.core.plugin import override
 from pynecore.types.strategy import ADOPTED_STARTUP_EXTRA_KEY
 
 from ._base import _BybitBase
@@ -73,8 +76,10 @@ from .exceptions import (
     AMBIGUOUS_DISPOSITION_CODES,
     BybitAdoptionBaselineError,
     BybitAPIError,
+    BybitConnectionError,
     BybitError,
     BybitPositionDataError,
+    BybitVenueTimeError,
     classify_read_error,
     is_benign_trading_stop_reject,
     map_broker_error,
@@ -97,6 +102,7 @@ from .helpers import (
     wire_link_id,
 )
 from .models import InstrumentInfo
+from .rest import timestamp_retry_while
 
 if TYPE_CHECKING:
     from pynecore.core.broker.storage import OrderRow
@@ -177,6 +183,21 @@ def _wire_int(value: object, *, field: str) -> int:
         raise BybitPositionDataError(
             f"Bybit position field {field!r} is not an integer: {value!r}"
         ) from exc
+
+
+def _venue_clock(result: dict) -> VenueTime:
+    """The venue time a ``/v5/market/time`` result carries.
+
+    ``timeNano`` (nanoseconds) floored to milliseconds, at a millisecond
+    resolution; without it ``timeSecond``, which the venue truncates to the
+    second, at a second resolution. A field left empty reads as zero.
+
+    :raises BybitPositionDataError: When the field read is not an integer.
+    """
+    nano = result.get('timeNano')
+    if nano not in (None, ''):
+        return VenueTime(_wire_int(nano, field='timeNano') // 1_000_000, 1)
+    return VenueTime(_wire_int(result.get('timeSecond'), field='timeSecond') * 1000, 1000)
 
 
 def _exposure_when_executed(
@@ -596,17 +617,45 @@ class _PositionsMixin(_BybitBase, ABC):
     async def _venue_time_ms(self) -> int:
         """Read the venue server clock (``/v5/market/time``) in epoch-ms."""
         result = await self._call('/v5/market/time')
-        nano = result.get('timeNano')
         try:
-            if nano not in (None, ''):
-                return _wire_int(nano, field='timeNano') // 1_000_000
-            return _wire_int(
-                result.get('timeSecond'), field='timeSecond',
-            ) * 1000
+            return _venue_clock(result).server_ms
         except BybitPositionDataError as exc:
             raise BybitAdoptionBaselineError(
                 "adoption baseline: venue time response is invalid"
             ) from exc
+
+    @override
+    async def fetch_venue_time(self) -> VenueTime:
+        """Read the venue clock once: one unsigned ``GET /v5/market/time``.
+
+        No cache and no retry, and the read is unsigned, so it works with a
+        skewed local clock too. The time is ``timeNano`` floored to
+        milliseconds (``resolution_ms`` 1), else ``timeSecond``, which the
+        venue truncates to the second (``resolution_ms`` 1000).
+
+        :raises ExchangeConnectionError: For a transient fault: no answer
+            (connection error, timeout), an answer that is no JSON envelope (a
+            gateway's error page), an HTTP 5xx, or a ``retCode`` the venue
+            marks transient (:attr:`~BybitAPIError.retryable`).
+        :raises BybitAPIError: For any other reject.
+        :raises BybitVenueTimeError: For an answer holding no readable,
+            positive time.
+        """
+        try:
+            result = await self._call('/v5/market/time')
+        except BybitConnectionError as exc:
+            raise ExchangeConnectionError(str(exc)) from exc
+        except BybitAPIError as exc:
+            if exc.retryable or (exc.status_code is not None and exc.status_code >= 500):
+                raise ExchangeConnectionError(str(exc)) from exc
+            raise
+        try:
+            answer = _venue_clock(result)
+        except BybitPositionDataError as exc:
+            raise BybitVenueTimeError(f"Bybit venue time answer is unreadable: {exc}") from exc
+        if answer.server_ms <= 0:
+            raise BybitVenueTimeError(f"Bybit venue time answer holds no time: {result!r}")
+        return answer
 
     @staticmethod
     def _position_rows_signature(rows: list[dict]) -> tuple:
@@ -1776,7 +1825,7 @@ class _PositionsMixin(_BybitBase, ABC):
             trail_offset: float | None,
             qty: float,
             coid: str,
-    ) -> None:
+    ) -> bool | None:
         """Write the whole bracket of ONE hedge leg.
 
         ``POST /v5/position/trading-stop`` sets the position-attribute
@@ -1791,6 +1840,13 @@ class _PositionsMixin(_BybitBase, ABC):
         zero-position response, an idempotent re-amend with "not modified"
         — both benign no-ops (see
         :func:`~pynecore_bybit.exceptions.is_benign_trading_stop_reject`).
+        The zero-position one returns ``False``: nothing was written, so the
+        core records no protection on the ``positionIdx``, which the venue
+        reuses for its next position on the side. A write taken (or found in
+        place) after the run saw its position go, or after a later exit write
+        took the trading stop over, returns ``False`` as well: the answer may
+        belong to the earlier position and proves nothing of the one the
+        index holds now.
 
         ``qty`` is unused: the trading stop is written ``tpslMode=Full`` and
         covers the whole venue position, which is all the core ever asks of
@@ -1811,7 +1867,16 @@ class _PositionsMixin(_BybitBase, ABC):
         :meth:`~_ExecutionMixin._open_trading_stop_write`). The venue taking
         it, or finding the leg already carrying it, answers it; one that did
         not land (refused, flat, or kept from leaving by the quarantine) is
-        taken out again.
+        taken out again. A later exit write of the leg may take its trading
+        stop over while this one is out
+        (:meth:`~_FailsafeMixin._owner_write_holds`), and the venue may apply
+        the two in either order: this write taken, or found "not modified",
+        then leaves what the leg carries unknown, and its zero-position
+        refusal proves nothing of the leg the later write found. Any refusal
+        of a write whose leg the run saw go while it was out is a benign no-op
+        like the zero-position one, and returns ``False`` too: the write
+        changed nothing on a leg that is gone, and proves nothing of the
+        position the venue holds on it now.
 
         The leg's trading stop also carries the native fail-safe stop of a
         parent whose partial bracket protects the same leg: the write sends
@@ -1846,28 +1911,50 @@ class _PositionsMixin(_BybitBase, ABC):
         levels = trading_stop_levels(*merged)
         write = self._expect_protection(key, levels, row_coid=update.row_coid)
         body = self._trading_stop_body(market, idx, merged, owner=owner, owner_wire=owner_wire)
+        refused = False
         try:
-            await self._call('/v5/position/trading-stop', method='post', body=body, auth=True)
+            # Signed anew after an expired timestamp only while no later exit
+            # write took the trading stop over.
+            with timestamp_retry_while(lambda: self._owner_write_holds(idx, update.write)):
+                await self._call('/v5/position/trading-stop', method='post', body=body,
+                                 auth=True)
         except BybitAPIError as e:
+            # Whether the write still decides what the leg carries: a later
+            # exit write of the leg may have taken it over while it was out,
+            # and the venue may apply the two in either order.
+            holds = self._owner_write_holds(idx, update.write)
+            current = True
             if e.ret_code == 34040:
                 # "Not modified": the leg already carries these levels.
-                self._settle_protection(key, levels, write=write)
+                current = self._settle_protection(key, levels, write=write)
             elif e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
                 self._settle_protection(key, None, write=write)
                 self._trading_stop_outcome_unknown(idx)
             else:
-                self._settle_protection(key, None, rejected=levels, write=write)
-                self._owner_trading_stop_refused(idx, update)
-            if is_benign_trading_stop_reject(e):
+                current = self._settle_protection(key, None, rejected=levels, write=write)
+                if current:
+                    refused = True
+                    self._owner_trading_stop_refused(idx, update)
+            if is_benign_trading_stop_reject(e) or not current:
                 if e.ret_code != 34040:
-                    # The leg is flat: nothing left to guard, and nothing on it.
-                    self._forget_protection(key)
+                    # The leg is flat, or the run saw it go while the write was
+                    # out (any refusal then took nothing off a leg that is
+                    # gone): nothing left to guard, and nothing on it (a write
+                    # of a position gone since, or one a later write took over,
+                    # says nothing of the guard or the trading stop of the
+                    # position the venue holds now).
                     self._drop_trading_stop_write(attach)
-                    self._venue_proved_bare(idx)
-                else:
-                    self._trading_stop_landed(idx, merged, key, owner)
-                    self._answer_trading_stop_write(attach)
-                return
+                    if current and holds:
+                        self._forget_protection(key)
+                        self._venue_proved_bare(idx)
+                    elif current:
+                        self._trading_stop_outcome_unknown(idx)
+                    return False
+                self._trading_stop_taken(idx, merged, key, owner, current and holds)
+                self._answer_trading_stop_write(attach)
+                # Found in place on a position gone since, or under a later
+                # write: it proves nothing of the position the leg holds now.
+                return None if current and holds else False
             if e.ret_code not in AMBIGUOUS_DISPOSITION_CODES:
                 self._drop_trading_stop_write(attach)
             if e.ret_code in AMBIGUOUS_DISPOSITION_CODES:
@@ -1896,9 +1983,16 @@ class _PositionsMixin(_BybitBase, ABC):
                     client_order_id=coid, cause=e,
                 ) from e
             raise
-        self._settle_protection(key, levels, write=write)
-        self._trading_stop_landed(idx, merged, key, owner)
+        finally:
+            if not refused:
+                self._owner_write_ended(idx, update.write)
+        holds = self._owner_write_holds(idx, update.write)
+        current = self._settle_protection(key, levels, write=write) and holds
+        self._trading_stop_taken(idx, merged, key, owner, current)
         self._answer_trading_stop_write(attach)
+        # Taken by a position gone since, or under a later write: it proves
+        # nothing of the position the leg holds now.
+        return None if current else False
 
     async def bracket_matches(
             self, symbol: str, leg_id: str, *,

@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from .hosts import BybitHosts
     from .inventory import _BybitSpotPort
     from .failsafe import OwnerWrite, TradingStopLayers, Triple
-    from .helpers import TradingStopPrior
+    from .helpers import TradingStopPrior, VenueClockBounds
     from .ledger import LedgerSnapshot, LegLedger
     from .models import InstrumentInfo
     from .ws import BybitWebSocket
@@ -377,6 +377,36 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # last one was sent or settled. A position view older than that must
     # not retire the key (a flat read that predates the bot's own attach).
     _protection_writes: dict[str, tuple[int, float]]
+    # Per protection key: the local monotonic time (seconds) of the same
+    # moment as :attr:`_protection_writes`, which a step of the wall clock
+    # does not move.
+    _protection_writes_mono: dict[str, float]
+    # Write id :meth:`~_ProtectionMixin._expect_protection` returned -> its
+    # protection key and the guard's id of the write, while the write is
+    # unanswered and its key still guarded. Forgetting a key drops its
+    # writes, so a late answer to a write of a position gone since settles
+    # nothing of the next position on the same key.
+    _protection_write_ids: dict[int, tuple[str, int]]
+    # How many protection writes this process recorded: the id of the newest.
+    _protection_writes_seq: int = 0
+    # Netting ownership row ``orderLinkId`` -> ids of its trading-stop
+    # attaches still awaiting their outcome, the newest of the attaches out
+    # together that landed or whose outcome stays unknown, and the put-back of
+    # the earliest attach refused after it
+    # (:meth:`~_ExecutionMixin._end_netting_attach`).
+    _netting_attaches_out: dict[str, set[int]]
+    _netting_attach_landed: dict[str, int]
+    _netting_attach_rollbacks: 'dict[str, tuple[int, Callable[[bool], None]]]'
+    _netting_attach_seq: int
+    # Netting ownership row ``orderLinkId`` of an attach still out -> the
+    # put-backs of the refused attaches whose rows it took over, run after
+    # its own put-back when it is refused and dropped once it is not (landed,
+    # of unknown outcome, or cancelled;
+    # :meth:`~_ExecutionMixin._netting_put_back_receiver`). In memory only: a
+    # restart loses them, and a position snapshot showing the stop they took
+    # over standing gives the position back to its exit
+    # (:meth:`~_ExecutionMixin._reconcile_handover_owner`).
+    _netting_deferred_put_backs: 'dict[str, list[Callable[[], None]]]'
     # Quantities the bot itself sent per guarded order ``orderLinkId`` (the
     # dispatch and every own amend): a venue view showing another quantity
     # was amended by someone else. The journal row's quantity counts too, so
@@ -420,6 +450,13 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # is not known (:attr:`_share_start` absent): the adoption baseline's
     # floor after a restart. Dropped when the share's side changes.
     _share_held_since: dict[int, int]
+    # Local wall-clock time (epoch ms) this plugin instance was created: no
+    # instant this process records is earlier, and no instant an earlier
+    # process of the run recorded is much later
+    # (:meth:`~_EventStreamMixin._venue_clock_bounds`).
+    _process_started_ms: int
+    # The local monotonic time (seconds) of the same moment.
+    _process_started_mono: float
     # Foreign TP/SL orders already judged (reported or logged): venue order
     # id -> ``(quantity, trigger price)`` of the newest verdict, ``None`` once
     # reported. Restored from the journal on first use; ``None`` before.
@@ -464,6 +501,11 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # version wrote them): a position without layers then takes its owner
     # levels from the live bracket-ownership rows.
     _trading_stop_layers_legacy: bool = False
+    # How many exit writes took an owner layer in this process, across every
+    # position and every layers object: the id of the newest one
+    # (:attr:`~pynecore_bybit.failsafe.TradingStopLayers.owner_write`), so a
+    # write of a position gone since never passes for one of the next.
+    _owner_writes_seq: int = 0
     # positionIdx -> the parents whose stops its journalled layers hold
     # suspended: the committed state the engine is told, restored with the
     # layers (``_failsafe_withheld_journal``).
@@ -701,7 +743,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
             trail_offset: float | None,
             qty: float,
             coid: str,
-    ) -> None: ...
+    ) -> bool | None: ...
 
     @abstractmethod
     async def bracket_matches(
@@ -786,6 +828,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     @abstractmethod
     def _settle_bracket_handovers_logged(
             self, idx: int, carried: 'Triple | None', *, replacement_coid: str | None = None,
+            until_ms: int | None = None,
     ) -> None: ...
 
     @abstractmethod
@@ -814,6 +857,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     @abstractmethod
     def _settle_bracket_handovers_by_view(
             self, idx: int, row: dict, gone: bool, market: 'InstrumentInfo',
+            read_started_at: float | None, read_started_mono: float | None,
     ) -> None: ...
 
     # --- Order-history read (history.py) ---
@@ -948,7 +992,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     def _settle_protection(
             self, key: str, confirmed: 'ProtectionLevels | None', *,
             rejected: 'ProtectionLevels | None' = None, write: int | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
     @abstractmethod
     def _forget_protection(self, key: str) -> None: ...
@@ -1005,7 +1049,21 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     def _owner_trading_stop_refused(self, idx: int, write: 'OwnerWrite') -> None: ...
 
     @abstractmethod
+    def _owner_write_holds(self, idx: int, write: int) -> bool: ...
+
+    @abstractmethod
+    def _owner_layer_write(self, idx: int) -> int: ...
+
+    @abstractmethod
+    def _owner_write_ended(self, idx: int, write: int) -> None: ...
+
+    @abstractmethod
     def _owner_layer_levels(self, idx: int) -> 'Triple | None': ...
+
+    @abstractmethod
+    def _put_back_owner_layer(
+            self, idx: int, rows: 'Callable[[], Triple | None]',
+    ) -> 'Triple | None': ...
 
     @abstractmethod
     def _trading_stop_merged_with(
@@ -1015,6 +1073,11 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     @abstractmethod
     def _trading_stop_landed(
             self, idx: int, merged: 'Triple', key: str, owner: 'Triple',
+    ) -> None: ...
+
+    @abstractmethod
+    def _trading_stop_taken(
+            self, idx: int, merged: 'Triple', key: str, owner: 'Triple', current: bool,
     ) -> None: ...
 
     @abstractmethod
@@ -1043,7 +1106,17 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     def _failsafe_stop_records(self) -> dict[str, dict]: ...
 
     @abstractmethod
-    def _failsafe_stop_may_stand(self, entry: dict, exec_side: str, leg: LegType) -> bool: ...
+    def _venue_clock_bounds(self, *venue_ms: int) -> 'VenueClockBounds': ...
+
+    @abstractmethod
+    def _failsafe_stop_label_within(
+            self, entry: dict, exec_side: str, bounds: 'VenueClockBounds',
+    ) -> tuple[tuple[str, str | None] | None, bool]: ...
+
+    @abstractmethod
+    def _failsafe_stop_may_stand(
+            self, entry: dict, exec_side: str, leg: LegType, bounds: 'VenueClockBounds',
+    ) -> bool: ...
 
     @abstractmethod
     def _held_entry_exposure(self) -> dict[str, float]: ...
@@ -1083,7 +1156,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     @abstractmethod
     def _observe_position_rows(
             self, rows: list[dict], market: 'InstrumentInfo', *,
-            read_started_at: float | None,
+            read_started_at: float | None, read_started_mono: float | None = None,
     ) -> None: ...
 
     @abstractmethod

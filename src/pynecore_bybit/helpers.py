@@ -96,6 +96,42 @@ VENUE_CLOCK_TRAIL_MAX_MS: int = 1_000
 VENUE_CLOCK_LEAD_MAX_MS: int = (RECV_WINDOW_MS
                                 + TIMESTAMP_RETRY_COUNT * TIMESTAMP_RECV_WINDOW_STEP_MS)
 
+
+class VenueClockBounds(NamedTuple):
+    """How far the venue clock can trail and lead the local one, for one judgement (milliseconds).
+
+    The stop-fill attribution compares venue-clocked execution times with
+    local instants (a row's writing, a write's send and answer, a release)
+    through these two bounds. The protocol proves the wide ones
+    (:data:`VENUE_CLOCK_WIDE_BOUNDS`); a span of local time the core proved
+    by measurement (:attr:`~BrokerPlugin.venue_clock_bound_ms`)
+    narrows both (:func:`venue_clock_bounds`).
+
+    :ivar trail_ms: How far the venue clock can trail the local one.
+    :ivar lead_ms: How far the venue clock can lead the local one.
+    """
+    trail_ms: int
+    lead_ms: int
+
+
+#: The bounds the protocol proves (:data:`VENUE_CLOCK_TRAIL_MAX_MS`,
+#: :data:`VENUE_CLOCK_LEAD_MAX_MS`): every judgement without a proven clock
+#: uses them.
+VENUE_CLOCK_WIDE_BOUNDS: VenueClockBounds = VenueClockBounds(VENUE_CLOCK_TRAIL_MAX_MS,
+                                                             VENUE_CLOCK_LEAD_MAX_MS)
+
+
+def venue_clock_bounds(bound_ms: int | None) -> VenueClockBounds:
+    """The bounds of a judgement whose local span the core's clock hook answered ``bound_ms`` for.
+
+    A proven bound narrows each wide bound to it, never widens one;
+    ``None`` (no proof for the span) keeps :data:`VENUE_CLOCK_WIDE_BOUNDS`.
+    """
+    if bound_ms is None:
+        return VENUE_CLOCK_WIDE_BOUNDS
+    return VenueClockBounds(min(bound_ms, VENUE_CLOCK_TRAIL_MAX_MS),
+                            min(bound_ms, VENUE_CLOCK_LEAD_MAX_MS))
+
 # Outbound ``{"op": "ping"}`` cadence on WS connections. Bybit documents a
 # 20-second ping recommendation; the server drops silent connections.
 WS_PING_INTERVAL_S: float = 20.0
