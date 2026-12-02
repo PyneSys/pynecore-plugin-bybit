@@ -38,7 +38,7 @@ from pynecore.core.broker.models import (
     OrderType,
     QuarantineKind,
 )
-from pynecore.core.broker.idempotency import KIND_ENTRY, KIND_EXIT_SL
+from pynecore.core.broker.idempotency import KIND_ENTRY, KIND_EXIT_SL, KIND_EXIT_TP
 from pynecore.core.broker.run_identity import RunIdentity
 from pynecore.core.broker.spot_inventory import SpotInventoryManager
 from pynecore.core.broker.storage import (
@@ -652,6 +652,98 @@ def __test_bybit_exit_amend_keeps_the_order_id_of_an_unchanged_leg__(tmp_path):
 
     assert [leg.id for leg in legs] == ['201', '202']
     assert [endpoint for endpoint, _, _ in plugin.calls] == ['/v5/order/amend'] * 2
+
+
+@pytest.mark.parametrize('status', ['Filled', 'PartiallyFilledCanceled'])
+def __test_bybit_exit_amend_over_an_executed_leg_keeps_the_bracket__(tmp_path, status):
+    """An amend that finds a leg gone because it executed leaves the bracket as it is.
+
+    Replays bybit-spot cycle 510: a qty amend raced the TP fill. The
+    cancel+recreate fallback re-sent the filled leg's pinned id, adopted the
+    filled order as the new leg, hit the spent SL id and escalated to a
+    defensive close of the residual. The fill is the stream's to book and its
+    OCA cascade retires the sibling, so the amend sends nothing more and maps
+    the bracket by its existing order ids.
+    """
+    from pynecore_bybit.exceptions import BybitAPIError
+
+    plugin = _FakeBrokerBybit(responses=[{'orderId': '201'}, {'orderId': '202'}])
+    _attach_store(plugin, tmp_path, f"executed-leg-{status}")
+    plugin._broker_started = True
+
+    def _envelope(qty: float) -> DispatchEnvelope:
+        return DispatchEnvelope(
+            intent=ExitIntent(
+                pine_id='TP/SL', from_entry='Long', symbol='BTCUSDT', side='sell',
+                qty=qty, tp_price=110000.0, sl_price=90000.0,
+            ),
+            run_tag='t3st', bar_ts_ms=1_752_600_000_000, coid_max_len=36,
+        )
+
+    old = _envelope(0.001)
+    asyncio.run(plugin.execute_exit(old))
+    tp_coid = old.client_order_id(KIND_EXIT_TP)
+    plugin.calls.clear()
+    plugin._responses = [
+        BybitAPIError("Bybit API error on /v5/order/amend: retCode=110001 "
+                      "retMsg='order not exists or too late to replace'",
+                      ret_code=110001),
+        {'list': []},
+        {'list': [{
+            'symbol': 'BTCUSDT', 'orderId': '201', 'orderLinkId': tp_coid,
+            'orderStatus': status, 'side': 'Sell', 'orderType': 'Limit',
+            'qty': '0.001', 'price': '110000', 'cumExecQty': '0.001',
+            'leavesQty': '0',
+        }]},
+    ]
+    legs = asyncio.run(plugin.modify_exit(old, _envelope(0.002)))
+
+    assert [leg.id for leg in legs] == ['201', '202']
+    assert [endpoint for endpoint, _, _ in plugin.calls] == [
+        '/v5/order/amend', '/v5/order/realtime', '/v5/order/history',
+    ]
+    assert plugin._responses == []
+
+
+def __test_bybit_exit_amend_over_an_unexecuted_gone_leg_replaces_the_bracket__(tmp_path):
+    """A leg gone without any execution is replaced through cancel+recreate."""
+    from pynecore_bybit.exceptions import BybitAPIError
+
+    plugin = _FakeBrokerBybit(responses=[{'orderId': '201'}, {'orderId': '202'}])
+    _attach_store(plugin, tmp_path, "unexecuted-gone-leg")
+    plugin._broker_started = True
+
+    def _envelope(qty: float) -> DispatchEnvelope:
+        return DispatchEnvelope(
+            intent=ExitIntent(
+                pine_id='TP/SL', from_entry='Long', symbol='BTCUSDT', side='sell',
+                qty=qty, tp_price=110000.0, sl_price=90000.0,
+            ),
+            run_tag='t3st', bar_ts_ms=1_752_600_000_000, coid_max_len=36,
+        )
+
+    old = _envelope(0.001)
+    asyncio.run(plugin.execute_exit(old))
+    tp_coid = old.client_order_id(KIND_EXIT_TP)
+    plugin.calls.clear()
+    plugin._responses = [
+        BybitAPIError("Bybit API error on /v5/order/amend: retCode=110001 "
+                      "retMsg='order not exists or too late to replace'",
+                      ret_code=110001),
+        {'list': []},
+        {'list': [{
+            'symbol': 'BTCUSDT', 'orderId': '201', 'orderLinkId': tp_coid,
+            'orderStatus': 'Cancelled', 'side': 'Sell', 'orderType': 'Limit',
+            'qty': '0.001', 'price': '110000', 'cumExecQty': '0', 'leavesQty': '0',
+        }]},
+        {}, {},
+        {'orderId': '301'}, {'orderId': '302'},
+    ]
+    legs = asyncio.run(plugin.modify_exit(old, _envelope(0.002)))
+
+    assert [leg.id for leg in legs] == ['301', '302']
+    assert [endpoint for endpoint, _, _ in plugin.calls][-2:] == ['/v5/order/create'] * 2
+    assert plugin._responses == []
 
 
 def __test_bybit_duplicate_coid_adoption__():

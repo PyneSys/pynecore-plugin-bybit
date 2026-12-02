@@ -189,7 +189,9 @@ from .helpers import (
 from .models import InstrumentInfo
 from .positions import HEDGE_IDX_BUY, HEDGE_IDX_SELL, POSITION_MODE_HEDGE
 from .rest import timestamp_retry_while
-from .state import _cum_exec_qty, _ended_cum_exec_qty
+from .state import (
+    _ENDED_ORDER_STATUSES, _cum_exec_qty, _ended_cum_exec_qty, parse_exchange_order,
+)
 
 if TYPE_CHECKING:
     from pynecore.core.broker.storage import OrderRow
@@ -4294,9 +4296,25 @@ class _ExecutionMixin(_BybitBase, ABC):
             else:
                 self._settle_protection(old_coid, None, rejected=leg_levels, write=write)
             if result is None:
-                # Leg vanished mid-amend (fill/cancel race) — resolve the
-                # whole bracket through cancel+recreate.
                 self._forget_protection(old_coid)
+                executed = await self._executed_ended_leg(old_coid)
+                if executed is not None:
+                    # The leg vanished because it executed: the bracket
+                    # is consumed by that fill, which the event stream
+                    # books and whose OCA cascade retires the sibling. A
+                    # cancel+recreate here would re-send the pinned leg id
+                    # of the filled order, adopt that filled order as the
+                    # recreated leg, hit the spent sibling id and escalate
+                    # to a defensive close of the residual (measured live:
+                    # bybit-spot cycle 510, 2026-12-02 — a dust-grown qty
+                    # amend raced the TP fill).
+                    return legs + await self._unamended_exit_legs(
+                        old, new_intent, done={leg_order.client_order_id
+                                               for leg_order in legs},
+                        executed=(old_coid, executed),
+                    )
+                # Leg vanished unexecuted (cancelled elsewhere) — resolve
+                # the whole bracket through cancel+recreate.
                 return await super().modify_exit(old, new)
             self._dispatch_qty[old_coid] = float(qty)
             if self.store_ctx is not None:
@@ -4392,6 +4410,69 @@ class _ExecutionMixin(_BybitBase, ABC):
                 return row.exchange_order_id
         existing = await self._lookup_order_by_coid(coid)
         return str((existing or {}).get('orderId') or '')
+
+    async def _executed_ended_leg(self, coid: str) -> ExchangeOrder | None:
+        """The ended exit leg ``coid`` when the venue shows it executed, else ``None``.
+
+        Read back by ``orderLinkId`` after an amend found the leg gone. Only
+        an ended order with a positive, status-consistent executed quantity
+        counts; an unreadable, still-live or zero-fill leg returns ``None``.
+        """
+        existing = await self._lookup_order_by_coid(coid)
+        if existing is None:
+            return None
+        if str(existing.get('orderStatus') or '') not in _ENDED_ORDER_STATUSES:
+            return None
+        executed = _ended_cum_exec_qty(existing)
+        if executed is None or executed <= 0:
+            return None
+        return parse_exchange_order(existing)
+
+    async def _unamended_exit_legs(
+            self, old: DispatchEnvelope, intent: ExitIntent, *,
+            done: set[str | None], executed: tuple[str, ExchangeOrder],
+    ) -> list[ExchangeOrder]:
+        """The bracket legs an amend left as they were, for the engine's mapping.
+
+        :param old: The envelope the bracket was dispatched under.
+        :param intent: The modified exit intent.
+        :param done: Client order ids of the legs the amend already changed.
+        :param executed: The client order id and venue order of the leg that
+            executed mid-amend.
+        """
+        executed_coid, executed_order = executed
+        orders: list[ExchangeOrder] = []
+        for kind, level in ((KIND_EXIT_TP, intent.tp_price),
+                            (KIND_EXIT_SL, intent.sl_price)):
+            if level is None:
+                continue
+            coid = old.client_order_id(kind)
+            if coid in done:
+                continue
+            if coid == executed_coid:
+                orders.append(executed_order)
+                continue
+            order_id = await self._known_order_id(coid)
+            qty = intent.qty
+            orders.append(ExchangeOrder(
+                id=order_id,
+                symbol=intent.symbol,
+                side=intent.side,
+                order_type=OrderType.LIMIT if kind == KIND_EXIT_TP else OrderType.STOP,
+                qty=qty,
+                filled_qty=0.0,
+                remaining_qty=qty,
+                price=None,
+                stop_price=None,
+                average_fill_price=None,
+                status=OrderStatus.OPEN,
+                timestamp=epoch_time(),
+                fee=0.0,
+                fee_currency='',
+                reduce_only=True,
+                client_order_id=coid,
+            ))
+        return orders
 
     async def _amend_or_none(self, body: dict, *, coid: str) -> dict | None:
         """Run one ``/v5/order/amend``; ``None`` when the order is gone.
