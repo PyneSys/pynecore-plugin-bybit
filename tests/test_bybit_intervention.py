@@ -3032,8 +3032,12 @@ def __test_helper_inverse_plugin(tmp_path, name: str) -> '_InterventionFake':
     return plugin
 
 
-def __test_helper_core_adoption(plugin, venue_avg: float) -> float:
-    """What the core's startup adoption takes from the run's wire-unit journal."""
+def __test_helper_core_adoption(plugin, venue_contracts: float, venue_avg: float) -> float:
+    """What the core's startup adoption takes from the run's wire-unit journal.
+
+    The venue holds ``venue_contracts`` long at ``venue_avg``, reported to the
+    core the way the plugin's position read reports it.
+    """
     engine_methods = vars(OrderSyncEngine)
 
     class _JournalReader:
@@ -3041,6 +3045,7 @@ def __test_helper_core_adoption(plugin, venue_avg: float) -> float:
         _durable_owned_signed_size = engine_methods['_durable_owned_signed_size']
         _durable_owned_rows = engine_methods['_durable_owned_rows']
         _owned_total = engine_methods['_owned_total']
+        _owned_wire_booked_base = engine_methods['_owned_wire_booked_base']
         _journal_in_book_units = engine_methods['_journal_in_book_units']
         _adoptable_owned_size = engine_methods['_adoptable_owned_size']
 
@@ -3049,7 +3054,9 @@ def __test_helper_core_adoption(plugin, venue_avg: float) -> float:
 
     engine = _JournalReader(plugin.store_ctx)
     assert not engine._journal_in_book_units(), "inverse rows stay in contracts"
-    adopted = engine._adoptable_owned_size(engine._durable_owned_signed_size(), venue_avg)
+    venue_signed = plugin._inverse_core_size('buy', venue_contracts, venue_avg)
+    adopted = engine._adoptable_owned_size(
+        engine._durable_owned_signed_size(), venue_avg, venue_signed)
     assert adopted is not None
     return adopted
 
@@ -3102,12 +3109,13 @@ def __test_inverse_part_close_reports_and_nets_the_contracts_taken__(tmp_path):
     assert context['consumed'] == pytest.approx(65.0)
     assert context['physical_after'] == pytest.approx(100.0)
     # The journal stays in contracts, anchored: the core's wire-unit
-    # adoption converts it at the venue average, and a restart adopts
-    # exactly the run's share.
+    # adoption converts the run's rows at their anchor, and a restart adopts
+    # exactly the run's share the plugin reports.
     assert plugin._run_owned_signed_size() == pytest.approx(100.0)
     row = plugin.store_ctx.get_order('entry-1')
     assert row is not None and (row.extras or {}).get('anchor') == '82500'
-    assert __test_helper_core_adoption(plugin, 82600.0) == pytest.approx(100 / 82600.0)
+    assert __test_helper_core_adoption(plugin, 100.0, 82600.0) == pytest.approx(
+        plugin._inverse_core_size('buy', 100.0, 82600.0), rel=1e-12)
     # The mirror keeps the run's contracts at its booked average, so the
     # core-facing size of the venue's 100 contracts is the booked base of
     # the 100 contracts left.
@@ -3136,7 +3144,8 @@ def __test_inverse_add_overclose_reports_the_run_share_taken__(tmp_path):
     assert context['owned'] == pytest.approx(165.0)
     assert context['physical_after'] == pytest.approx(115.0)
     assert plugin._run_owned_signed_size() == pytest.approx(115.0)
-    assert __test_helper_core_adoption(plugin, 84000.0) == pytest.approx(115 / 84000.0)
+    assert __test_helper_core_adoption(plugin, 115.0, 84000.0) == pytest.approx(
+        plugin._inverse_core_size('buy', 115.0, 84000.0), rel=1e-12)
     assert plugin._inverse_net_contracts == 115.0
     assert plugin._inverse_core_size('buy', 115.0, 84000.0) == plugin._inverse_net_base
     __test_helper_inverse_close_lands_flat(plugin)
@@ -3160,7 +3169,7 @@ def __test_inverse_add_then_close_own_and_same_add_are_not_reported__(tmp_path):
     assert plugin.quarantines == []
     assert len(__test_helper_audits(plugin, 'external_close_foreign_only')) == 1
     assert plugin._run_owned_signed_size() == pytest.approx(165.0)
-    assert __test_helper_core_adoption(plugin, 82600.0) == pytest.approx(165 / 82600.0)
+    assert __test_helper_core_adoption(plugin, 165.0, 84000.0) == pytest.approx(booked, rel=1e-12)
     assert plugin._inverse_net_contracts == 165.0
     assert plugin._inverse_core_size('buy', 165.0, 84000.0) == booked
     __test_helper_inverse_close_lands_flat(plugin)
@@ -3354,7 +3363,7 @@ def __test_inverse_start_clamp_keeps_the_venue_seeded_mirror__(tmp_path):
     assert plugin._inverse_net_contracts == 100.0
     assert plugin._inverse_net_base == pytest.approx(100 / 82600.0, rel=1e-12)
     assert plugin._inverse_core_size('buy', 100.0, 82600.0) == pytest.approx(
-        __test_helper_core_adoption(plugin, 82600.0), rel=1e-12)
+        __test_helper_core_adoption(plugin, 100.0, 82600.0), rel=1e-12)
 
 
 # --- order edits the push missed ---------------------------------------------
