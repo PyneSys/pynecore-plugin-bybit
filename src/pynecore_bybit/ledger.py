@@ -25,6 +25,18 @@ The ledger judges that from evidence, never from timing:
   the fill-less updates inverse stamps with a foreign ``seq`` (and a REST
   read, whose ``seq`` never names an execution) leave the interval to the
   view of the fill itself.
+- **A view that only changes the trading stop is no checkpoint either.** A
+  trading-stop write (the bot's own fail-safe, someone else's TP/SL edit, a
+  trailing stop moving its level) stamps ``updatedTime`` like a fill, and on
+  inverse the view carries the symbol's cross ``seq`` (measured 2026-12-14:
+  setting and removing a ``tpslMode=Full`` stop each pushed the same size
+  with a new ``updatedTime`` and a ``seq`` no execution carries). A fill
+  changes the trading stop only by closing the leg (the venue clears it),
+  which moves the size: a later view with the newest view's size and a
+  different trading stop is the write's, and becomes the newest view without
+  being recorded. Only a close and a reopen to the very same size in one
+  batch would hide behind it, the blind spot of a cancelling pair with no
+  view between them.
 - **Complete intervals only.** From the cursor view C, the ledger advances to
   a later view V only when the evidence closes the interval: every view in
   ``(C, V]`` carries the ``seq`` of a known execution (the last transaction
@@ -310,8 +322,8 @@ class LegLedger:
     reduced (leg frame sign)."""
     latest_view_seq: int = 0
     """The newest view ``seq`` ever seen (a delayed view is older)."""
-    newest_view: tuple[int, float, int] | None = None
-    """``(seq, size, updatedTime)`` of the newest view recorded; ``None``
+    newest_view: tuple[int, float, int, tuple[float | None, ...] | None] | None = None
+    """``(seq, size, updatedTime, trading stop)`` of the newest view; ``None``
     before one, or when it carried no ``updatedTime``."""
     doubt: float = 0.0
     """The part of the share (magnitude) no evidence proves the run still holds."""
@@ -349,20 +361,31 @@ class LegLedger:
         return self.cursor_seq is not None and any(
             view[0] > self.cursor_seq for view in self.views)
 
-    def add_view(self, seq: int, size: float, updated_ms: int | None = None) -> None:
+    def add_view(self, seq: int, size: float, updated_ms: int | None = None,
+                 trading_stop: tuple[float | None, ...] | None = None) -> None:
         """Record one position view of the leg.
 
         :param updated_ms: The view's ``updatedTime``; ``None`` when not
             known. A later view repeating the size and ``updatedTime`` of
             the newest view is its echo, and is not recorded.
+        :param trading_stop: The view's trading stop (take-profit, stop-loss,
+            trailing distance); ``None`` when not known. A later view with
+            the newest view's size and a different trading stop is a
+            trading-stop write: it becomes the newest view, and is not
+            recorded.
         """
         self.latest_view_seq = max(self.latest_view_seq, seq)
         newest = self.newest_view
         if (newest is not None and updated_ms is not None and seq > newest[0]
-                and size == newest[1] and updated_ms == newest[2]):
-            return
+                and size == newest[1]):
+            if updated_ms == newest[2]:
+                return
+            if trading_stop is not None and newest[3] is not None and trading_stop != newest[3]:
+                self.newest_view = (seq, size, updated_ms, trading_stop)
+                return
         if newest is None or seq >= newest[0]:
-            self.newest_view = None if updated_ms is None else (seq, size, updated_ms)
+            self.newest_view = (None if updated_ms is None
+                                else (seq, size, updated_ms, trading_stop))
         if self.cursor_seq is not None and seq <= self.cursor_seq:
             return
         self.views = [view for view in self.views if view[0] != seq]

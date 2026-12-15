@@ -56,6 +56,16 @@ class _LiveProviderMixin(_BybitBase, ABC):
     # did not change over the following 20 s.
     history_publish_lag = 3.0
 
+    # The kline endpoint answers with the slot that just closed before its
+    # last trades are in. Measured 2026-12-15 on ten linear symbols, mainnet
+    # and demo alike: read 0-0.1 s after the close, 3 of 100 bars still
+    # changed (close and volume), none read 0.2 s or later, nor of 2,400 bars
+    # read 1-240 s after it. Once a live ETHUSDT lane took a bar asked 3 s
+    # after its close, the socket having missed that close, that lacked the
+    # slot's last trade: the framework asks for such a bar again and reports a
+    # revision.
+    history_revises_before_lag = True
+
     # --- Lifecycle -----------------------------------------------------------
 
     @override

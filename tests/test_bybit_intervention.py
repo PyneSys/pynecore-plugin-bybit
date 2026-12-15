@@ -3241,6 +3241,64 @@ def __test_inverse_fill_less_views_never_give_up_the_ledger__(tmp_path, monkeypa
     assert plugin.quarantines[0][1]['consumed'] == pytest.approx(100.0)
 
 
+def __test_inverse_trading_stop_write_view_keeps_the_share_proven__(tmp_path, monkeypatch):
+    """A trading-stop write's view never puts the share in doubt; a later overclose is reported."""
+    # Measured on the inverse stream (2026-12-14): setting and removing a
+    # ``tpslMode=Full`` stop each push the same size with a new
+    # ``updatedTime`` and the symbol's cross seq; later order events echo it.
+    clock = __test_helper_clock(monkeypatch)
+    plugin = __test_helper_inverse_plugin(tmp_path, "inverse-trading-stop")
+    _push(plugin, __test_helper_inverse_view(size=165, seq=75, sl='80000',
+                                             updated=1752600005000))
+    _push(plugin, __test_helper_inverse_view(size=165, seq=90, sl='80000',
+                                             updated=1752600005000))
+    _push(plugin, __test_helper_inverse_view(size=165, seq=95, updated=1752600009000))
+    clock[0] += plugin.fill_report_grace_s + 1
+    plugin._ledger_advance(plugin._market)
+    assert __test_helper_audits(plugin, 'position_ledger_gap') == []
+    assert plugin._leg_ledgers[0].doubt == 0.0
+    # Someone else adds 165 and closes 250: 85 of the run's 165 is gone.
+    _push(plugin, _exec_push(__test_helper_inverse_exec(
+        'f-add', side='Buy', execQty='165', closedSize='0', seq='120')))
+    _push(plugin, __test_helper_inverse_view(size=330, seq=120))
+    _push(plugin, _exec_push(__test_helper_inverse_exec(
+        'f-close', side='Sell', execQty='250', closedSize='250', seq='121')))
+    _push(plugin, __test_helper_inverse_view(size=80, seq=121))
+    # The stop someone else set is the guard's report; the overclose is the ledger's.
+    assert _kinds(plugin) == [QuarantineKind.EXTERNAL_INTERVENTION] * 2
+    assert 'trading-stop:0' in plugin.quarantines[0][0]
+    assert plugin.quarantines[1][1]['consumed'] == pytest.approx(85.0)
+
+
+def __test_ledger_skips_a_trading_stop_write_view_only_at_the_newest_size__():
+    """Only a same-size view with a new trading stop is skipped; a new size or no stop is kept."""
+    tolerance = 0.5
+    ledger = LegLedger()
+    ledger.add_view(10, 100.0, 1_000, (None, None, None))
+    ledger.start(100.0, tolerance)
+    # The write: same size, new updatedTime, new stop, a seq no execution carries.
+    ledger.add_view(20, 100.0, 2_000, (None, 90.0, None))
+    assert not ledger.open
+    # Its echo (same updatedTime) is skipped too.
+    ledger.add_view(25, 100.0, 2_000, (None, 90.0, None))
+    assert not ledger.open
+    # Same size and stop but a new updatedTime: something filled.
+    ledger.add_view(30, 100.0, 3_000, (None, 90.0, None))
+    assert ledger.open
+    other = LegLedger()
+    other.add_view(10, 100.0, 1_000, (None, None, None))
+    other.start(100.0, tolerance)
+    # An unknown stop is no evidence of a write.
+    other.add_view(20, 100.0, 2_000, None)
+    assert other.open
+    sized = LegLedger()
+    sized.add_view(10, 100.0, 1_000, (None, None, None))
+    sized.start(100.0, tolerance)
+    # A new size is never a trading-stop write.
+    sized.add_view(20, 60.0, 2_000, (None, 90.0, None))
+    assert sized.open
+
+
 def __test_helper_inverse_pyramid(tmp_path, name: str) -> '_InterventionFake':
     """An inverse run long 100 + 65 contracts from two entries (anchor 80000)."""
     plugin = _InterventionFake()

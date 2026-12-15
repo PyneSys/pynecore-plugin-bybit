@@ -2189,6 +2189,57 @@ def __test_fire_inside_the_sure_stand_is_the_failsafes__(tmp_path, monkeypatch, 
             fire, 'sell', plugin._venue_clock_bounds(exec_ms)) == (('SL-1', 'Long'), False)
 
 
+@pytest.mark.parametrize('bound', [None, 650])
+@pytest.mark.parametrize('late_ms', [0, 1])
+def __test_fire_that_took_the_position_flat_is_the_failsafes_even_after_its_view__(
+        tmp_path, monkeypatch, bound, late_ms):
+    """The view of the flat position may arrive before the fire's execution: the stand held up to the fire.
+
+    Measured live (bybit-inverse, 2026-12-14): the fail-safe stop fired at
+    ``execTime`` T, the push of the flat position (``updatedTime`` T: a fill
+    stamps it with its ``execTime``) arrived 255 ms after T on the local
+    clock and tore the stand down, and the execution came 150 ms later. The
+    stand's local end lay inside the fire's clock range, so the fire read
+    as ambiguous. On the venue clock the stand held until the position went
+    flat at T, and the fire executed then: it is the fail-safe's. A fire
+    stamped after that moment executed on a flat position, which carries no
+    stop: the flat view's moment is a boundary for it as before.
+    """
+    base_ms = int(time.time() * 1000) - 600_000
+    clock = [base_ms]
+    monkeypatch.setattr('pynecore_bybit.failsafe.epoch_time', lambda: clock[0] / 1000)
+    monkeypatch.setattr('pynecore_bybit.protection.epoch_time', lambda: clock[0] / 1000)
+    plugin = __test_helper_plugin(tmp_path, f"fired-flat-first-{bound}-{late_ms}", [
+        __test_helper_position(seq=50), {}])
+    plugin._process_started_ms = base_ms - 60_000
+    plugin.venue_clock_bound_ms = None if bound is None else lambda _from_ms, _to_ms: bound
+    __test_helper_entry(plugin)
+    __test_helper_stop_leg(plugin, pine_id='SL-1')
+    __test_helper_push(plugin, __test_helper_view(seq=50))
+    __test_helper_publish(plugin, __test_helper_snapshot(90000.0))
+    fired_ms = base_ms + 300_000
+    clock[0] = fired_ms + 255
+    flat = __test_helper_view(size='0', side='', sl='0', seq=100)
+    flat['updatedTime'] = str(fired_ms)
+    __test_helper_push(plugin, flat)
+    assert __test_helper_stand_until(plugin, 'entry-1') == [fired_ms + 255]
+    clock[0] = fired_ms + 405
+    fire = __test_helper_fire('fs-flat-first')
+    fire['execTime'] = str(fired_ms + late_ms)
+    entered: list[bool] = []
+    monkeypatch.setattr(plugin, '_note_external_execution',
+                        lambda _entry, _market, *, ambiguous: entered.append(ambiguous))
+
+    events = __test_helper_executions(plugin, fire)
+
+    owned = [(e.leg_type, e.pine_id) for e in events
+             if e.leg_type in (LegType.STOP_LOSS, LegType.TRAILING_STOP)]
+    if late_ms:
+        assert owned == [] and entered == [True]
+    else:
+        assert owned == [(LegType.STOP_LOSS, 'SL-1')] and entered == []
+
+
 @pytest.mark.parametrize('arm_rtt_ms', [0, 2_000])
 def __test_a_proven_clock_never_changes_a_definite_failsafe_label__(
         tmp_path, monkeypatch, arm_rtt_ms):

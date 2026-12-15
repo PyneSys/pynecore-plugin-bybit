@@ -646,6 +646,7 @@ def __test_bybit_history_attributes__():
     """The measured venue properties the framework's stream recovery works with."""
     assert Bybit.history_has_idle_bars is True
     assert Bybit.history_publish_lag == 3.0
+    assert Bybit.history_revises_before_lag is True
 
 
 def __test_bybit_ohlcv_path__(tmp_path):

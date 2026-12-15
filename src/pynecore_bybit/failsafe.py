@@ -180,6 +180,12 @@ NATIVE_FAILSAFE_ORPHAN_EVENT = 'native_failsafe_orphan_cleared'
 #: reads and rewrites them unchanged.
 _STAND_TIMES_KEY = 'stand_times'
 
+#: Key of a :data:`NATIVE_FAILSAFE_STOPS_EVENT` record holding ``[until,
+#: venue ms]`` of each teardown a view of the flat position caused: the
+#: intervals that ended at local ``until`` stood, on the venue clock, until
+#: the position went flat at ``venue ms`` (the view's ``updatedTime``).
+_FLAT_ENDS_KEY = 'flat_ends'
+
 #: Writes per position whose merged levels the venue may still show.
 _MAX_SENT = 16
 
@@ -293,6 +299,30 @@ def _stand_intervals(record: dict) -> list[list]:
                           item[4] if isinstance(item[4], str) and item[4] else None,
                           item[5] is True, landed, leaving, doubted])
     return intervals
+
+
+def _flat_ended(record: dict, intervals: list[list], exec_ms: int) -> list[list]:
+    """``intervals`` with the end a flat view set taken off for a fire that executed before it.
+
+    A teardown caused by a view of the flat position ends the open intervals
+    at the local moment the view arrived, after the fill that took the
+    position flat: its execution may arrive later still, and its local clock
+    range reaches past that end. On the venue clock the stop stood until the
+    position went flat, at the view's ``updatedTime`` (a fill stamps it with
+    its ``execTime``), so a fire stamped no later than that executed while
+    the interval stood: its end is no boundary for it (``until`` ``None``).
+    A fire stamped later executed on a flat position, and the end stays.
+
+    :param exec_ms: The fire's venue-clocked ``execTime``; ``0`` when unknown.
+    """
+    if exec_ms <= 0:
+        return intervals
+    ends = {item[0]: item[1] for item in record.get(_FLAT_ENDS_KEY) or ()
+            if isinstance(item, list) and len(item) == 2
+            and isinstance(item[0], int) and isinstance(item[1], int)}
+    return [[item[0], None, *item[2:]]
+            if item[1] is not None and exec_ms <= ends.get(item[1], 0) else item
+            for item in intervals]
 
 
 def _stand_record(record: dict, intervals: list[list]) -> dict:
@@ -1760,7 +1790,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                 layers.restore(saved)
             raise
 
-    def _drop_trading_stop_layers(self, idx: int) -> None:
+    def _drop_trading_stop_layers(self, idx: int, *, flat_venue_ms: int | None = None) -> None:
         """Position ``idx`` is gone: its layers go, its fail-safe stops stop standing.
 
         The layers leave memory at once; the journal follows in one write
@@ -1769,6 +1799,10 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         record left open would still attribute a later stop fire to a parent
         whose stop no longer stands. The records close at the time of the
         drop, however late the write commits.
+
+        :param flat_venue_ms: The ``updatedTime`` of the view that showed the
+            position flat, when one caused the drop: the venue-clock moment
+            the stops stood until (:func:`_flat_ended`).
         """
         layers = self._trading_stop_layers_map().pop(idx, None)
         if layers is None or self.store_ctx is None:
@@ -1778,11 +1812,14 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             self._failsafe_cover_memo().pop(ref, None)
         now_ms = int(epoch_time() * 1000)
         self._trading_stop_teardowns().setdefault(idx, {}).update(
-            dict.fromkeys(refs, now_ms))
+            dict.fromkeys(refs, (now_ms, flat_venue_ms)))
         self._tear_down_trading_stop_layers(idx)
 
-    def _trading_stop_teardowns(self) -> dict[int, dict[str, int]]:
-        """positionIdx -> parent ref -> the time (ms) its dropped stop stopped standing.
+    def _trading_stop_teardowns(self) -> dict[int, dict[str, tuple[int, int | None]]]:
+        """positionIdx -> parent ref -> when its dropped stop stopped standing.
+
+        The local time (ms) of the drop, and the venue-clock moment a view of
+        the flat position proved (:meth:`_drop_trading_stop_layers`), or ``None``.
 
         The parents whose stand records a teardown has yet to close; reset
         with the layers (:meth:`_trading_stop_layers_map`).
@@ -1810,9 +1847,10 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         layers = self._trading_stop_layers_map().get(idx)
         standing = set() if layers is None else {*layers.failsafes, *layers.clearing}
         with self._journal_transaction():
-            for ref, until_ms in sorted(pending.get(idx, {}).items()):
+            for ref, (until_ms, flat_venue_ms) in sorted(pending.get(idx, {}).items()):
                 if ref not in standing:
-                    self._close_failsafe_stop_record(idx, ref, until_ms=until_ms)
+                    self._close_failsafe_stop_record(idx, ref, until_ms=until_ms,
+                                                     flat_venue_ms=flat_venue_ms)
             if layers is None:
                 self.store_ctx.replace_keyed_events(TRADING_STOP_LAYERS_EVENT, {},
                                                     removed=[str(idx)])
@@ -1822,15 +1860,19 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
         if self._failsafe_withheld_staged is None:
             pending.pop(idx, None)
 
-    def _drop_trading_stop_layers_of_key(self, key: str) -> None:
-        """The guard stopped guarding ``key``: a trading-stop key's position is gone."""
+    def _drop_trading_stop_layers_of_key(self, key: str, *, flat_venue_ms: int | None = None,
+                                         ) -> None:
+        """The guard stopped guarding ``key``: a trading-stop key's position is gone.
+
+        :param flat_venue_ms: See :meth:`_drop_trading_stop_layers`.
+        """
         if not key.startswith(TRADING_STOP_KEY_PREFIX):
             return
         try:
             idx = int(key[len(TRADING_STOP_KEY_PREFIX):])
         except ValueError:
             return
-        self._drop_trading_stop_layers(idx)
+        self._drop_trading_stop_layers(idx, flat_venue_ms=flat_venue_ms)
 
     # --- the stand records of fail-safe stops (fire attribution) ----------------
 
@@ -2015,11 +2057,15 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
 
     def _close_failsafe_stop_record(
             self, idx: int, ref: str, *, until_ms: int | None = None,
+            flat_venue_ms: int | None = None,
     ) -> None:
         """The parent's fail-safe stop no longer stands on position ``idx``: its open intervals end.
 
         :param until_ms: When the stop stopped standing; now by default. An
             interval opened later ends where it starts.
+        :param flat_venue_ms: The ``updatedTime`` of the view of the flat
+            position that ended them, journalled with their end
+            (:func:`_flat_ended`); ``None`` when no such view did.
         """
         if self.store_ctx is None:
             return
@@ -2035,8 +2081,12 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
                 item[1] = max(until, item[0])
                 changed = True
         if changed:
-            self.store_ctx.replace_keyed_events(
-                NATIVE_FAILSAFE_STOPS_EVENT, {key: _stand_record(record, intervals)})
+            updated = _stand_record(record, intervals)
+            if flat_venue_ms is not None:
+                ends = [item for item in record.get(_FLAT_ENDS_KEY) or ()
+                        if isinstance(item, list) and item and item[0] != until]
+                updated[_FLAT_ENDS_KEY] = [*ends, [until, flat_venue_ms]][-_MAX_INTERVALS:]
+            self.store_ctx.replace_keyed_events(NATIVE_FAILSAFE_STOPS_EVENT, {key: updated})
 
     def _failsafe_stop_record_effective(self, idx: int, ref: str, component: Triple) -> None:
         """The venue carries ``component`` of the parent on position ``idx``.
@@ -2202,7 +2252,7 @@ class _FailsafeMixin(_ProtectionMixin, ABC):
             from_entry = record.get('from_entry')
             parent_entry = from_entry if isinstance(from_entry, str) and from_entry else None
             held: list[_StandOption] = []
-            for interval in _stand_intervals(record):
+            for interval in _flat_ended(record, _stand_intervals(record), exec_ms):
                 since, until, stop, trailing, exit_id, effective = interval[:6]
                 label = exit_id or parent_entry
                 level = trailing if trailing_fire else stop

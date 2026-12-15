@@ -244,6 +244,10 @@ FOREIGN_TPSL_ORDER_EVENT = 'foreign_tpsl_order_judged'
 TRADING_STOP_ORIGIN_UNPROVEN_EVENT = 'trading_stop_origin_unproven'
 
 
+#: The position row fields of its trading stop.
+_TRADING_STOP_FIELDS = ('takeProfit', 'stopLoss', 'trailingStop')
+
+
 def _venue_level(raw: object) -> float | None:
     """Parse one venue price field; ``""`` / ``"0"`` mean absent.
 
@@ -439,11 +443,14 @@ class _ProtectionMixin(_BybitBase, ABC):
         if event is not None:
             event.set()
 
-    def _forget_protection(self, key: str) -> None:
+    def _forget_protection(self, key: str, *, flat_venue_ms: int | None = None) -> None:
         """Stop guarding ``key``: its order, or its position, is gone.
 
         A trading-stop key's position takes the layers of its trading stop
         with it (:meth:`~_FailsafeMixin._drop_trading_stop_layers_of_key`).
+
+        :param flat_venue_ms: The ``updatedTime`` of the view that showed the
+            position flat, when one is why it is gone.
         """
         self._protected_sides.pop(key, None)
         self._protection_writes.pop(key, None)
@@ -457,7 +464,7 @@ class _ProtectionMixin(_BybitBase, ABC):
         self._qty_cut_logged.pop(key, None)
         self._qty_rebaseline_pending.discard(key)
         self._protection_guard().forget(key)
-        self._drop_trading_stop_layers_of_key(key)
+        self._drop_trading_stop_layers_of_key(key, flat_venue_ms=flat_venue_ms)
 
     def _note_own_order_qty(self, coid: str, qty: float) -> None:
         """Remember a quantity the bot itself sent for order ``coid``.
@@ -1571,7 +1578,11 @@ class _ProtectionMixin(_BybitBase, ABC):
             if guard.known(key):
                 if size <= 0.0:
                     if self._view_postdates_own_writes(key, read_started_at):
-                        self._forget_protection(key)
+                        try:
+                            flat_ms: int | None = self._position_row_updated_ms(row) or None
+                        except BybitPositionDataError:
+                            flat_ms = None
+                        self._forget_protection(key, flat_venue_ms=flat_ms)
                     continue
                 side = self._trading_stop_side(key, idx)
                 if side is None:
@@ -1771,7 +1782,8 @@ class _ProtectionMixin(_BybitBase, ABC):
         is entered by its size, the one-way leg by its signed net. A row
         without a ``seq`` cannot be ordered against an execution and is
         skipped; one without a readable ``updatedTime`` is never taken for
-        an echo of the newest view.
+        an echo of the newest view, nor one without a readable trading stop
+        for a trading-stop write.
         """
         for row in rows:
             seq = _parse_seq(row.get('seq'))
@@ -1786,12 +1798,19 @@ class _ProtectionMixin(_BybitBase, ABC):
                 updated_ms: int | None = self._position_row_updated_ms(row) or None
             except BybitPositionDataError:
                 updated_ms = None
+            trading_stop: tuple[float | None, ...] | None = None
+            if all(field in row for field in _TRADING_STOP_FIELDS):
+                try:
+                    trading_stop = tuple(_venue_level(row[field])
+                                         for field in _TRADING_STOP_FIELDS)
+                except ValueError:
+                    trading_stop = None
             if idx == _ONE_WAY_IDX and size > 0.0:
                 side = str(row.get('side') or '').lower()
                 if side not in ('buy', 'sell'):
                     continue
                 size = size if side == 'buy' else -size
-            self._leg_ledger(idx).add_view(seq, size, updated_ms)
+            self._leg_ledger(idx).add_view(seq, size, updated_ms, trading_stop)
 
     def _position_view_superseded(self, idx: int, row: dict) -> bool:
         """Whether a newer view of leg ``idx`` than ``row`` was already seen.

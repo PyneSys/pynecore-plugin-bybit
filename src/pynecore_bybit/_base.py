@@ -515,12 +515,12 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # outermost span commits and discarded on a rollback; ``None`` outside a
     # span.
     _failsafe_withheld_staged: 'dict[int, frozenset[str]] | None' = None
-    # positionIdx -> parent ref -> the time (ms) its stop stopped standing,
-    # for the parents whose stand records a teardown of the position's layers
-    # has yet to close in a committed write (``_trading_stop_teardowns``):
-    # the layers left memory first, the reconcile pass retries; reset with
-    # the layers.
-    _trading_stop_teardowns_instance: 'dict[int, dict[str, int]] | None' = None
+    # positionIdx -> parent ref -> (the time (ms) its stop stopped standing,
+    # the flat view's ``updatedTime`` or None), for the parents whose stand
+    # records a teardown of the position's layers has yet to close in a
+    # committed write (``_trading_stop_teardowns``): the layers left memory
+    # first, the reconcile pass retries; reset with the layers.
+    _trading_stop_teardowns_instance: 'dict[int, dict[str, tuple[int, int | None]]] | None' = None
     # Parent ref -> (its own stop and trailing, the ones the venue carries)
     # last logged as differing; created on first use.
     _failsafe_cover_noted_instance: 'dict[str, tuple] | None' = None
@@ -995,7 +995,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     ) -> bool: ...
 
     @abstractmethod
-    def _forget_protection(self, key: str) -> None: ...
+    def _forget_protection(self, key: str, *, flat_venue_ms: int | None = None) -> None: ...
 
     @abstractmethod
     def _forget_trading_stop_if_flat(self, side: str) -> None: ...
@@ -1092,7 +1092,8 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     ) -> dict: ...
 
     @abstractmethod
-    def _drop_trading_stop_layers_of_key(self, key: str) -> None: ...
+    def _drop_trading_stop_layers_of_key(self, key: str, *,
+                                         flat_venue_ms: int | None = None) -> None: ...
 
     @abstractmethod
     def _commit_failsafe_withheld(self, changes: dict[int, frozenset[str]]) -> None: ...
