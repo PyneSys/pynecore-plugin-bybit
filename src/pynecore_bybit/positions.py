@@ -86,12 +86,14 @@ from .exceptions import (
     reject_error,
 )
 from .helpers import (
+    ADOPTED_CLOSE_EVENT,
     CATEGORY_SPOT,
     CORE_CLIENT_ORDER_ID_EXTRA,
     ENTRY_CANCEL_CUM_EXEC_EXTRA,
     ENTRY_EXECUTION_HOLD_EXTRA,
     ENTRY_REMAINDER_CANCELLED_EXTRA,
     EXECUTION_SINCE_SKEW_MS,
+    VENUE_STOP_ORDER_LEG,
     contracts_to_base,
     execution_sort_key,
     format_decimal,
@@ -806,6 +808,16 @@ class _PositionsMixin(_BybitBase, ABC):
         linear, whole USD contracts on inverse), so the cursor seed is
         contract-for-contract with NO anchor conversion.
 
+        What closed the run's exposure while the bot was down (an exit leg or
+        a close, an own trading stop, a venue closeout) is in the adopted
+        position, so no path emits it again; each such execution the engine
+        has no receipt of is recorded in the same commit and delivered
+        flagged ``journaled_before_restart``
+        (:meth:`_record_adopted_closes`), so the engine closes the trades it
+        restored at the venue's own price and fee. On a flat symbol the
+        startup orphan pass retired the rows before this runs: theirs are
+        read from :attr:`~_BybitBase._startup_retired_rows`.
+
         :return: The position snapshot the caller must report from — the
             verified re-read of the committed pass (identical content to the
             caller's read).
@@ -832,6 +844,7 @@ class _PositionsMixin(_BybitBase, ABC):
         for _ in range(_ADOPTION_STABLE_ATTEMPTS):
             seeds: list[tuple] = []
             closed_seeds: list[tuple] = []
+            retired_seeds: list[tuple[OrderRow, list[dict]]] = []
             pass_index_lag: str | None = None
             for row in self.store_ctx.iter_live_orders():
                 if row.state in PENDING_DISPATCH_STATES or row.state in LEDGER_ROW_STATES:
@@ -923,6 +936,14 @@ class _PositionsMixin(_BybitBase, ABC):
                     pass_index_lag = f"closed order {order_id} ({qty_sum} < {cum_exec})"
                     last_index_lag = pass_index_lag
                 closed_seeds.append((closed, order_id, ids, qty_sum, executions, cum_exec))
+            for row in self._startup_retired_rows:
+                if ((row.extras or {}).get('kind') not in ('exit_leg', 'close')
+                        or not row.exchange_order_id):
+                    continue
+                executions, lag = await self._retired_row_executions(market, row, floor_ms)
+                if lag is not None:
+                    pass_index_lag = last_index_lag = lag
+                retired_seeds.append((row, executions))
             # The run's own trading stops that fired while the bot was down:
             # no row's order walk reads them.
             stop_executions = await self._unbooked_venue_stop_executions(market, floor_ms)
@@ -1088,16 +1109,18 @@ class _PositionsMixin(_BybitBase, ABC):
                                              float(entry.get('execQty') or 0.0), [entry]))
                 tolerance = market.qty_step / 2 if market.qty_step > 0 else _FILL_EPS
                 credited = self._take_persisted_ledger_credits(unbooked_reduces, tolerance)
+                retired_share = self._retired_share(retired_seeds)
                 for position, settled in closed_reduces.items():
                     # The done record, in the same commit as the netting below,
                     # keeps a later restart from netting the same reduce again.
                     self._journal_fill_recovery_done(
                         *settled, source='adoption_baseline', netted_qty=credited[position][1],
                     )
-                self._net_recovered_reduces(
+                stop_claims = self._net_recovered_reduces(
                     unbooked_reduces, credited, order_reduces, entry_executions,
-                    dict(inherited),
+                    dict(inherited), retired_share,
                 )
+                closeout_claims: list[tuple[dict, float]] = []
                 for entry in closeouts:
                     # The venue closed the run's side while the bot was down; the
                     # execution does not say how much of it was the run's. The
@@ -1107,7 +1130,15 @@ class _PositionsMixin(_BybitBase, ABC):
                     seen.add(str(entry.get('execId') or ''))
                     owned = self._entry_side_exposure(side)
                     self._reduce_entry_ownership(side, owned)
+                    owned += retired_share.pop(side, 0.0)
+                    closeout_claims.append((entry, owned))
                     self._log_venue_closeout_while_down(entry, side, retired=owned)
+                self._record_adopted_closes(
+                    [*((row, executions) for row, _, _, _, _, executions in seeds),
+                     *((row, executions) for row, _, _, _, executions, _ in closed_seeds),
+                     *retired_seeds],
+                    stop_claims, closeout_claims, market,
+                )
                 self._clamp_entry_ownership_to_venue(verify)
                 for coid, target in restored.items():
                     # A target of a row this instance re-homed: the walk above
@@ -1128,9 +1159,12 @@ class _PositionsMixin(_BybitBase, ABC):
             self._adoption_baselined = True
             self._deriv_exec_floor_ms = floor_ms
             self._seen_exec_ids.update(seen)
+            for _row, executions in retired_seeds:
+                self._seen_exec_ids.update(str(entry['execId']) for entry in executions)
+            self._startup_retired_rows = []
             self._unbooked_fill_orders.update(requeue)
             self._queue_inherited_entry_fills(inherited, market)
-            self._queue_inherited_hold_closes(market)
+            self._queue_inherited_closes(market)
             for side in {str(entry.get('side') or '').lower()
                          for entry in (*stop_executions, *closeouts)}:
                 # The venue clears a fired stop with the position it closed.
@@ -1151,12 +1185,223 @@ class _PositionsMixin(_BybitBase, ABC):
             f"{_ADOPTION_STABLE_ATTEMPTS} attempts",
         )
 
+    async def _retired_row_executions(
+            self, market: InstrumentInfo, row: 'OrderRow', floor_ms: int,
+    ) -> tuple[list[dict], str | None]:
+        """What an exit or close row the startup orphan pass retired executed on the venue.
+
+        Read by ``orderId`` under the baseline's order-truth gate: the walked
+        quantity must cover the order's authoritative ``cumExecQty``.
+
+        :return: The execution rows, and the index lag to retry the pass for
+            (``None`` when the walk covers the order).
+        :raises BybitAdoptionBaselineError: When a read fails.
+        """
+        lookup, conclusive = await self._confirm_lookup(market, row.client_order_id)
+        if not conclusive:
+            raise BybitAdoptionBaselineError(
+                f"adoption baseline: orderLinkId lookup failed for {row.client_order_id}",
+            )
+        order_id = row.exchange_order_id or ''
+        _ids, qty_sum, seeded, executions = await self._recovery_fill_ids(
+            market, order_id, row.created_ts_ms - EXECUTION_SINCE_SKEW_MS, until_ms=floor_ms,
+        )
+        if not seeded:
+            raise BybitAdoptionBaselineError(
+                f"adoption baseline: execution seed read failed for retired order {order_id}",
+            )
+        cum_exec = (_wire_float(lookup.get('cumExecQty'), field='cumExecQty')
+                    if lookup is not None else 0.0)
+        lag = (f"retired order {order_id} ({qty_sum} < {cum_exec})"
+               if qty_sum < cum_exec - _FILL_EPS else None)
+        return executions, lag
+
+    def _retired_share(
+            self, retired_seeds: list[tuple['OrderRow', list[dict]]],
+    ) -> dict[str, float]:
+        """The run's exposure a venue-made close may have taken off the retired entry rows.
+
+        By the closing side: what the entry rows the startup orphan pass
+        retired owned, less what the run's own retired exit and close orders
+        executed beyond their booked cursor.
+        """
+        share: dict[str, float] = {}
+        for row in self._startup_retired_rows:
+            if ((row.extras or {}).get('kind') in (ENTRY_KIND_POSITION, ENTRY_KIND_WORKING)
+                    and row.filled_qty > _FILL_EPS):
+                side = 'buy' if row.side == 'sell' else 'sell'
+                share[side] = share.get(side, 0.0) + float(row.filled_qty)
+        for row, executions in retired_seeds:
+            executed = sum(float(entry.get('execQty') or 0.0) for entry in executions)
+            unbooked = max(0.0, executed - float(row.filled_qty))
+            share[row.side] = max(0.0, share.get(row.side, 0.0) - unbooked)
+        return share
+
+    def _record_adopted_closes(
+            self, orders: list[tuple['OrderRow', list[dict]]],
+            stops: list[tuple[dict, float]], closeouts: list[tuple[dict, float]],
+            market: InstrumentInfo,
+    ) -> None:
+        """Record every close of the run the engine has no receipt of, for its delivery.
+
+        Called in the baseline's commit; :meth:`~_BybitBase._queue_inherited_closes`
+        delivers the records. An exit or close order's executions are the
+        run's whole; a trading stop or a venue closeout closes the whole
+        venue leg, so only the run's share of it is recorded, its fee pro
+        rata. A stop closing several brackets' entries, or more than its one
+        bracket covers (the venue stop closes the whole leg, entries without
+        a bracket too), names no entry: the engine closes the side's trades
+        oldest first. A stop or closeout on
+        the side of an entry the plugin still hands over to the engine
+        (:data:`~pynecore_bybit.helpers.ENTRY_EXECUTION_HOLD_EXTRA`) is left
+        to that hand-over, which delivers it after the entry's opening. They
+        are recorded in execution order: on inverse each takes its base off
+        the mirror the earlier process left, so the slice that closes the
+        last contracts converts to exactly the base left in the book.
+
+        :param orders: Rows with their walked executions; only exit legs and
+            closes are recorded.
+        :param stops: Each own trading-stop execution and the run's share.
+        :param closeouts: Each venue closeout execution and the run's share.
+        :param market: The chart instrument (a derivative category).
+        """
+        assert self.store_ctx is not None
+        closes: list[tuple[dict, float, tuple[str | None, str | None, LegType],
+                           str | None]] = []
+        for row, executions in orders:
+            if (row.extras or {}).get('kind') not in ('exit_leg', 'close'):
+                continue
+            extras = row.extras or {}
+            if extras.get('kind') == 'close':
+                identity = (None, extras.get('close_of_entry'), LegType.CLOSE)
+            else:
+                identity = (extras.get('exit_id'), row.from_entry,
+                            LegType.TAKE_PROFIT if extras.get('leg') == 'tp'
+                            else LegType.STOP_LOSS)
+            anchor = extras.get('anchor')
+            closes.extend((entry, float(entry.get('execQty') or 0.0), identity,
+                           str(anchor) if anchor else None) for entry in executions)
+        held_sides = {
+            'buy' if row.side == 'sell' else 'sell' for row in self.store_ctx.iter_live_orders()
+            if ENTRY_EXECUTION_HOLD_EXTRA in (row.extras or {})
+        }
+        owners = list(iter_active_bracket_ownerships(self.store_ctx))
+        fired: dict[str, float] = {}
+        for entry, share in stops:
+            order_id = str(entry.get('orderId') or '')
+            fired[order_id] = fired.get(order_id, 0.0) + share
+        for entry, share in stops:
+            side = str(entry.get('side') or '').lower()
+            if side in held_sides:
+                continue
+            closing = [row for row in owners if row.side == side]
+            owner = closing[0] if len(closing) == 1 else None
+            if owner is not None:
+                price = _wire_float(entry.get('execPrice'), field='execPrice')
+                covered = self._ownership_wire_qty(owner, market, price)
+                if fired[str(entry.get('orderId') or '')] > covered + market.qty_step / 2:
+                    owner = None
+            leg = VENUE_STOP_ORDER_LEG[str(entry.get('stopOrderType'))]
+            closes.append((
+                entry, share,
+                (owner.pine_entry_id, owner.from_entry, leg) if owner is not None
+                else (None, None, leg), None))
+        for entry, share in closeouts:
+            if str(entry.get('side') or '').lower() not in held_sides:
+                closes.append((entry, share, (None, None, LegType.CLOSE), None))
+        recorded: set[str] = set()
+        mirror = self._inherited_inverse_mirror
+        for entry, share, identity, anchor in sorted(
+                closes, key=lambda close: execution_sort_key(close[0])):
+            mirror = self._record_adopted_close(
+                entry, share, identity, market, recorded, mirror, anchor)
+
+    def _record_adopted_close(
+            self, entry: dict, share: float,
+            identity: tuple[str | None, str | None, LegType], market: InstrumentInfo,
+            recorded: set[str], mirror: tuple[float, float] | None, anchor: str | None,
+    ) -> tuple[float, float] | None:
+        """Record ``share`` of one closing execution (:meth:`_record_adopted_closes`).
+
+        :param entry: The execution row (``/v5/execution/list``).
+        :param share: The run's part of it (wire domain).
+        :param identity: Its Pine id, the entry it closes and its leg type.
+        :param market: The chart instrument.
+        :param recorded: The execution ids this commit recorded already.
+        :param mirror: The inverse mirror before this close (contracts, base).
+        :param anchor: The order's own inverse conversion price, if any.
+        :return: The mirror after it.
+        """
+        assert self.store_ctx is not None
+        exec_id = str(entry.get('execId') or '')
+        try:
+            exec_qty = float(entry.get('execQty') or 0.0)
+            price = float(entry.get('execPrice') or 0.0)
+            fee = float(entry.get('execFee') or 0.0)
+            exec_ms = int(entry.get('execTime') or 0)
+        except (TypeError, ValueError):
+            return mirror
+        quantity = min(share, exec_qty)
+        if (not exec_id or exec_id in recorded or quantity <= _FILL_EPS or price <= 0.0
+                or self.store_ctx.fill_delivered(exec_id)):
+            return mirror
+        recorded.add(exec_id)
+        fee *= quantity / exec_qty
+        fill_qty = quantity
+        fee_currency = market.settle_coin
+        pine_id, from_entry, leg_type = identity
+        if market.is_inverse:
+            fill_qty = quantity / self._adopted_close_anchor(
+                anchor, from_entry, quantity, price, mirror)
+            if mirror is not None:
+                sign = 1.0 if str(entry.get('side') or '').lower() == 'buy' else -1.0
+                mirror = (mirror[0] + sign * quantity, mirror[1] + sign * fill_qty)
+            fee *= price
+            fee_currency = market.quote_coin
+        self.store_ctx.log_event(
+            ADOPTED_CLOSE_EVENT,
+            exchange_order_id=str(entry.get('orderId') or '') or None,
+            payload={
+                'exec_id': exec_id, 'qty': quantity, 'fill_qty': fill_qty,
+                'fill_price': price, 'fee': fee, 'fee_currency': fee_currency,
+                'side': str(entry.get('side') or '').lower(),
+                'timestamp': exec_ms / 1000.0 if exec_ms else epoch_time(),
+                'pine_id': pine_id, 'from_entry': from_entry, 'leg_type': leg_type.value,
+            },
+        )
+        return mirror
+
+    def _adopted_close_anchor(
+            self, anchor: str | None, from_entry: str | None, contracts: float, price: float,
+            mirror: tuple[float, float] | None,
+    ) -> float:
+        """The base<->contract factor of an inverse close that ran while the bot was down.
+
+        The live builder's order (:meth:`~_ExecutionMixin._inverse_fill_anchor`), read
+        from what the earlier process left: a close of the whole mirrored position
+        converts to exactly the base the core booked, then the order's own
+        anchor, the closed entry's, the mirror's average, the execution price.
+        """
+        average = (abs(mirror[0] / mirror[1])
+                   if mirror is not None and mirror[0] != 0.0 and mirror[1] != 0.0 else None)
+        if (average is not None and mirror is not None
+                and math.isclose(contracts, abs(mirror[0]), rel_tol=1e-9)):
+            return average
+        if anchor:
+            return float(anchor)
+        if from_entry is not None:
+            for row in self._baseline_entry_rows():
+                own = (row.extras or {}).get('anchor')
+                if row.pine_entry_id == from_entry and own:
+                    return float(str(own))
+        return average if average is not None else price
+
     def _net_recovered_reduces(
             self, reduces: list[tuple[str, float, list[dict]]],
             credited: list[tuple[str, float, list[tuple[dict, float]]]], order_reduces: int,
             entry_executions: list[tuple[str, list[dict]]],
-            entry_fills: dict[str, list[dict]],
-    ) -> None:
+            entry_fills: dict[str, list[dict]], retired_share: dict[str, float],
+    ) -> list[tuple[dict, float]]:
         """Net the reduces that ran while the bot was down, in execution order.
 
         A reducing fill the run never booked consumed entry exposure exactly
@@ -1188,7 +1433,13 @@ class _PositionsMixin(_BybitBase, ABC):
         :param entry_executions: Each live entry row's side and executions.
         :param entry_fills: Each live entry row's walked executions, by
             client order id.
+        :param retired_share: The run's exposure on the entry rows the startup
+            orphan pass retired, by closing side (:meth:`_retired_share`); a
+            recovered stop takes its share there once the live rows gave
+            theirs, and what it took is taken off.
+        :return: Each recovered stop execution with the run's share of it.
         """
+        stops: list[tuple[dict, float]] = []
         timeline: list[tuple[tuple[int, int], int, dict, float]] = []
         for position, (side, quantity, uncredited) in enumerate(credited):
             if position >= order_reduces:
@@ -1213,10 +1464,14 @@ class _PositionsMixin(_BybitBase, ABC):
                 min(quantity, _exposure_when_executed(execution, side, owned, entry_executions)),
                 entry_fills,
             )
-            self._log_adopted_venue_stop(
-                execution, side,
-                claim=owned - self._entry_side_exposure(side) + reduces[position][1] - quantity,
-            )
+            claim = owned - self._entry_side_exposure(side) + reduces[position][1] - quantity
+            retired = min(max(0.0, reduces[position][1] - claim), retired_share.get(side, 0.0))
+            if retired > 0.0:
+                retired_share[side] -= retired
+                claim += retired
+            stops.append((execution, claim))
+            self._log_adopted_venue_stop(execution, side, claim=claim)
+        return stops
 
     def _net_reduce_as_of(
             self, entry: dict, side: str, quantity: float,
@@ -1285,9 +1540,9 @@ class _PositionsMixin(_BybitBase, ABC):
         booked it when that process ended) is delivered once by the next
         backfill pass, flagged ``journaled_before_restart``
         (:meth:`~_BybitBase._inherited_fill_event`): the engine records its
-        receipt and books its fee onto the entry's open trades. The fee of an
-        exit or close fill has no such channel: the engine does not recover
-        the earlier process's trade it belonged to.
+        receipt and books its fee onto the entry's open trades. The closing
+        fills are delivered from their own records
+        (:meth:`~_BybitBase._queue_inherited_closes`).
 
         :param inherited: Per live entry row: its client order id and walked
             execution rows.
@@ -1515,6 +1770,7 @@ class _PositionsMixin(_BybitBase, ABC):
             contracts += sign * size
             base += sign * contracts_to_base(size, avg)
         stored = self._stored_inverse_mirror()
+        self._inherited_inverse_mirror = stored
         if stored is not None:
             own_contracts, own_base = stored
             if own_contracts * contracts > 0.0 and abs(contracts) >= abs(own_contracts):

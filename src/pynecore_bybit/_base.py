@@ -276,6 +276,13 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # so the engine records their receipt and books their fee onto the
     # entry's open trades (:meth:`_inherited_fill_event`).
     _inherited_fill_events: 'list[OrderEvent]'
+    # The rows the startup orphan pass retired on a flat symbol, as they were:
+    # the adoption baseline runs after it and reads what they executed while
+    # the bot was down (:meth:`_apply_adoption_baseline`).
+    _startup_retired_rows: 'list[OrderRow]'
+    # The inverse mirror the earlier process left, before the startup seed
+    # replaced it: signed contracts and base (:meth:`_inverse_seed_net`).
+    _inherited_inverse_mirror: 'tuple[float, float] | None'
     # Events whose plugin state a pass already committed but which never
     # reached the engine: the pass that built them raised before it handed
     # them over. :meth:`watch_orders` yields them first on its next turn (a
@@ -677,6 +684,14 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     ) -> list[dict]: ...
 
     @abstractmethod
+    def _ownership_wire_qty(
+            self, row: 'OrderRow', market: 'InstrumentInfo', exec_price: float,
+    ) -> float: ...
+
+    @abstractmethod
+    def _baseline_entry_rows(self) -> 'list[OrderRow]': ...
+
+    @abstractmethod
     async def _unbooked_venue_closeouts(
             self, market: 'InstrumentInfo', floor_ms: int,
     ) -> list[dict]: ...
@@ -862,7 +877,7 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
 
     # --- Order-history read (history.py) ---
     @abstractmethod
-    def _queue_inherited_hold_closes(self, market: 'InstrumentInfo') -> None: ...
+    def _queue_inherited_closes(self, market: 'InstrumentInfo') -> None: ...
 
     @abstractmethod
     def _hand_over_failed_pass(self, start: int, events: 'list[OrderEvent]') -> None: ...

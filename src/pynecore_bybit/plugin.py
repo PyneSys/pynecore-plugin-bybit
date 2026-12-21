@@ -158,6 +158,8 @@ class Bybit(
         self._filled_cum = {}
         self._undelivered_fill_ids = {}
         self._inherited_fill_events = []
+        self._startup_retired_rows = []
+        self._inherited_inverse_mirror = None
         self._event_outbox = []
         self._owed_terminal_restored = False
         self._spot_bookings_pending = {}

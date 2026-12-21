@@ -114,6 +114,7 @@ from .helpers import (
     VENUE_CLOCK_LEAD_MAX_MS,
     VENUE_CLOCK_TRAIL_MAX_MS,
     VENUE_CLOCK_WIDE_BOUNDS,
+    VENUE_STOP_ORDER_LEG,
     TradingStopWrite,
     VenueClockBounds,
     trading_stop_writes,
@@ -224,25 +225,6 @@ _MAX_BACKFILL_WINDOW_PAGES = 200
 #: ``iter_events_by_kind_for_run_id`` — the storage layer's documented
 #: activity-cursor rebuild mechanism).
 _DERIV_EXEC_CURSOR_EVENT = 'deriv_exec_cursor'
-
-#: ``stopOrderType`` values a venue-materialised trading-stop execution can
-#: carry, mapped to the bracket leg they fire for. On a hedge account the
-#: bracket is a POSITION attribute (``/v5/position/trading-stop``): when it
-#: triggers, Bybit creates the closing market order ITSELF, with no
-#: ``orderLinkId`` and an ``orderId`` this run never journalled — so the
-#: dispatch-bookkeeping reverse map cannot see it and the bot's own
-#: protective close would be dropped as external activity (measured live:
-#: the S-X stop fired at 17:55, the fill was ignored twice, and the book
-#: stayed short 0.02 for 47 minutes, mis-sizing the next folded reversal).
-#: Only the ``Full``-mode types: the plugin writes every trading stop with
-#: ``tpslMode=Full``, so a ``PartialTakeProfit`` / ``PartialStopLoss`` fire
-#: is a stop someone else placed (measured: none of the 908 own venue
-#: bracket attributions in the lab journal carried a Partial type).
-_VENUE_STOP_ORDER_LEG = {
-    'TakeProfit': LegType.TAKE_PROFIT,
-    'StopLoss': LegType.STOP_LOSS,
-    'TrailingStop': LegType.TRAILING_STOP,
-}
 
 #: A venue mechanism that closes the position on its own — a liquidation,
 #: its takeover, auto-deleveraging, an admin close, a delivery — by
@@ -1708,7 +1690,7 @@ class _EventStreamMixin(_BybitBase, ABC):
         bracket's closing order (hedge-leg amend or the netting
         trading-stop) carries no ``orderLinkId`` and an unknown
         ``orderId`` — but the durable bracket-ownership row this run
-        persisted BEFORE attaching (:data:`_VENUE_STOP_ORDER_LEG` explains
+        persisted BEFORE attaching (:data:`~pynecore_bybit.helpers.VENUE_STOP_ORDER_LEG` explains
         the shape) proves the protection that fired is ours. Only a
         reduce execution (``closedSize > 0``) with a known
         ``stopOrderType``, on this symbol, matching ownership rows of the
@@ -1778,7 +1760,7 @@ class _EventStreamMixin(_BybitBase, ABC):
             return [], False
         if str(entry.get('orderLinkId') or ''):
             return [], False
-        leg = _VENUE_STOP_ORDER_LEG.get(str(entry.get('stopOrderType') or ''))
+        leg = VENUE_STOP_ORDER_LEG.get(str(entry.get('stopOrderType') or ''))
         if leg is None:
             return [], False
         try:
@@ -2300,9 +2282,7 @@ class _EventStreamMixin(_BybitBase, ABC):
         owners = self._bracket_ownership_rows()
         starts = [bracket_stood_since_ms(row) for row in owners
                   if row.side in ('buy', 'sell') and row.closed_ts_ms is None]
-        entries = [row.created_ts_ms for row in self.store_ctx.iter_live_orders()
-                   if (row.extras or {}).get('kind') in (ENTRY_KIND_POSITION, ENTRY_KIND_WORKING)
-                   and row.filled_qty > _FILL_EPS]
+        entries = [row.created_ts_ms for row in self._baseline_entry_rows()]
         if entries:
             handovers = self._bracket_handover_records()
             held_since = min(entries)
@@ -2328,6 +2308,17 @@ class _EventStreamMixin(_BybitBase, ABC):
             lambda entry: self._own_venue_stop_execution(entry, market, owners),
         )
 
+    def _baseline_entry_rows(self) -> list['OrderRow']:
+        """The entry rows that held the run's exposure when the bot went down.
+
+        The live ones, and those the startup orphan pass retired because the
+        symbol is flat by now (:attr:`~_BybitBase._startup_retired_rows`).
+        """
+        assert self.store_ctx is not None
+        return [row for row in (*self.store_ctx.iter_live_orders(), *self._startup_retired_rows)
+                if (row.extras or {}).get('kind') in (ENTRY_KIND_POSITION, ENTRY_KIND_WORKING)
+                and row.filled_qty > _FILL_EPS]
+
     async def _unbooked_venue_closeouts(
             self, market: 'InstrumentInfo', floor_ms: int,
     ) -> list[dict]:
@@ -2337,19 +2328,18 @@ class _EventStreamMixin(_BybitBase, ABC):
         (:data:`_VENUE_CLOSEOUT_CREATE_TYPES`, :data:`_VENUE_CLOSEOUT_EXEC_TYPES`)
         carries no coid and no size of the leg it closed: how much of it was
         the run's share cannot be told once someone else holds the leg too.
-        Read from the oldest live entry row on, like
+        Read from the oldest entry row the run held exposure on
+        (:meth:`_baseline_entry_rows`), like
         :meth:`_unbooked_venue_stop_executions`; kept: a close on the side of
-        a live entry row older than it, whose ``execId`` no adoption of the
-        run recorded.
+        such a row older than it, whose ``execId`` no adoption of the run
+        recorded.
 
         :raises BybitAdoptionBaselineError: When a history window cannot be
             read completely.
         """
         if self.store_ctx is None or market.category == CATEGORY_SPOT:
             return []
-        entries = [row for row in self.store_ctx.iter_live_orders()
-                   if (row.extras or {}).get('kind') in (ENTRY_KIND_POSITION, ENTRY_KIND_WORKING)
-                   and row.filled_qty > _FILL_EPS]
+        entries = self._baseline_entry_rows()
         if not entries:
             return []
         return await self._unbooked_executions(
@@ -2447,7 +2437,7 @@ class _EventStreamMixin(_BybitBase, ABC):
             return False
         if str(entry.get('orderLinkId') or ''):
             return False
-        leg = _VENUE_STOP_ORDER_LEG.get(str(entry.get('stopOrderType') or ''))
+        leg = VENUE_STOP_ORDER_LEG.get(str(entry.get('stopOrderType') or ''))
         if leg is None:
             return False
         try:

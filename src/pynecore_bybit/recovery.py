@@ -582,7 +582,9 @@ class _RecoveryMixin(_BybitBase, ABC):
         or was cancelled manually outside it. Close the row and delete its
         envelope anchor, so the runtime reconcile does not later stamp a
         missing-pending marker and report a vanished order of a clean restart
-        as an unexpected cancel.
+        as an unexpected cancel. The retired rows are kept for the adoption
+        baseline (:attr:`~_BybitBase._startup_retired_rows`), which delivers
+        the closes they executed while the bot was down.
 
         Guards (the cTrader orphan-pass rules):
 
@@ -620,6 +622,7 @@ class _RecoveryMixin(_BybitBase, ABC):
                 exchange_order_id=ref,
                 payload={'state': row.state, 'order_id': order_id},
             )
+            self._startup_retired_rows.append(row)
             self.store_ctx.close_order(row.client_order_id)
             if row.intent_key:
                 self.store_ctx.record_complete(row.intent_key)

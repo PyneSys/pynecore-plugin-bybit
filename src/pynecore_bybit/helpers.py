@@ -206,6 +206,25 @@ ENTRY_TERMINAL_EVENT_OWED_EXTRA: str = 'terminal_event_owed'
 # leaves the row alone; it owns what the order executed once that is booked.
 ENTRY_EXECUTION_HOLD_EXTRA: str = 'execution_hold'
 
+# ``stopOrderType`` values a venue-materialised trading-stop execution can
+# carry, mapped to the bracket leg they fire for. On a hedge account the
+# bracket is a POSITION attribute (``/v5/position/trading-stop``): when it
+# triggers, Bybit creates the closing market order ITSELF, with no
+# ``orderLinkId`` and an ``orderId`` this run never journalled — so the
+# dispatch-bookkeeping reverse map cannot see it and the bot's own
+# protective close would be dropped as external activity (measured live:
+# the S-X stop fired at 17:55, the fill was ignored twice, and the book
+# stayed short 0.02 for 47 minutes, mis-sizing the next folded reversal).
+# Only the ``Full``-mode types: the plugin writes every trading stop with
+# ``tpslMode=Full``, so a ``PartialTakeProfit`` / ``PartialStopLoss`` fire
+# is a stop someone else placed (measured: none of the 908 own venue
+# bracket attributions in the lab journal carried a Partial type).
+VENUE_STOP_ORDER_LEG: dict[str, LegType] = {
+    'TakeProfit': LegType.TAKE_PROFIT,
+    'StopLoss': LegType.STOP_LOSS,
+    'TrailingStop': LegType.TRAILING_STOP,
+}
+
 # Journal event kind of one venue close of a handed-over entry's position
 # delivered to the engine as the entry's close fill (``client_order_id`` =
 # the entry row, payload ``exec_id`` and the wire-domain ``qty``). The
@@ -214,6 +233,14 @@ ENTRY_EXECUTION_HOLD_EXTRA: str = 'execution_hold'
 # the venue closed meanwhile, so the close is delivered after the opening,
 # once per ``execId``.
 EXECUTION_HOLD_CLOSE_EVENT: str = 'execution_hold_close_delivered'
+
+# Journal event kind of one close of the run's exposure that executed while
+# the bot was down (an exit leg, a close, an own trading stop, a venue
+# closeout), found by the adoption baseline and committed with it. The
+# adopted position holds the close already; the record keeps the fill's
+# figures, so it reaches the engine flagged as journaled before the restart
+# until the engine has a receipt of it.
+ADOPTED_CLOSE_EVENT: str = 'adopted_close_fill'
 
 # Journal event kinds of the per-order fill recovery (the venue's
 # ``cumExecQty`` of an order proves executions its row's cursor lacks). A

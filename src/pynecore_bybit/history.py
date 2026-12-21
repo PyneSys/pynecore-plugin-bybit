@@ -72,6 +72,7 @@ from .execution import _CLOSE_SEND_VISIBILITY_GRACE_MS, _PRIOR_INSTANCE_ORDER_EX
 from .helpers import (
     CATEGORY_SPOT,
     ENTRY_EXECUTION_HOLD_EXTRA,
+    ADOPTED_CLOSE_EVENT,
     EXECUTION_HOLD_CLOSE_EVENT,
     EXECUTION_SINCE_SKEW_MS,
     EXECUTION_WINDOW_MS,
@@ -402,10 +403,12 @@ class _OrderHistoryMixin(_BybitBase, ABC):
             return 0.0
         return venue_filled_qty(row)
 
-    def _queue_inherited_hold_closes(self, market: 'InstrumentInfo') -> None:
-        """Queue the held-entry closes an earlier process journaled and the engine never took.
+    def _queue_inherited_closes(self, market: 'InstrumentInfo') -> None:
+        """Queue the closes the startup position holds and the engine never took.
 
-        A close of :meth:`_held_entry_closes` is booked into the journal and
+        A close that executed while the bot was down is folded into the
+        journal by the adoption baseline and recorded with it
+        (:data:`~pynecore_bybit.helpers.ADOPTED_CLOSE_EVENT`). A close of :meth:`_held_entry_closes` is booked into the journal and
         recorded (:data:`~pynecore_bybit.helpers.EXECUTION_HOLD_CLOSE_EVENT`)
         before its event reaches the engine; a process that ended in between
         took the event with it. The engine's startup adoption of the next
@@ -414,8 +417,9 @@ class _OrderHistoryMixin(_BybitBase, ABC):
         :attr:`~pynecore.core.broker.models.OrderEvent.journaled_before_restart`,
         while the engine has no receipt of it
         (:meth:`~pynecore.core.broker.storage.RunContext.fill_delivered`):
-        the engine records the receipt and moves no book, so no restart
-        delivers it twice. Delivered by the next backfill pass, with the
+        the engine records the receipt, books the profit of the restored
+        trades it closed and moves no position, so no restart delivers it
+        twice. Delivered by the next backfill pass, with the
         inherited entry fills (:attr:`~_BybitBase._inherited_fill_events`).
 
         :param market: The chart instrument.
@@ -424,8 +428,9 @@ class _OrderHistoryMixin(_BybitBase, ABC):
         if store is None or market.category == CATEGORY_SPOT:
             return
         queued = {event.fill_id for event in self._inherited_fill_events}
-        for _ik, _coid, order_id, payload in store.iter_events_by_kind_for_run_id(
-                EXECUTION_HOLD_CLOSE_EVENT):
+        records = [(order_id, payload) for kind in (EXECUTION_HOLD_CLOSE_EVENT, ADOPTED_CLOSE_EVENT)
+                   for _ik, _coid, order_id, payload in store.iter_events_by_kind_for_run_id(kind)]
+        for order_id, payload in records:
             exec_id = str(payload.get('exec_id') or '')
             fill_qty = _finite(payload.get('fill_qty'))
             price = _finite(payload.get('fill_price'))
@@ -461,9 +466,9 @@ class _OrderHistoryMixin(_BybitBase, ABC):
                 fill_price=price,
                 fill_qty=fill_qty,
                 timestamp=timestamp,
-                pine_id=None,
+                pine_id=str(payload.get('pine_id') or '') or None,
                 from_entry=str(payload.get('from_entry') or '') or None,
-                leg_type=LegType.CLOSE,
+                leg_type=LegType(payload.get('leg_type') or LegType.CLOSE),
                 fee=fee,
                 fee_currency=fee_currency,
                 fill_id=exec_id,
@@ -481,7 +486,7 @@ class _OrderHistoryMixin(_BybitBase, ABC):
         The close nets the run's entry rows and the inverse mirror like any
         reducing fill of the stream; the delivery record commits with it and
         keeps the event's figures, so a later process redelivers it while the
-        engine has no receipt (:meth:`_queue_inherited_hold_closes`).
+        engine has no receipt (:meth:`_queue_inherited_closes`).
         """
         exec_id = str(close.get('execId') or '')
         store = self.store_ctx
