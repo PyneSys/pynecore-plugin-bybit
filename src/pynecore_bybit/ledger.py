@@ -18,13 +18,13 @@ The ledger judges that from evidence, never from timing:
   symbol's current cross sequence on inverse — a ``seq`` no execution of
   the account carries. So a view at ``seq`` V shows the leg after every
   execution up to V, and the execution stamped V is the last one before it.
-- **A view repeating the newest one is its echo.** Every fill stamps the
-  position's ``updatedTime``, so a later view with the same size and
-  ``updatedTime`` as the newest view shows the same state: no execution of
-  the leg lies between them, whatever its ``seq``. It is not recorded, so
-  the fill-less updates inverse stamps with a foreign ``seq`` (and a REST
-  read, whose ``seq`` never names an execution) leave the interval to the
-  view of the fill itself.
+- **A view repeating the one before it is its echo.** Every fill stamps the
+  position's ``updatedTime``, so a view with the size and ``updatedTime`` of
+  the view it follows shows the same state: no execution of the leg lies
+  between them, whatever its ``seq``. It is no checkpoint, so the fill-less
+  updates inverse stamps with a foreign ``seq`` (and a REST read, whose
+  ``seq`` never names an execution) leave the interval to the view of the
+  fill itself.
 - **A view that only changes the trading stop is no checkpoint either.** A
   trading-stop write (the bot's own fail-safe, someone else's TP/SL edit, a
   trailing stop moving its level) stamps ``updatedTime`` like a fill, and on
@@ -32,11 +32,17 @@ The ledger judges that from evidence, never from timing:
   setting and removing a ``tpslMode=Full`` stop each pushed the same size
   with a new ``updatedTime`` and a ``seq`` no execution carries). A fill
   changes the trading stop only by closing the leg (the venue clears it),
-  which moves the size: a later view with the newest view's size and a
-  different trading stop is the write's, and becomes the newest view without
-  being recorded. Only a close and a reopen to the very same size in one
-  batch would hide behind it, the blind spot of a cancelling pair with no
-  view between them.
+  which moves the size: a view with the size of the view it follows and a
+  different trading stop is the write's. Only a close and a reopen to the
+  very same size in one batch would hide behind it, the blind spot of a
+  cancelling pair with no view between them.
+- **Views follow each other in venue order, not in arrival order.** The one
+  a view is compared with is the one before it by ``seq``, then by
+  ``updatedTime`` (measured 2026-12-25 on inverse: a REST answer showing the
+  leg before a close arrives after the push of that close, and a
+  trading-stop write carries the very ``seq`` of the order event before
+  it). A view arriving late is judged against its own predecessor, and the
+  view after it is judged again.
 - **Complete intervals only.** From the cursor view C, the ledger advances to
   a later view V only when the evidence closes the interval: every view in
   ``(C, V]`` carries the ``seq`` of a known execution (the last transaction
@@ -112,6 +118,7 @@ signed net (buy positive). The share uses the same frame, so a one-way share
 can be short. All quantities are wire-domain (base on linear, contracts on
 inverse).
 """
+from bisect import bisect_right
 from collections.abc import Container
 from dataclasses import dataclass, field, replace
 
@@ -124,6 +131,7 @@ __all__ = [
     'LegGap',
     'LegLedger',
     'LegOutcome',
+    'LegView',
 ]
 
 #: A foreign execution placed by a user-side order type: reportable.
@@ -142,6 +150,9 @@ ORIGIN_UNPROVEN = 'unproven'
 
 #: Views kept beyond the cursor; an interval that needs more stays open.
 _MAX_VIEWS = 64
+
+#: Views remembered to tell an echo from a checkpoint, the echoes included.
+_MAX_STATES = 512
 
 #: Events kept beyond the cursor.
 _MAX_EVENTS = 512
@@ -189,6 +200,37 @@ class LegEvent:
         if not self.credit:
             return self.share
         return self.share + (self.credit if self.delta > 0.0 else -self.credit)
+
+
+@dataclass(slots=True)
+class LegView:
+    """One position view of the leg, as the venue sent it.
+
+    :ivar seq: The view's cross sequence.
+    :ivar order_ms: Its place among the views of the same ``seq``: the
+        ``updatedTime``, or that of the view it arrived after when not known.
+    :ivar size: The leg, in the leg frame.
+    :ivar updated_ms: Its ``updatedTime``; ``None`` when not known.
+    :ivar trading_stop: Its trading stop (take-profit, stop-loss, trailing
+        distance); ``None`` when not known.
+    :ivar checkpoint: Whether an execution may lie between the view before it
+        and this one: ``False`` for an echo and for a trading-stop write.
+    """
+    seq: int
+    order_ms: int
+    size: float
+    updated_ms: int | None
+    trading_stop: tuple[float | None, ...] | None
+    checkpoint: bool = True
+
+    def repeats(self, before: 'LegView') -> bool:
+        """Whether no execution of the leg lies between ``before`` and this view."""
+        if self.updated_ms is None or before.updated_ms is None or self.size != before.size:
+            return False
+        if self.updated_ms == before.updated_ms:
+            return True
+        return (self.trading_stop is not None and before.trading_stop is not None
+                and self.trading_stop != before.trading_stop)
 
 
 @dataclass(slots=True)
@@ -299,7 +341,9 @@ def _direction(share: float) -> float:
 class LegLedger:
     """The views, executions and run share of one leg."""
     views: list[tuple[int, float]] = field(default_factory=list)
-    """Position views ``(seq, size)`` at or beyond the cursor, in ``seq`` order."""
+    """The checkpoints ``(seq, size)`` at or beyond the cursor, in ``seq`` order."""
+    states: list[LegView] = field(default_factory=list)
+    """The last views seen, echoes and trading-stop writes included, in venue order."""
     events: dict[str, LegEvent] = field(default_factory=dict)
     """Executions beyond the cursor, by ``execId``."""
     cursor_seq: int | None = None
@@ -322,9 +366,6 @@ class LegLedger:
     reduced (leg frame sign)."""
     latest_view_seq: int = 0
     """The newest view ``seq`` ever seen (a delayed view is older)."""
-    newest_view: tuple[int, float, int, tuple[float | None, ...] | None] | None = None
-    """``(seq, size, updatedTime, trading stop)`` of the newest view; ``None``
-    before one, or when it carried no ``updatedTime``."""
     doubt: float = 0.0
     """The part of the share (magnitude) no evidence proves the run still holds."""
     doubt_seq: int = 0
@@ -352,7 +393,7 @@ class LegLedger:
 
     @property
     def latest_size(self) -> float | None:
-        """The leg in the newest view recorded, ``None`` before any view."""
+        """The leg at the newest checkpoint, ``None`` before any view."""
         return self.views[-1][1] if self.views else None
 
     @property
@@ -365,33 +406,40 @@ class LegLedger:
                  trading_stop: tuple[float | None, ...] | None = None) -> None:
         """Record one position view of the leg.
 
+        Views may arrive in any order: each is placed by ``seq``, then by
+        ``updatedTime``, and compared with the one before it there.
+
+        :param seq: The view's cross sequence.
+        :param size: The leg, in the leg frame.
         :param updated_ms: The view's ``updatedTime``; ``None`` when not
-            known. A later view repeating the size and ``updatedTime`` of
-            the newest view is its echo, and is not recorded.
+            known. A view repeating the size and ``updatedTime`` of the view
+            before it is its echo, and no checkpoint.
         :param trading_stop: The view's trading stop (take-profit, stop-loss,
-            trailing distance); ``None`` when not known. A later view with
-            the newest view's size and a different trading stop is a
-            trading-stop write: it becomes the newest view, and is not
-            recorded.
+            trailing distance); ``None`` when not known. A view with the size
+            of the view before it and a different trading stop is a
+            trading-stop write, and no checkpoint.
         """
         self.latest_view_seq = max(self.latest_view_seq, seq)
-        newest = self.newest_view
-        if (newest is not None and updated_ms is not None and seq > newest[0]
-                and size == newest[1]):
-            if updated_ms == newest[2]:
-                return
-            if trading_stop is not None and newest[3] is not None and trading_stop != newest[3]:
-                self.newest_view = (seq, size, updated_ms, trading_stop)
-                return
-        if newest is None or seq >= newest[0]:
-            self.newest_view = (None if updated_ms is None
-                                else (seq, size, updated_ms, trading_stop))
-        if self.cursor_seq is not None and seq <= self.cursor_seq:
-            return
-        self.views = [view for view in self.views if view[0] != seq]
-        self.views.append((seq, size))
-        self.views.sort(key=lambda view: view[0])
-        del self.views[:-_MAX_VIEWS]
+        if updated_ms is not None:
+            order_ms = updated_ms
+        else:
+            order_ms = max((item.order_ms for item in self.states if item.seq == seq), default=0)
+        view = LegView(seq, order_ms, size, updated_ms, trading_stop)
+        at = bisect_right(self.states, (seq, order_ms),
+                          key=lambda item: (item.seq, item.order_ms))
+        self.states.insert(at, view)
+        for index in (at, at + 1):
+            if 0 < index < len(self.states):
+                item = self.states[index]
+                item.checkpoint = not item.repeats(self.states[index - 1])
+        # The oldest one left keeps the verdict its own predecessor gave.
+        del self.states[:-_MAX_STATES]
+        cursor = self.cursor_seq
+        checkpoints = {item.seq: item.size for item in self.states
+                       if item.checkpoint and (cursor is None or item.seq > cursor)}
+        if cursor is not None:
+            checkpoints.update(item for item in self.views if item[0] <= cursor)
+        self.views = sorted(checkpoints.items())[-_MAX_VIEWS:]
 
     def add_event(self, event: LegEvent) -> bool:
         """Record one execution beyond the cursor.

@@ -3270,6 +3270,102 @@ def __test_inverse_trading_stop_write_view_keeps_the_share_proven__(tmp_path, mo
     assert plugin.quarantines[1][1]['consumed'] == pytest.approx(85.0)
 
 
+def __test_helper_inverse_overclose(plugin, add_seq: int, close_seq: int, share: int) -> None:
+    """Someone else doubles the leg of ``share``, then closes all but 50 of it."""
+    _push(plugin, _exec_push(__test_helper_inverse_exec(
+        'f-add', side='Buy', execQty=str(share), closedSize='0', seq=str(add_seq))))
+    _push(plugin, __test_helper_inverse_view(size=2 * share, seq=add_seq))
+    close = str(2 * share - 50)
+    _push(plugin, _exec_push(__test_helper_inverse_exec(
+        'f-close', side='Sell', execQty=close, closedSize=close, seq=str(close_seq))))
+    _push(plugin, __test_helper_inverse_view(size=50, seq=close_seq))
+
+
+def __test_inverse_stop_write_on_an_order_events_seq_keeps_the_share_proven__(
+        tmp_path, monkeypatch):
+    """A stop cleared at the ``seq`` of the order event before it leaves an overclose reportable."""
+    # Measured on the inverse stream (2026-12-25): a new exit order pushes the
+    # position with the next cross seq, and the trading-stop write after it
+    # carries that same seq with a new ``updatedTime``.
+    clock = __test_helper_clock(monkeypatch)
+    plugin = __test_helper_inverse_plugin(tmp_path, "inverse-stop-same-seq")
+    _push(plugin, __test_helper_inverse_view(size=165, seq=60, sl='80000',
+                                             updated=1752600005000))
+    _push(plugin, __test_helper_inverse_view(size=165, seq=75, sl='80000',
+                                             updated=1752600005000))
+    _push(plugin, __test_helper_inverse_view(size=165, seq=75, updated=1752600009000))
+    clock[0] += plugin.fill_report_grace_s + 1
+    plugin._ledger_advance(plugin._market)
+    assert __test_helper_audits(plugin, 'position_ledger_gap') == []
+    assert plugin._leg_ledgers[0].doubt == 0.0
+    __test_helper_inverse_overclose(plugin, 120, 121, 165)
+    assert plugin.quarantines[-1][1]['consumed'] == pytest.approx(115.0)
+
+
+def __test_inverse_view_arriving_after_the_close_it_precedes_opens_no_gap__(
+        tmp_path, monkeypatch):
+    """A REST answer from before an own close, read after its push, puts nothing in doubt."""
+    # Measured on the inverse stream (2026-12-25): the answer carries the seq of
+    # the order event before the close, and the old size and ``updatedTime``.
+    clock = __test_helper_clock(monkeypatch)
+    plugin = __test_helper_inverse_plugin(tmp_path, "inverse-late-view")
+    plugin.store_ctx.upsert_order(
+        'tp-1', symbol='BTCUSD', side='sell', qty=65.0, filled_qty=0.0,
+        state='confirmed', intent_key="TP\x00Long", from_entry='Long',
+        exchange_order_id='venue-tp-1',
+        extras={'kind': 'exit_leg', 'leg': 'tp', 'exit_id': 'TP', 'anchor': '82500'},
+    )
+    before = plugin._leg_ledgers[0].states[-1]
+    _push(plugin, __test_helper_inverse_view(size=100, seq=90))
+    _push(plugin, __test_helper_inverse_view(size=165, seq=78, updated=before.updated_ms))
+    _push(plugin, _exec_push(__test_helper_inverse_exec(
+        'tp-a', orderId='venue-tp-1', orderLinkId='tp-1', side='Sell', execQty='65',
+        closedSize='65', seq='90')))
+    clock[0] += plugin.fill_report_grace_s + 1
+    plugin._ledger_advance(plugin._market)
+    assert __test_helper_audits(plugin, 'position_ledger_gap') == []
+    assert plugin._leg_ledgers[0].doubt == 0.0
+    __test_helper_inverse_overclose(plugin, 120, 121, 100)
+    assert _kinds(plugin) == [QuarantineKind.EXTERNAL_INTERVENTION]
+    assert plugin.quarantines[0][1]['consumed'] == pytest.approx(50.0)
+
+
+def __test_ledger_compares_a_view_with_the_one_before_it_in_venue_order__():
+    """A late view is judged against its own predecessor, and its successor against it."""
+    stop = (None, 90.0, None)
+    bare = (None, None, None)
+    ledger = LegLedger()
+    ledger.add_view(10, 100.0, 1_000, bare)
+    ledger.start(100.0, 0.5)
+    # The echo at 30 arrives before the view it repeats: only that one stays.
+    ledger.add_view(30, 60.0, 2_000, bare)
+    ledger.add_view(20, 60.0, 2_000, bare)
+    assert ledger.views == [(10, 100.0), (20, 60.0)]
+    # Late rows of one seq fall into place by updatedTime: an echo of 10, and
+    # the write after it.
+    ledger.add_view(15, 100.0, 1_500, stop)
+    ledger.add_view(15, 100.0, 1_000, bare)
+    assert ledger.views == [(10, 100.0), (20, 60.0)]
+    # A late view of another size makes the echo behind it a checkpoint again.
+    ledger.add_view(25, 40.0, 2_500, bare)
+    assert ledger.views == [(10, 100.0), (20, 60.0), (25, 40.0), (30, 60.0)]
+    # Of two rows of one seq the later ``updatedTime`` is the leg, whichever came last.
+    ledger.add_view(40, 20.0, 4_000, bare)
+    ledger.add_view(40, 60.0, 2_000, bare)
+    assert ledger.views[-1] == (40, 20.0)
+
+
+def __test_ledger_forgets_the_oldest_views_not_their_verdict__():
+    """However many echoes follow, none turns into a checkpoint when its predecessor is dropped."""
+    ledger = LegLedger()
+    ledger.add_view(10, 100.0, 1_000, (None, None, None))
+    ledger.start(100.0, 0.5)
+    for seq in range(11, 1_100):
+        ledger.add_view(seq, 100.0, 1_000, (None, None, None))
+    assert not ledger.open
+    assert len(ledger.states) < 1_000
+
+
 def __test_ledger_skips_a_trading_stop_write_view_only_at_the_newest_size__():
     """Only a same-size view with a new trading stop is skipped; a new size or no stop is kept."""
     tolerance = 0.5
