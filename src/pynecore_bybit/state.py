@@ -442,6 +442,7 @@ class _StateMixin(_BybitBase, ABC):
                 result = await manager.startup()
                 self._spot_manager = manager
                 self._spot_port = port
+                self._queue_inherited_spot_fills(result.untaken, market)
                 # The spot close over a held entry sells at most what the
                 # inventory ledger holds (``execute_close``).
                 self.supports_held_execution_close = True

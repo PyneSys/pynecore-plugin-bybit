@@ -16,7 +16,9 @@ from pynecore.core.broker.models import LegType
 from pynecore.core.broker.protection_guard import ProtectionLevels
 
 if TYPE_CHECKING:
-    from pynecore.core.broker.storage import OrderRow
+    from pynecore.core.broker.storage import OrderRow, SpotExecutionRow
+
+    from .models import InstrumentInfo
 
 # TradingView timeframe -> Bybit kline ``interval`` value. Bybit v5 serves
 # minute intervals as plain numbers plus D/W/M; there is no 45-minute or
@@ -458,6 +460,21 @@ def quantize_qty(qty: float, step_str: str) -> Decimal:
     :return: The floored quantity as an exact :class:`~decimal.Decimal`.
     """
     return _floor_to_step(Decimal(str(qty)), step_str)
+
+
+def spot_executed_qty(fill: 'SpotExecutionRow', market: 'InstrumentInfo') -> Decimal:
+    """The quantity the venue executed in a spot inventory ledger row.
+
+    The ledger holds the base that moved, net of a fee charged in base.
+
+    :param fill: The ledger row.
+    :param market: The chart instrument.
+    """
+    moved = abs(Decimal(fill.base_delta))
+    if fill.fee_currency != market.base_coin:
+        return moved
+    fee = Decimal(fill.fee_amount)
+    return moved + fee if fill.side == 'buy' else moved - fee
 
 
 def base_to_contracts(qty: float | Decimal, price: float | Decimal,

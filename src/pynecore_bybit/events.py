@@ -123,6 +123,7 @@ from .helpers import (
     bracket_stood_since_ms,
     bracket_stood_until_ms,
     execution_sort_key,
+    spot_executed_qty,
     venue_filled_qty,
 )
 from .state import _cum_exec_qty, _ended_cum_exec_qty, parse_exchange_order
@@ -3501,6 +3502,9 @@ class _EventStreamMixin(_BybitBase, ABC):
         """
         await self._resolve_parked_dispatches(market)
         await self._settle_cancelled_entries(market, events)
+        # The fills the startup position holds go out once, oldest first.
+        events.extend(self._inherited_fill_events)
+        self._inherited_fill_events = []
         manager = self._spot_manager
         if manager is None:
             return
@@ -3555,12 +3559,7 @@ class _EventStreamMixin(_BybitBase, ABC):
                 "left to startup adoption", row.fill_id,
             )
             return None
-        base_delta = abs(Decimal(row.base_delta))
-        fee = Decimal(row.fee_amount)
-        if row.fee_currency == market.base_coin:
-            qty = base_delta + fee if row.side == 'buy' else base_delta - fee
-        else:
-            qty = base_delta
+        qty = spot_executed_qty(row, market)
         entry = {
             'execId': row.fill_id,
             'orderId': row.exchange_order_id or '',

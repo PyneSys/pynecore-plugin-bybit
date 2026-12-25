@@ -115,6 +115,12 @@ The provider accepts TradingView-style notation:
 - **Fee dust**: Bybit charges the spot buy fee in the *base* coin, so round
   trips leave sub-precision dust behind. Balances below one quantity-grid
   step are treated as flat.
+- **Fills while the bot was down**: an exit or entry order that filled
+  during a downtime is folded into the position at startup, and its fill
+  (own `execId`, price and fee) then reaches PyneCore flagged
+  `journaled_before_restart`, so the strategy's statistics hold the trade
+  too. It is delivered again after each restart until PyneCore's fill
+  receipt exists.
 - **Close over an entry whose fill never arrived** (`held_execution_close`):
   supported once the inventory ledger runs (persistence on). Spot has no
   reduce-only order, so the close sells at most the base the bot's own

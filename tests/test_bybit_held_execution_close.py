@@ -348,7 +348,7 @@ def __test_spot_with_its_inventory_ledger_declares_the_close__(tmp_path, monkeyp
         async def startup(self):
             return SimpleNamespace(quarantined=False, reason='',
                                    fold=SimpleNamespace(net_base=0, fill_count=0),
-                                   recovered_fills=0, adopted_fills=0)
+                                   recovered_fills=0, adopted_fills=0, untaken=())
 
     def manager_for(plugin, market, **_kwargs):
         return __test_helper_Manager(), object()

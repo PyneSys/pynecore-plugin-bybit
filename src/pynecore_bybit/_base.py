@@ -52,7 +52,7 @@ if TYPE_CHECKING:
         ProtectionLevels,
     )
     from pynecore.core.broker.spot_inventory import SpotInventoryManager
-    from pynecore.core.broker.storage import OrderRow, RunContext
+    from pynecore.core.broker.storage import OrderRow, RunContext, SpotExecutionRow
 
     from .hosts import BybitHosts
     from .inventory import _BybitSpotPort
@@ -274,7 +274,10 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     # per-order walk: delivered once by the next backfill pass, flagged
     # :attr:`~pynecore.core.broker.models.OrderEvent.journaled_before_restart`,
     # so the engine records their receipt and books their fee onto the
-    # entry's open trades (:meth:`_inherited_fill_event`).
+    # entry's open trades (:meth:`_inherited_fill_event`). On spot: every fill
+    # of the inventory ledger the engine never took, entry or close, found by
+    # the startup and delivered by the next reconcile pass
+    # (:meth:`_queue_inherited_spot_fills`).
     _inherited_fill_events: 'list[OrderEvent]'
     # The rows the startup orphan pass retired on a flat symbol, as they were:
     # the adoption baseline runs after it and reads what they executed while
@@ -780,6 +783,15 @@ class _BybitBase(BrokerPlugin[BybitConfig], ABC):
     def _resolve_identity(
             self, order_link_id: str | None, order_id: str | None,
     ) -> 'tuple[str | None, str | None, LegType | None]': ...
+
+    @staticmethod
+    @abstractmethod
+    def _row_identity(row: 'OrderRow') -> 'tuple[str | None, str | None, LegType | None]': ...
+
+    @abstractmethod
+    def _queue_inherited_spot_fills(
+            self, untaken: 'Sequence[SpotExecutionRow]', market: 'InstrumentInfo',
+    ) -> None: ...
 
     @abstractmethod
     def _own_order_link_id(self, order_link_id: str | None, order_id: str | None) -> str: ...

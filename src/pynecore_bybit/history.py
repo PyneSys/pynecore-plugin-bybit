@@ -77,6 +77,7 @@ from .helpers import (
     EXECUTION_SINCE_SKEW_MS,
     EXECUTION_WINDOW_MS,
     execution_sort_key,
+    spot_executed_qty,
     venue_filled_qty,
     wire_link_id,
 )
@@ -84,7 +85,9 @@ from .positions import POSITION_MODE_HEDGE
 from .state import _ENDED_ORDER_STATUSES, parse_exchange_order
 
 if TYPE_CHECKING:
-    from pynecore.core.broker.storage import OrderRow
+    from collections.abc import Sequence
+
+    from pynecore.core.broker.storage import OrderRow, SpotExecutionRow
 
     from .models import InstrumentInfo
 
@@ -476,6 +479,73 @@ class _OrderHistoryMixin(_BybitBase, ABC):
                 journaled_before_restart=True,
             ))
             queued.add(exec_id)
+
+    def _queue_inherited_spot_fills(
+            self, untaken: 'Sequence[SpotExecutionRow]', market: 'InstrumentInfo',
+    ) -> None:
+        """Queue the spot fills the startup position holds and the engine never took.
+
+        The inventory ledger folds a fill that executed while the bot was down
+        (or that a process recorded and did not live to deliver) into the
+        position the engine adopts, so no other path emits it. It goes out
+        flagged :attr:`~OrderEvent.journaled_before_restart` with the next reconcile pass
+        (:attr:`~_BybitBase._inherited_fill_events`): the engine records its
+        receipt and books its trade or its profit, and moves no position.
+        Nothing of the plugin's own state moves either. The order's row may
+        belong to an earlier process of the run (:meth:`_history_row`).
+
+        :param untaken: The ledger rows
+            (:attr:`~SpotStartupResult.untaken`).
+        :param market: The chart instrument.
+        """
+        for fill in untaken:
+            row = self._history_row(fill.exchange_order_id, fill.client_order_id)
+            pine_id, from_entry, leg_type = (
+                (None, None, None) if row is None else self._row_identity(row))
+            if row is None or leg_type is None:
+                logger.warning(
+                    "Bybit spot fill %s (%s %s @ %s) is in the position the bot starts with, "
+                    "but the journal has no order for it: its profit and fee are not booked",
+                    fill.fill_id, fill.side, fill.base_delta, fill.price,
+                )
+                continue
+            executed = float(spot_executed_qty(fill, market))
+            price = float(fill.price)
+            fee = float(fill.fee_amount)
+            order = ExchangeOrder(
+                id=fill.exchange_order_id or row.exchange_order_id or '',
+                symbol=self.symbol or market.symbol,
+                side=fill.side,
+                order_type=OrderType.MARKET,
+                qty=executed,
+                filled_qty=executed,
+                remaining_qty=0.0,
+                price=None,
+                stop_price=None,
+                average_fill_price=price,
+                status=OrderStatus.FILLED,
+                timestamp=fill.ts_ms / 1000.0,
+                fee=fee,
+                fee_currency=fill.fee_currency,
+                reduce_only=leg_type is not LegType.ENTRY,
+                client_order_id=self._core_client_order_id(row.client_order_id),
+            )
+            self._inherited_fill_events.append(OrderEvent(
+                order=order,
+                event_type='filled',
+                fill_price=price,
+                # Net of a base-coin fee, like the live builder's.
+                fill_qty=abs(float(fill.base_delta)),
+                timestamp=order.timestamp,
+                pine_id=pine_id,
+                from_entry=from_entry,
+                leg_type=leg_type,
+                fee=fee,
+                fee_currency=fill.fee_currency,
+                fill_id=fill.fill_id,
+                journal_fill_qty=executed,
+                journaled_before_restart=True,
+            ))
 
     def _book_held_entry_close(
             self, close: dict, market: 'InstrumentInfo', *, held_coid: str,

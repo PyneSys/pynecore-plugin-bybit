@@ -331,8 +331,11 @@ class _ExecutionMixin(_BybitBase, ABC):
                 row = self.store_ctx.get_order(order_link_id)
             if row is None and order_id:
                 row = self.store_ctx.find_by_ref('order_id', order_id)
-        if row is None:
-            return None, None, None
+        return (None, None, None) if row is None else self._row_identity(row)
+
+    @staticmethod
+    def _row_identity(row: 'OrderRow') -> tuple[str | None, str | None, LegType | None]:
+        """The Pine identity a journal row holds, as :meth:`_resolve_identity` returns it."""
         extras = row.extras or {}
         if extras.get(_PRIOR_INSTANCE_ORDER_EXTRA):
             return None, None, None
